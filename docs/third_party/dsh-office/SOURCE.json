@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/deepseek-ai/deepseek-harness",
+  "commit": "f3803c96974ad4a94195fb97e5c637e9c2a3afe3",
+  "license": "MIT",
+  "license_sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+  "adaptation_version": "1.0",
+  "adoption_status": "adopted_static_read_only",
+  "skills": [
+    {
+      "name": "dsh-office-docx-read",
+      "status": "adopted_static_read_only",
+      "source_sha256": "e549651654c9aa7dfcb46cd9b9c6e44b6433f48581eb903c75dff1688f41c818",
+      "source_path": "packages/skill/skill-office/assets/office-docx/SKILL.md",
+      "adapted_sha256": "7dae9c217ce2f613a669e64c27575027afef8040a42f0654bc841a0d1b5d1bf9",
+      "installed_path": "skills/dsh-office-docx-read/SKILL.md"
+    },
+    {
+      "name": "dsh-office-xlsx-read",
+      "status": "adopted_static_read_only",
+      "source_sha256": "5b16d47b06d0b545c99c72f25ba6bd7063843adf2d487b1b0aee5b1f0d6db80e",
+      "source_path": "packages/skill/skill-office/assets/office-xlsx/SKILL.md",
+      "adapted_sha256": "2f4399b8e5f436fba6f98c7a6bc08e90291fd1dacecacd453891ab03888a04a6",
+      "installed_path": "skills/dsh-office-xlsx-read/SKILL.md"
+    }
+  ],
+  "upstream_inventory_count": 7,
+  "runtime_supported": false,
+  "resources": {
+    "office-docx-original.md": "e549651654c9aa7dfcb46cd9b9c6e44b6433f48581eb903c75dff1688f41c818",
+    "office-xlsx-original.md": "5b16d47b06d0b545c99c72f25ba6bd7063843adf2d487b1b0aee5b1f0d6db80e",
+    "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
+  },
+  "omitted_operations": [
+    "create",
+    "edit",
+    "render",
+    "recalculate",
+    "export_pdf",
+    "Cordis_provider"
+  ],
+  "runtime_boundary": "Two native static skill pages only; no DSH/Cordis runtime, resource helper, or Office editor imported.",
+  "adopted_at": "2026-10-30T18:19:24.113732+08:00",
+  "evidence": "work/delegation-closure-20261030/office-candidate-probe.json"
+}

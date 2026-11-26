@@ -1,0 +1,123 @@
+// Real browser + server check of the content-based work map: chip, cross-project node, inbox (you / review / file),
+// filing an unfiled record, adding a child, moving with the picker, project filter, starting a chat from a node,
+// no sideways scrolling in the left inbox column, node reuse, narrow layout. Synthetic seeded data only.
+const env=require('./browser_env.cjs'),{chromium}=env.loadPlaywright();
+const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process'),assert=require('assert');
+const root=path.resolve(__dirname,'..'),data=fs.mkdtempSync(path.join(os.tmpdir(),'mw-work-map-ui-')),output=env.outputDir('work-map');
+const delay=ms=>new Promise(r=>setTimeout(r,ms));let server,browser,session,base;const errors=[];
+async function api(route,body){const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'X-Workbench-Token':session.token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const j=await r.json();assert.equal(r.status,200,JSON.stringify(j));return j;}
+async function main(){
+  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'api_fixture',label:'Synthetic API',protocol:'anthropic',base_url:'https://synthetic.invalid',model:'fixture-model',auth:{mode:'none'},models:['fixture-model']}]}));
+  fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false}));
+  const seeded=cp.spawnSync(env.pythonExe(),['-B',path.join(__dirname,'work_graph_seed.py'),data],{encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'}});assert.equal(seeded.status,0,seeded.stderr);
+  const seed=JSON.parse(seeded.stdout.trim().split('\n').pop()),mapNode=seed.nodes['工作台/界面/工作地图'];
+  server=cp.spawn(env.pythonExe(),['-B',path.join(root,'server.py'),'--data-dir',data,'--idle-seconds','0'],{windowsHide:true,stdio:['ignore','ignore','pipe']});let stderr='';server.stderr.on('data',c=>stderr+=c);
+  for(let i=0;i<100;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await delay(100);}assert(session,stderr);base='http://127.0.0.1:'+session.port;
+  browser=await chromium.launch({channel:'msedge',headless:true});const page=await browser.newPage({viewport:{width:1440,height:950}});page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
+  const answers=[];page.on('dialog',d=>{const a=answers.shift();if(a===undefined)d.dismiss();else d.accept(a);});
+  await page.goto(base+'/#token='+session.token+'&chat='+seed.chats['做工作地图']);await page.waitForFunction(id=>state.chat?.id===id,seed.chats['做工作地图']);
+  // Chip: the chat's work node by content (path tail), progress and what waits on the user.
+  await page.locator('#goalChip:not([hidden])').waitFor();const chip=await page.locator('#goalChip').innerText();
+  assert(chip.includes('界面 / 工作地图')&&chip.includes('2/3')&&chip.includes('等你'),chip);
+  await page.locator('#goalChip').click();await page.locator(`#workPanel .map-node.selected[data-id="n:${mapNode}"]`).waitFor();await delay(600);
+  const near=await page.locator(`#workPanel .map-node[data-id="n:${mapNode}"]`).innerText();
+  assert(near.includes('等你：重开工作台后验收')&&near.includes('项目甲')&&near.includes('项目乙')&&near.includes('画布'),'cross-project node card: '+near);
+  await page.screenshot({path:path.join(output,'map-node.png')});
+  // Inbox: open it, check kinds, and that the left column never scrolls sideways.
+  if(await page.locator('.map-inbox-list').isHidden())await page.locator('.map-inbox-toggle').click();
+  const kinds=await page.locator('.map-inbox-row .work-badge').allInnerTexts();assert.deepEqual(kinds.sort(),['待归入','待验收','等你'].sort(),kinds.join(','));
+  assert(await page.evaluate(()=>{const l=document.querySelector('.map-inbox-list');return l.scrollWidth<=l.clientWidth+1&&getComputedStyle(l).overflowX==='hidden';}),'inbox column must not scroll sideways');
+  // Fractal growth: areas are packed around the root in different directions, no two dots overlap,
+  // names that would collide are culled; dots carry state colours.
+  const geometry=await page.evaluate(()=>{const t=MWWorkMap.state.layout.targets,root=t.get('root'),all=[...t.values()];
+    const areas=[...t].filter(([id])=>document.querySelector(`#workPanel .map-node.area[data-id="${id}"]`)).map(([,p])=>Math.atan2(p.y-root.y,p.x-root.x));
+    let overlap=0;for(let i=0;i<all.length;i++)for(let j=i+1;j<all.length;j++)if(Math.hypot(all[i].x-all[j].x,all[i].y-all[j].y)<all[i].r+all[j].r)overlap++;
+    const you=document.querySelector('#workPanel .map-node.at-you:not(.container) .map-dot');
+    return {areas,overlap,labels:document.querySelectorAll('#workPanel .map-label').length,you:you&&getComputedStyle(you).backgroundColor};});
+  assert(geometry.areas.length>=2,'areas: '+JSON.stringify(geometry.areas));
+  assert.equal(new Set(geometry.areas.map(a=>Math.round(a*10))).size,geometry.areas.length,'areas grow in different directions');
+  assert.equal(geometry.overlap,0,'no two dots overlap');
+  assert(geometry.labels>3,'every dot carries a name element');
+  assert.equal(geometry.you,'rgb(212, 144, 42)','a node waiting on the user is an amber dot');
+  // File the unfiled record under an existing node.
+  await page.locator('.map-inbox-row.file select.work-move').selectOption(seed.nodes['桌宠/人格设定']);
+  await page.waitForFunction(()=>!document.querySelector('.map-inbox-row.file'));
+  let graph=await api('/api/work-graph');assert.equal(graph.unfiled_total,0);
+  // Add a child under 工作台 from its own menu (zoomed in so the card shows its actions; the name prompt is answered).
+  await page.evaluate(id=>MWWorkMap.focus(id),seed.nodes['工作台']);await page.locator(`#workPanel .map-node.selected[data-id="n:${seed.nodes['工作台']}"]`).waitFor();await delay(500);
+  answers.push('拖拽排序');await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['工作台']}"] select[aria-label^="更多操作"]`).selectOption('child');
+  await page.waitForFunction(()=>[...(MWWorkMap.state.byId?.values()||[])].some(n=>n.title==='拖拽排序'));
+  const added={node:{id:await page.evaluate(()=>[...MWWorkMap.state.byId.values()].find(n=>n.title==='拖拽排序').id)}};
+  assert.equal((await api('/api/work-node?id='+added.node.id)).node.path.join('/'),'工作台/拖拽排序');
+  // Move it to the top level with the searchable picker.
+  await page.locator(`#workPanel .map-node.selected[data-id="n:${added.node.id}"]`).waitFor();await delay(500);
+  await page.locator(`#workPanel .map-node[data-id="n:${added.node.id}"] select[aria-label^="更多操作"]`).selectOption('move');
+  await page.locator('.map-picker').waitFor();await page.locator('.map-picker-item',{hasText:'（放到最上层）'}).click();
+  await page.waitForFunction(async id=>{const r=await fetch('/api/work-node?id='+id,{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});const j=await r.json();return j.node&&j.node.parent_id===null;},added.node.id);
+  // Accept the reviewed node from the inbox.
+  await page.locator('.map-inbox-row.review').getByRole('button',{name:'验收通过'}).click();
+  await page.waitForFunction(()=>!document.querySelector('.map-inbox-row.review'));
+  graph=await api('/api/work-graph');assert.equal(graph.nodes.find(n=>n.id===seed.nodes['工作台/界面/按钮整理']).state,'done');
+  // Project filter: only work done in 项目乙 (plus ancestors).
+  await page.locator('#workPanel select.work-project').selectOption(seed.projects['项目乙']);await delay(600);
+  const shown=await page.evaluate(()=>[...document.querySelectorAll('#workPanel .map-node.goal,#workPanel .map-node.area')].map(n=>MWWorkMap.state.byId.get(n.dataset.id.slice(2))?.title));
+  assert(shown.includes('桌宠')&&shown.includes('工作地图')&&!shown.includes('按钮整理'),'filter: '+shown.join(','));
+  await page.locator('#workPanel select.work-project').selectOption('');await delay(400);
+  // Node reuse across a refresh.
+  const before=await page.evaluate(()=>{window.__mapNodes=[...document.querySelectorAll('#workPanel .map-node')];return __mapNodes.length;});
+  await page.locator('#workPanel').getByRole('button',{name:'刷新'}).click();await delay(700);
+  const gone=await page.evaluate(()=>__mapNodes.filter(n=>!n.isConnected).map(n=>n.dataset.id));assert(before>3&&!gone.length,'refresh rebuilt map nodes: '+gone.join(','));
+  // Drag: dropped on empty space a node stays there (pinned, survives reload); dropped on another node it moves under it.
+  await page.evaluate(()=>{MWWorkMap.deselect();MWWorkMap.fit();});await delay(600);
+  const dragId='n:'+added.node.id,pet='n:'+await page.evaluate(()=>[...MWWorkMap.state.byId.values()].find(n=>n.title==='桌宠'&&!n.parent_id).id);
+  const centerOf=async id=>{const b=await page.locator(`#workPanel .map-node[data-id="${id}"]`).boundingBox();return {x:b.x+b.width/2,y:b.y+b.height/2};};
+  const freeSpot=await page.evaluate(id=>{const M=MWWorkMap.state,r=document.querySelector('#workPanel .map-viewport').getBoundingClientRect(),me=M.pos.get(id);
+    const scr=p=>({x:p.x*M.cam.k+M.cam.x+r.left,y:p.y*M.cam.k+M.cam.y+r.top}),from=scr(me),dots=[...M.pos].filter(([k])=>k!==id).map(([,p])=>scr(p));
+    for(const radius of [90,130,170])for(let i=0;i<16;i++){const a=i*Math.PI/8,x=from.x+radius*Math.cos(a),y=from.y+radius*Math.sin(a);
+      if(x<r.left+40||x>r.right-40||y<r.top+40||y>r.bottom-40)continue;if(dots.every(d=>Math.hypot(d.x-x,d.y-y)>60))return {x,y};}return null;},dragId);
+  assert(freeSpot,'a free spot to drop on');
+  const dragTo=async(id,to)=>{const s=await centerOf(id);await page.mouse.move(s.x,s.y);await page.mouse.down();await page.mouse.move(s.x+12,s.y+8,{steps:3});await page.mouse.move(to.x,to.y,{steps:10});await page.mouse.up();};
+  const pinOf=id=>page.evaluate(async id=>{const r=await fetch('/api/work-graph',{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});return (await r.json()).nodes.find(n=>n.id===id)?.pin||null;},id);
+  await dragTo(dragId,freeSpot);
+  await page.waitForFunction(async id=>{const r=await fetch('/api/work-graph',{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});return Boolean((await r.json()).nodes.find(n=>n.id===id)?.pin);},added.node.id);
+  await delay(400);let landed=await centerOf(dragId);
+  assert(Math.hypot(landed.x-freeSpot.x,landed.y-freeSpot.y)<12,'node stays where dropped: '+JSON.stringify([landed,freeSpot]));
+  assert.equal(await page.locator(`#workPanel .map-node.pinned[data-id="${dragId}"]`).count(),1,'pinned mark');
+  await page.locator('#workPanel').getByRole('button',{name:'刷新'}).click();await delay(700);landed=await centerOf(dragId);
+  assert(Math.hypot(landed.x-freeSpot.x,landed.y-freeSpot.y)<12,'pinned position survives a reload');
+  await page.screenshot({path:path.join(output,'map-dragged.png')});
+  await dragTo(dragId,await centerOf(pet));
+  await page.waitForFunction(async([id,parent])=>{const r=await fetch('/api/work-node?id='+id,{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});const j=await r.json();return j.node&&j.node.parent_id===parent;},[added.node.id,pet.slice(2)]);
+  assert.equal(await pinOf(added.node.id),null,'moving under another node clears the pinned position');
+  // Start a new chat from a node: chat created in the open project, linked to the node, composer prefilled.
+  await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['桌宠/人格设定']}"]`).click();await delay(700);
+  await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['桌宠/人格设定']}"] select[aria-label^="更多操作"]`).selectOption('chat');
+  await page.waitForFunction(()=>document.querySelector('#promptInput').value.startsWith('继续推进「桌宠 / 人格设定」'));
+  const linked=await page.evaluate(()=>state.chat.id);const forChat=await api('/api/work-node/for-chat?chat_id='+linked);assert.equal(forChat.node.id,seed.nodes['桌宠/人格设定']);
+  // Own tab: the header button opens the map alone; it fills the window, the token leaves the address bar,
+  // and chats opened from it (continue / new chat with prefilled prompt) get their own window while the map stays.
+  await page.evaluate(()=>MWWorkMap.open());await delay(300);
+  const [mapPage]=await Promise.all([page.context().waitForEvent('page'),page.locator('#workPanel').getByRole('button',{name:'在新标签页单独打开工作地图'}).click()]);
+  mapPage.on('pageerror',e=>errors.push('map tab: '+e.message));
+  await mapPage.waitForFunction(()=>document.body.classList.contains('map-window')&&MWWorkMap.state.loaded&&!document.querySelector('#workPanel').hidden);
+  assert(!mapPage.url().includes('token='),'token removed from the address bar');
+  assert((await mapPage.title()).endsWith('工作地图'),await mapPage.title());
+  const tabBox=await mapPage.locator('#workPanel').boundingBox(),tabWidth=await mapPage.evaluate(()=>innerWidth);
+  assert(tabBox.x<=1&&tabBox.width>=tabWidth-2,'map fills its window: '+JSON.stringify(tabBox));
+  assert.equal(await mapPage.locator('#workPanel').getByRole('button',{name:'在新标签页单独打开工作地图'}).isHidden(),true);
+  await mapPage.evaluate(id=>MWWorkMap.focus(id),mapNode);await mapPage.locator(`#workPanel .map-node.selected[data-id="n:${mapNode}"]`).waitFor();await delay(500);
+  const [chatPage]=await Promise.all([page.context().waitForEvent('page'),
+    mapPage.locator(`#workPanel .map-node[data-id="n:${mapNode}"] .map-card`).getByRole('button',{name:'继续',exact:true}).click()]);
+  await chatPage.waitForFunction(()=>Boolean(state.chat?.id));assert(await mapPage.locator('#workPanel').isVisible(),'map stays open');await chatPage.close();
+  const [newChatPage]=await Promise.all([page.context().waitForEvent('page'),
+    mapPage.locator(`#workPanel .map-node[data-id="n:${mapNode}"] select[aria-label^="更多操作"]`).selectOption('chat')]);
+  await newChatPage.waitForFunction(()=>document.querySelector('#promptInput')?.value.startsWith('继续推进「工作台 / 界面 / 工作地图」'));
+  const newChatId=await newChatPage.evaluate(()=>state.chat.id);assert.equal((await api('/api/work-node/for-chat?chat_id='+newChatId)).node.id,mapNode);
+  await newChatPage.close();await mapPage.screenshot({path:path.join(output,'map-tab.png')});await mapPage.close();
+  // Narrow window: full-width panel, no horizontal overflow.
+  await page.evaluate(()=>MWWorkMap.open());await page.setViewportSize({width:390,height:820});await delay(400);
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await page.screenshot({path:path.join(output,'map-narrow.png')});
+  assert.deepEqual(errors,[]);console.log('work_map_ui OK: '+output);
+}
+main().catch(e=>{console.error(e);if(errors.length)console.error('page errors:',errors.join(' | '));process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server){try{await api('/api/shutdown',{});}catch{}for(let i=0;i<30&&server.exitCode===null;i++)await delay(100);if(server.exitCode===null)server.kill();await delay(200);}const r=path.resolve(data),tmp=path.resolve(os.tmpdir())+path.sep;if(r.startsWith(tmp)&&path.basename(r).startsWith('mw-work-map-ui-'))fs.rmSync(r,{recursive:true,force:true});});

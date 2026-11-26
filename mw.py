@@ -1,0 +1,940 @@
+"""mw — terminal interface to the Model Workbench backend.
+
+Session commands use the launcher's authenticated local HTTP API. The tool
+command runs the shared toolbox inside the calling shell's environment.
+
+Output contract (made for agents calling it as a command):
+  * progress goes to stderr, the final answer to stdout;
+  * --json switches stdout to JSON Lines (events, then one {"type": "final"} line).
+
+Exit codes:
+  0   ok / run complete            1   run failed or API error
+  2   usage error                   3   run is waiting for an answer (ask_user)
+  4   backend unavailable           124 --timeout reached (run keeps going)
+  130 cancelled / interrupted
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_WAITING, EXIT_BACKEND = 0, 1, 2, 3, 4
+EXIT_TIMEOUT, EXIT_CANCELLED = 124, 130
+FINAL_TOOL_STATES = {'complete', 'completed', 'ok', 'done', 'success', 'error', 'failed', 'cancelled', 'denied'}
+# Low-level events most callers do not need; --all-events keeps them in --json output.
+NOISY_EVENTS = {'delta', 'usage', 'activity', 'native_state', 'request', 'context', 'compaction_usage'}
+
+
+class CliError(Exception):
+    def __init__(self, message, code=EXIT_ERROR):
+        super().__init__(message)
+        self.code = code
+
+
+class ApiError(CliError):
+    def __init__(self, message, status=None):
+        super().__init__(message, EXIT_ERROR)
+        self.status = status
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def default_data_dir():
+    configured = os.environ.get('MW_DATA_DIR')
+    if configured:
+        return Path(configured)
+    sys.path.insert(0, str(ROOT))
+    import local_settings
+    return Path(local_settings.data_dir())
+
+
+class Client:
+    """Authenticated loopback calls; proxies and redirects are refused like the launcher."""
+
+    def __init__(self, data_dir, *, autostart=True, log=None):
+        self.data_dir = Path(data_dir)
+        self.autostart = autostart
+        self.log = log or (lambda text: None)
+        self.session = None
+        self.ping = None
+        self._bootstrap = None
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def _read_session(self):
+        try:
+            data = json.loads((self.data_dir / 'session.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        port = data.get('port') if isinstance(data, dict) else None
+        if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(data.get('token'), str):
+            return None
+        return data
+
+    def _raw(self, session, method, path, body=None, timeout=30):
+        url = 'http://127.0.0.1:' + str(session['port']) + path
+        headers = {'X-Workbench-Token': session['token']}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            try:
+                detail = json.loads(error.read() or b'{}').get('error')
+            except ValueError:
+                detail = None
+            finally:
+                error.close()
+            raise ApiError(detail or f'HTTP {error.code}', error.code) from None
+        try:
+            return json.loads(raw) if raw else {}
+        except ValueError:
+            raise ApiError('后台返回的不是 JSON。') from None
+
+    def _probe(self):
+        session = self._read_session()
+        if not session:
+            return None, None
+        try:
+            ping = self._raw(session, 'GET', '/api/ping', timeout=3)
+        except (ApiError, OSError):
+            return session, None
+        return (session, ping) if ping.get('ok') else (session, None)
+
+    def connect(self, *, start=None):
+        if self.session:
+            return self.ping
+        session, ping = self._probe()
+        if not ping and (self.autostart if start is None else start):
+            self.log('工作台后台没有运行，正在后台启动（无窗口，空闲约 3 分钟后自动退出）…')
+            self._start_backend()
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline and not ping:
+                time.sleep(.25)
+                session, ping = self._probe()
+        if not ping:
+            raise CliError('连不上工作台后台（数据目录 ' + str(self.data_dir) + '）。'
+                           '先打开工作台，或去掉 --no-start 让 mw 自动启动后台。', EXIT_BACKEND)
+        self.session, self.ping = session, ping
+        return ping
+
+    def _start_backend(self):
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen([sys.executable, str(ROOT / 'server.py'), '--data-dir', str(self.data_dir)], cwd=str(ROOT),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags)
+
+    def get(self, path, query=None, timeout=30):
+        self.connect()
+        if query:
+            path += '?' + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        return self._raw(self.session, 'GET', path, timeout=timeout)
+
+    def post(self, path, body, timeout=120):
+        self.connect()
+        return self._raw(self.session, 'POST', path, body=body, timeout=timeout)
+
+    def bootstrap(self):
+        if self._bootstrap is None:
+            self._bootstrap = self.get('/api/bootstrap')
+        return self._bootstrap
+
+
+# ---------------------------------------------------------------- output
+
+class Output:
+    def __init__(self, as_json=False, quiet=False):
+        self.json = as_json
+        self.quiet = quiet
+
+    def info(self, text):
+        # --json keeps stderr empty: Windows PowerShell 5.1 turns native stderr
+        # into error records under 2>&1, and every event is already on stdout.
+        if not self.quiet and not self.json:
+            print(text, file=sys.stderr, flush=True)
+
+    def line(self, obj):
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+    def text(self, text):
+        print(text, flush=True)
+
+
+def _setup_streams():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            # Pipes get UTF-8 (agents decode UTF-8); real consoles keep their own writer.
+            if stream.isatty():
+                stream.reconfigure(errors='replace')
+            else:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _short(value, limit=160):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = ' '.join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+# ---------------------------------------------------------------- resolution
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return False
+
+
+def resolve_project(client, value):
+    projects = client.bootstrap().get('projects') or []
+    if not projects:
+        raise CliError('工作台里还没有项目。用 mw project-add 名称 路径 先建一个。')
+    if value:
+        for key in ('id', 'name'):
+            hit = [p for p in projects if p.get(key) == value]
+            if len(hit) == 1:
+                return hit[0]
+            if len(hit) > 1:
+                raise CliError(f'有 {len(hit)} 个项目叫「{value}」，请改用项目 ID（mw projects 查看）。')
+        hit = [p for p in projects if p.get('path') and _same_path(p['path'], value)]
+        if hit:
+            return hit[0]
+        raise CliError(f'找不到项目「{value}」。用 mw projects 查看 ID、名称和路径。')
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    best, length = None, -1
+    for project in projects:
+        try:
+            base = os.path.normcase(str(Path(project.get('path') or '').resolve()))
+        except OSError:
+            continue
+        if project.get('path') and (cwd == base or cwd.startswith(base.rstrip('\\/') + os.sep)) and len(base) > length:
+            best, length = project, len(base)
+    if best:
+        return best
+    return next((p for p in projects if p.get('name') == '日常对话'), projects[0])
+
+
+def _visible_chats(client, project_id, include_archived=False):
+    chats = client.get('/api/chats', {'project_id': project_id}).get('chats') or []
+    return [c for c in chats if include_archived or not c.get('archived')]
+
+
+def _catalog(client, source, *, refresh=False):
+    if not refresh and source.get('models_loaded') is not False:
+        return source.get('models') or []
+    query = {'provider': source.get('api_source_id') or source['id']}
+    if refresh:
+        query['refresh'] = '1'
+    models = client.get('/api/models', query, timeout=90).get('models')
+    if not isinstance(models, list):
+        raise ApiError('后台返回的模型目录格式无效。')
+    return models
+
+
+def _chat_option(row):
+    identity = row.get('id') if isinstance(row, dict) else row
+    return (isinstance(identity, str) and bool(identity) and '*' not in identity
+            and not (isinstance(row, dict) and row.get('selectable') is False))
+
+
+def _selection(client, args, chat=None):
+    boot = client.bootstrap()
+    provider = args.provider or (chat or {}).get('provider') or boot.get('default_provider')
+    model = args.model or (chat or {}).get('model') or boot.get('default_model')
+    if args.provider and not args.model and not chat:
+        source = next((p for p in boot.get('providers') or [] if p.get('id') == args.provider), None)
+        models = _catalog(client, source) if source else []
+        options = [r for r in models if _chat_option(r)]
+        ids = [r['id'] if isinstance(r, dict) else r for r in options]
+        marked = next((r['id'] for r in options if isinstance(r, dict) and r.get('default')), None)
+        configured = (source or {}).get('model')
+        model = (marked if (source or {}).get('kind') == 'cli' and marked else
+                 configured if configured in ids else marked or next(iter(ids), None))
+    if not provider or not model:
+        raise CliError('没有可用的默认模型；请用 --provider 和 --model 指定（mw models 查看）。')
+    return provider, model
+
+
+# ---------------------------------------------------------------- run watching
+
+class RunWatcher:
+    def __init__(self, client, out, run_id, chat_id=None, *, on_ask='auto', timeout=None,
+                 stream=False, all_events=False, after=0):
+        self.client, self.out = client, out
+        self.run_id, self.chat_id = run_id, chat_id
+        interactive = sys.stdin.isatty() and not out.json
+        self.on_ask = ('prompt' if interactive else 'exit') if on_ask == 'auto' else on_ask
+        self.timeout = timeout
+        self.stream = stream
+        self.all_events = all_events
+        self.after = after
+        self.tool_state = {}
+        self.waiting = None
+        self.announced = set()
+        self.collected = []
+        self.streamed = False
+        self.inputs = {}
+        self.tool_details = {}
+
+    # -- event rendering
+    def handle(self, event):
+        kind = event.get('type')
+        if kind == 'input':
+            self.inputs[event.get('id')] = event
+        elif kind == 'tool':
+            previous = self.tool_details.setdefault(event.get('call_id'), {})
+            update = dict(event)
+            if not update.get('arguments') and previous.get('arguments'):
+                update.pop('arguments', None)
+            previous.update(update)
+            event = previous
+        if self.out.json:
+            if self.all_events or kind not in NOISY_EVENTS:
+                self.out.line({**event, 'run_id': self.run_id})
+        else:
+            self._human(event)
+        if kind == 'tool' and event.get('name') == 'ask_user':
+            if event.get('status') == 'waiting':
+                args = event.get('arguments') or {}
+                self.waiting = {'call_id': event.get('call_id'), 'question': args.get('question') or '',
+                                'options': args.get('options') or []}
+            elif self.waiting and event.get('call_id') == self.waiting['call_id']:
+                self.waiting = None
+        elif kind in ('text', 'result'):
+            segment = event.get('segment')
+            if not (isinstance(segment, dict) and segment.get('final') is False) and event.get('text'):
+                self.collected.append(str(event['text']))
+
+    def _human(self, event):
+        kind = event.get('type')
+        if self.out.quiet:
+            return
+        if kind == 'delta' and self.stream:
+            sys.stderr.write(str(event.get('text', '')))
+            sys.stderr.flush()
+            self.streamed = True
+            return
+        if self.streamed and kind != 'delta':
+            sys.stderr.write('\n')
+            self.streamed = False
+        if kind == 'status' and event.get('text'):
+            self.out.info('· ' + str(event['text']))
+        elif kind == 'error':
+            self.out.info('✗ ' + str(event.get('text', '出错了')))
+        elif kind == 'text' and not self.stream:
+            segment = event.get('segment')
+            if isinstance(segment, dict) and segment.get('final') is False and str(event.get('text', '')).strip():
+                self.out.info('  ' + str(event['text']).strip().replace('\n', '\n  '))
+        elif kind == 'input':
+            label = '回答已提交' if event.get('kind') == 'answer' else '正在立即发送补充' if event.get('send_now') else '补充已排队'
+            self.out.info('↩ ' + label + '：' + str(event.get('text', '')).replace('\n', '\n  '))
+        elif kind == 'input_ack':
+            rows = [self.inputs.get(identity, {}) for identity in event.get('ids', [])]
+            if any(row.get('kind') == 'answer' for row in rows):
+                self.out.info('✓ 模型已收到你的回答')
+            elif rows:
+                self.out.info('✓ 模型已收到你的补充')
+        elif kind == 'tool':
+            key = event.get('call_id') or id(event)
+            status = str(event.get('status') or '')
+            name = event.get('name', '?')
+            if name == 'ask_user':
+                if status in FINAL_TOOL_STATES and self.tool_state.get(key) not in FINAL_TOOL_STATES:
+                    result = event.get('result') or {}
+                    answer = (result.get('result') or result).get('answer') if isinstance(result, dict) else None
+                    self.out.info('✓ 你的回答：' + answer if isinstance(answer, str) else '· 提问已结束，未收到回答')
+                self.tool_state[key] = status
+                return  # The interactive/waiting handler prints the question and options.
+            if name == 'user_followup':
+                if status == 'cancelled':
+                    self.out.info('↩ 补充未送达：' + str((event.get('arguments') or {}).get('text', '')))
+                return
+            owner = event.get('agent_label') or ('子代理 ' + event['agent_id'] if event.get('agent_id') else '')
+            display = (owner + ' · ' if owner else '') + name
+            if key not in self.tool_state:
+                self.out.info(f'→ {display} {_short(event.get("arguments") or {}, 140)}')
+            if status in FINAL_TOOL_STATES and self.tool_state.get(key) not in FINAL_TOOL_STATES:
+                mark = '✗' if status in ('error', 'failed', 'denied') else '✓'
+                label = {'complete': '已完成', 'completed': '已完成', 'error': '失败', 'failed': '失败', 'denied': '已拒绝', 'cancelled': '已停止'}.get(status, status)
+                self.out.info(f'  {mark} {display} {label}')
+            self.tool_state[key] = status
+
+    # -- ask_user
+    def _answer_prompt(self):
+        ask = self.waiting
+        self.out.info('\n? 模型在问：' + ask['question'])
+        for index, option in enumerate(ask['options'], 1):
+            self.out.info(f'  {index}. {option}')
+        try:
+            reply = input('回答> ').strip()
+        except EOFError:
+            reply = ''
+        if reply.isdigit() and 1 <= int(reply) <= len(ask['options']):
+            reply = str(ask['options'][int(reply) - 1])
+        if not reply:
+            self.out.info('（没有输入回答；模型会继续等待，按 Ctrl+C 可停止本轮）')
+            return
+        self.client.post('/api/run/input', {'run_id': self.run_id, 'text': reply, 'expected_waiting': ask['call_id']})
+
+    def _report_waiting(self):
+        ask = self.waiting
+        if self.out.json:
+            self.out.line({'type': 'waiting', 'run_id': self.run_id, 'chat_id': self.chat_id, **ask,
+                           'answer_with': f'mw input {self.run_id} "<回答>"', 'then': f'mw watch {self.run_id}'})
+        else:
+            self.out.info('\n? 模型在等回答：' + ask['question'])
+            for index, option in enumerate(ask['options'], 1):
+                self.out.info(f'  {index}. {option}')
+            self.out.info(f'用 mw input {self.run_id} "回答" 回复，再用 mw watch {self.run_id}'
+                          + (f' --chat {self.chat_id}' if self.chat_id else '') + ' 接着看。')
+
+    # -- main loop
+    def run(self):
+        deadline = time.monotonic() + self.timeout if self.timeout else None
+        delay = .3
+        status = 'running'
+        while True:
+            try:
+                data = self.client.get('/api/run', {'id': self.run_id, 'after': self.after})
+            except ApiError as error:
+                hint = f'；用 mw show {self.chat_id} 查看已保存内容' if self.chat_id else ''
+                raise CliError(str(error) + hint) from None
+            events = data.get('events') or []
+            for event in events:
+                self.handle(event)
+            self.after = data.get('next', self.after)
+            status = data.get('status', 'running')
+            if status != 'running':
+                break
+            if self.waiting and self.waiting['call_id'] not in self.announced:
+                self.announced.add(self.waiting['call_id'])
+                if self.on_ask == 'prompt':
+                    self._answer_prompt()
+                    delay = .3
+                    continue
+                if self.on_ask == 'exit':
+                    self._report_waiting()
+                    return EXIT_WAITING
+                self._report_waiting()
+            if deadline and time.monotonic() >= deadline:
+                self.out.info(f'\n已到 --timeout，任务仍在运行：mw watch {self.run_id}'
+                              + (f' --chat {self.chat_id}' if self.chat_id else '') + f'；停止用 mw cancel {self.run_id}')
+                if self.out.json:
+                    self.out.line({'type': 'timeout', 'run_id': self.run_id, 'chat_id': self.chat_id, 'after': self.after})
+                return EXIT_TIMEOUT
+            time.sleep(delay)
+            delay = .3 if events else min(1.0, delay + .1)
+        if self.streamed:
+            sys.stderr.write('\n')
+        return self._finish(status)
+
+    def _final_content(self):
+        if self.chat_id:
+            try:
+                chat = self.client.get('/api/chat', {'id': self.chat_id}).get('chat') or {}
+                last = next((m for m in reversed(chat.get('messages') or []) if m.get('role') == 'assistant'), None)
+                if last is not None:
+                    return str(last.get('content') or '')
+            except ApiError:
+                pass
+        return ''.join(self.collected)
+
+    def _finish(self, status):
+        content = self._final_content()
+        code = {'complete': EXIT_OK, 'cancelled': EXIT_CANCELLED}.get(status, EXIT_ERROR)
+        if self.out.json:
+            self.out.line({'type': 'final', 'status': status, 'run_id': self.run_id, 'chat_id': self.chat_id,
+                           'content': content, 'exit_code': code})
+        else:
+            if content:
+                self.out.text(content)
+            label = {'complete': '完成', 'cancelled': '已停止'}.get(status, '失败')
+            self.out.info(f'[{label}] run {self.run_id}' + (f' · chat {self.chat_id}' if self.chat_id else ''))
+        return code
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(client, out, args):
+    try:
+        ping = client.connect(start=args.start)
+    except CliError:
+        if out.json:
+            out.line({'running': False, 'data_dir': str(client.data_dir)})
+        else:
+            out.text('后台未运行（数据目录 ' + str(client.data_dir) + '）')
+        return EXIT_BACKEND
+    info = {'running': True, 'version': ping.get('version'), 'pid': ping.get('pid'), 'port': client.session['port'],
+            'busy': ping.get('busy'), 'stale': ping.get('stale'), 'data_dir': str(client.data_dir)}
+    if out.json:
+        out.line(info)
+    else:
+        out.text(f"后台运行中：版本 {info['version']}，PID {info['pid']}，端口 {info['port']}，"
+                 f"{'有任务在跑' if info['busy'] else '空闲'}{'，代码已过期（需关窗重开）' if info['stale'] else ''}")
+    return EXIT_OK
+
+
+def cmd_models(client, out, args):
+    boot = client.bootstrap()
+    rows = []
+    catalogs, failures = {}, {}
+    sources = boot.get('providers') or []
+    for source in sources:
+        if args.provider and source['id'] != args.provider:
+            continue
+        owner = source.get('api_source_id') or source['id']
+        if owner not in catalogs:
+            original = next((p for p in sources if p['id'] == owner), source)
+            try:
+                catalogs[owner] = _catalog(client, original, refresh=args.refresh and original.get('configured') is not False)
+            except (CliError, OSError) as error:
+                failures[owner] = str(error)
+                catalogs[owner] = original.get('models') or []
+        models = catalogs[owner]
+        for model in models:
+            model_id = model.get('id') if isinstance(model, dict) else model
+            rows.append({'provider': source.get('id'), 'provider_name': source.get('name') or source.get('label'),
+                         'model': model_id, 'name': (model.get('label') or model.get('name')) if isinstance(model, dict) else None,
+                         'selectable': _chat_option(model),
+                         **({'catalog_status': 'cached_after_error'} if owner in failures else {}),
+                         'default': source.get('id') == boot.get('default_provider') and model_id == boot.get('default_model')})
+    if out.json:
+        for row in rows:
+            out.line(row)
+    else:
+        current = None
+        for row in rows:
+            if row['provider'] != current:
+                current = row['provider']
+                out.text(current + (f"  ({row['provider_name']})" if row['provider_name'] else ''))
+            out.text(('* ' if row['default'] else '  ') + str(row['model']) + (f"  {row['name']}" if row['name'] and row['name'] != row['model'] else '')
+                     + ('' if row['selectable'] else '  [对话不可选]'))
+        if not rows:
+            out.info('没有可用模型。')
+    for owner, message in failures.items():
+        if out.json:
+            out.line({'type': 'error', 'provider': owner, 'error': message, 'exit_code': EXIT_ERROR})
+        else:
+            print(f'{owner} 的模型目录读取失败，已保留已有条目：{message}', file=sys.stderr)
+    return EXIT_ERROR if failures else EXIT_OK
+
+
+def cmd_projects(client, out, args):
+    projects = client.bootstrap().get('projects') or []
+    for project in projects:
+        row = {k: project.get(k) for k in ('id', 'name', 'path', 'kind')}
+        out.line(row) if out.json else out.text(f"{row['id']}  {row['name']}  {row['path']}")
+    return EXIT_OK
+
+
+def cmd_project_add(client, out, args):
+    project = client.post('/api/projects', {'name': args.name, 'path': str(Path(args.path).resolve())})['project']
+    out.line(project) if out.json else out.text(project['id'])
+    return EXIT_OK
+
+
+def cmd_chats(client, out, args):
+    project = resolve_project(client, args.project)
+    chats = _visible_chats(client, project['id'], args.all)[:args.limit]
+    for chat in chats:
+        row = {k: chat.get(k) for k in ('id', 'title', 'provider', 'model', 'updated_at', 'archived')}
+        if out.json:
+            out.line({**row, 'project_id': project['id']})
+        else:
+            out.text(f"{row['id']}  {str(row['updated_at'] or '')[:16]}  {row['provider']}/{row['model']}  {row['title']}")
+    if not chats and not out.json:
+        out.info(f"项目「{project['name']}」里还没有对话。")
+    return EXIT_OK
+
+
+def cmd_show(client, out, args):
+    chat = client.get('/api/chat', {'id': args.chat}).get('chat') or {}
+    messages = chat.get('messages') or []
+    if args.last:
+        messages = messages[-args.last:]
+    if out.json:
+        data = {k: v for k, v in chat.items() if k != 'messages'}
+        if not args.tools:
+            messages = [{k: v for k, v in m.items() if k != 'tools'} for m in messages]
+        out.line({**data, 'messages': messages})
+        return EXIT_OK
+    out.text(f"# {chat.get('title')}  ({chat.get('provider')}/{chat.get('model')})")
+    for message in messages:
+        status = message.get('status')
+        out.text(f"\n## {message.get('role')}" + (f'  [{status}]' if status and status not in ('complete', 'done') else ''))
+        if args.tools:
+            for tool in message.get('tools') or []:
+                out.text(f"  → {tool.get('name')} {_short(tool.get('arguments') or {}, 120)}  [{tool.get('status')}]")
+        out.text(str(message.get('content') or ''))
+    return EXIT_OK
+
+
+def cmd_new(client, out, args):
+    project = resolve_project(client, args.project)
+    provider, model = _selection(client, args)
+    body = {'project_id': project['id'], 'provider': provider, 'model': model, 'title': args.title or '新对话'}
+    if getattr(args, 'aux', None):
+        # Model-started tests/probes: filed under the project's 辅助工作, out of the main chat list.
+        body['auxiliary'] = args.aux
+    chat = client.post('/api/chats', body)['chat']
+    out.line(chat) if out.json else out.text(chat['id'])
+    return EXIT_OK
+
+
+def _message_text(args):
+    if args.file:
+        return Path(args.file).read_text(encoding='utf-8-sig')
+    words = args.text or []
+    if not words:
+        raise UsageHelp('缺少消息内容（写在参数里、用 --file 文件，或用 - 从标准输入读取）。')
+    if words == ['-']:
+        text = sys.stdin.buffer.read().decode('utf-8-sig', errors='replace')
+        if not text.strip():
+            raise UsageHelp('标准输入是空的。')
+        return text
+    return ' '.join(words)
+
+
+def cmd_send(client, out, args):
+    text = _message_text(args)
+    if not text.strip():
+        raise CliError('消息为空。', EXIT_USAGE)
+    chat = None
+    if args.chat:
+        chat = client.get('/api/chat', {'id': args.chat}).get('chat')
+    elif args.continue_:
+        project = resolve_project(client, args.project)
+        chats = [c for c in _visible_chats(client, project['id']) if c.get('origin', 'human') == 'human']
+        chat = chats[0] if chats else None
+        if chat is None:
+            out.info(f"项目「{project['name']}」里没有可接续的对话，改为新建。")
+    provider, model = _selection(client, args, chat)
+    if chat is None:
+        project = resolve_project(client, args.project)
+        chat = client.post('/api/chats', {'project_id': project['id'], 'provider': provider, 'model': model,
+                                          'title': args.title or '新对话'})['chat']
+        out.info(f"新对话 {chat['id']}（项目「{project['name']}」，{provider}/{model}）")
+    mode = args.mode or client.bootstrap().get('default_mode') or 'full'
+    effort = getattr(args, 'effort', None)
+    extra = {} if effort is None else {'effort': '' if effort == 'default' else effort}
+    result = client.post('/api/send', {'chat_id': chat['id'], 'provider': provider, 'model': model,
+                                       'mode': mode, 'text': text, **extra})
+    return _follow_sent(client, out, args, chat, result, mode, effort)
+
+
+def _follow_sent(client, out, args, chat, result, mode, effort=None):
+    run_id = result['run_id']
+    out.info(f'run {run_id} · {mode} 模式' + (f' · 推理强度 {effort}' if effort else ''))
+    if args.detach:
+        if out.json:
+            out.line({'type': 'started', 'run_id': run_id, 'chat_id': chat['id'], 'mode': mode})
+        else:
+            out.text(run_id)
+        return EXIT_OK
+    watcher = RunWatcher(client, out, run_id, chat['id'], on_ask=args.on_ask, timeout=args.timeout,
+                         stream=args.stream, all_events=args.all_events)
+    try:
+        return watcher.run()
+    except KeyboardInterrupt:
+        if args.keep_running:
+            out.info(f'\n已断开，任务继续：mw watch {run_id} --chat {chat["id"]}')
+            return EXIT_CANCELLED
+        out.info('\n正在停止本轮…')
+        try:
+            client.post('/api/cancel', {'run_id': run_id}, timeout=15)
+        except (ApiError, OSError):
+            pass
+        return EXIT_CANCELLED
+
+
+def cmd_command(client, out, args):
+    chat = client.get('/api/chat', {'id': args.chat, 'view': 'header'})['chat']
+    line = ' '.join(args.words).strip()
+    words = line.split(None, 1)
+    if not words or '\n' in line or '\r' in line:
+        raise UsageHelp('请提供单行 CLI 命令，例如 /skills。')
+    source = chat['provider']
+    result = client.post('/api/cli/command', {'chat_id': chat['id'], 'provider': source,
+                         'command': words[0], 'arguments': words[1] if len(words) > 1 else ''})
+    action = result['action']
+    if action == 'run_command':
+        run = client.post('/api/send', {'chat_id': chat['id'], 'provider': source, 'model': chat['model'],
+                          'mode': 'full', 'text': line, 'cli_command': result['cli_command']})
+        return _follow_sent(client, out, args, chat, run, 'full')
+    if action == 'new_chat':
+        result = client.post('/api/chats', {'project_id': chat['project_id'], 'provider': source, 'model': chat['model']})
+    elif action == 'stop':
+        result = client.post('/api/cancel', {'run_id': result['run_id']})
+    elif action == 'open_settings':
+        result = client.get('/api/cli/options', {'provider': source, 'chat_id': chat['id']})
+    elif action == 'open_models' and not result.get('model'):
+        result = client.get('/api/models', {'provider': source})
+    if out.json:
+        out.line(result)
+    else:
+        out.text(result.get('text') or json.dumps(result, ensure_ascii=False, indent=2))
+    return EXIT_ERROR if result.get('ok') is False or result.get('executed') is False else EXIT_OK
+
+
+def cmd_watch(client, out, args):
+    watcher = RunWatcher(client, out, args.run, args.chat, on_ask=args.on_ask, timeout=args.timeout,
+                         stream=args.stream, all_events=args.all_events, after=args.after)
+    try:
+        return watcher.run()
+    except KeyboardInterrupt:
+        out.info(f'\n已断开，任务继续；停止用 mw cancel {args.run}')
+        return EXIT_CANCELLED
+
+
+def cmd_input(client, out, args):
+    if args.input_id:
+        if not args.send_now or args.text or args.file:
+            raise CliError('--input-id 须配合 --send-now，且不再附加正文或文件。', EXIT_USAGE)
+        body = {'run_id': args.run, 'input_id': args.input_id, 'send_now': True}
+    else:
+        body = {'run_id': args.run, 'text': _message_text(args), **({'send_now': True} if args.send_now else {})}
+    data = client.post('/api/run/input', body)
+    out.line(data) if out.json else out.info(('回答已提交' if data.get('kind') == 'answer' else '正在立即发送补充' if args.send_now else '补充已排队') + f"（{data.get('id')}）")
+    return EXIT_OK
+
+
+def cmd_cancel(client, out, args):
+    data = client.post('/api/cancel', {'run_id': args.run}, timeout=15)
+    out.line(data or {'ok': True}) if out.json else out.info('已请求停止。')
+    return EXIT_OK
+
+
+def cmd_tool(client, out, args):
+    import mw_toolbox
+    import sqlite3
+    from native_tools import ToolError
+    if args.action in ('search', 'describe', 'call') and not args.name:
+        raise UsageHelp('此操作需要关键词或工具名。')
+    if args.action != 'call' and any(value is not None for value in (args.args, args.input, args.seen_rule)):
+        raise UsageHelp('--args、--input 和 --seen-rule 仅用于 call。')
+    try:
+        result = mw_toolbox.execute(args, client.data_dir)
+    except ToolError as exc:
+        if out.json:
+            out.line({'type': 'error', 'code': exc.code, 'error': str(exc), 'exit_code': EXIT_ERROR})
+            return EXIT_ERROR
+        raise CliError(str(exc), EXIT_ERROR) from None
+    except sqlite3.Error as exc:
+        raise CliError(f'无法访问工作台工具所需的本地数据库：{exc}', EXIT_ERROR) from None
+    out.line(result) if out.json else out.text(json.dumps(result, ensure_ascii=False, indent=2))
+    return EXIT_ERROR if result.get('isError') or result.get('timed_out') or result.get('exit_code') else EXIT_OK
+
+
+def cmd_api(client, out, args):
+    path = args.path if args.path.startswith('/') else '/' + args.path
+    if not path.startswith('/api/'):
+        raise CliError('只能访问 /api/ 下的接口。', EXIT_USAGE)
+    if urllib.parse.urlsplit(path).path == '/api/shutdown':
+        raise CliError('mw 不提供关闭后台；请关掉工作台窗口，后台会在空闲后自行退出。', EXIT_USAGE)
+    if args.method == 'GET':
+        data = client.get(path)
+    else:
+        body = json.loads(args.body) if args.body else {}
+        data = client.post(path, body)
+    out.line(data) if out.json else out.text(json.dumps(data, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- parser
+
+class HelpOnError(argparse.ArgumentParser):
+    """Missing or wrong arguments print this command's full help (stdout) instead of a bare usage line."""
+
+    def error(self, message):
+        self.print_help(sys.stdout)
+        sys.stdout.flush()
+        print(f'\n{self.prog}: {message}', file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_USAGE)
+
+
+class UsageHelp(CliError):
+    """Raised when a command got no usable input; main() prints that command's help."""
+
+    def __init__(self, message):
+        super().__init__(message, EXIT_USAGE)
+
+
+def _common(defaults=True):
+    # Sub-commands repeat the global options with SUPPRESS defaults so that
+    # "mw --json send …" and "mw send … --json" both work without one overwriting the other.
+    common = argparse.ArgumentParser(add_help=False)
+    kw = {} if defaults else {'default': argparse.SUPPRESS}
+    common.add_argument('--json', action='store_true', help='stdout 输出 JSON Lines，便于程序解析', **kw)
+    common.add_argument('-q', '--quiet', action='store_true', help='不在 stderr 输出进度', **kw)
+    common.add_argument('--data-dir', help='工作台数据目录（默认取本机设置或环境变量 MW_DATA_DIR）', **kw)
+    common.add_argument('--no-start', action='store_true', help='后台没运行时直接报错，不自动启动', **kw)
+    return common
+
+
+def build_parser():
+    common = _common(False)
+    parser = HelpOnError(prog='mw', parents=[_common()], description=(
+        '模型工作台命令行。进度写 stderr，结果写 stdout。退出码：0 完成，1 失败，2 用法错误，'
+        '3 等待回答，4 后台不可用，124 超时，130 已停止。不带参数或参数不全时显示帮助；'
+        'mw help <命令> 查看某个命令的用法。'))
+    sub = parser.add_subparsers(dest='command', metavar='命令')
+
+    def add(name, func, helptext, aliases=()):
+        p = sub.add_parser(name, parents=[common], help=helptext, description=helptext, aliases=list(aliases))
+        p.set_defaults(func=func, _parser=p)
+        return p
+
+    p = add('status', cmd_status, '后台是否运行、版本、是否有任务在跑')
+    p.add_argument('--start', action='store_true', help='没运行就启动')
+
+    add('start', lambda c, o, a: cmd_status(c, o, argparse.Namespace(start=True)), '确保后台在运行')
+
+    import mw_toolbox
+    p = add('tool', cmd_tool, '直接搜索、查看和调用工作台专用工具（本机执行，无需模型或后台）')
+    mw_toolbox.configure(p)
+
+    p = add('models', cmd_models, '列出来源和模型（* 为默认）')
+    p.add_argument('--provider', help='只看这个来源')
+    p.add_argument('--refresh', action='store_true', help='向来源重新拉取模型列表')
+
+    add('projects', cmd_projects, '列出项目')
+    p = add('project-add', cmd_project_add, '新建项目')
+    p.add_argument('name')
+    p.add_argument('path')
+
+    p = add('chats', cmd_chats, '列出项目里的对话（新的在前）')
+    p.add_argument('-p', '--project', help='项目 ID、名称或路径；默认按当前目录匹配')
+    p.add_argument('-n', '--limit', type=int, default=20)
+    p.add_argument('--all', action='store_true', help='包含已归档')
+
+    p = add('show', cmd_show, '显示对话内容')
+    p.add_argument('chat', help='对话 ID')
+    p.add_argument('-n', '--last', type=int, default=0, help='只显示最后 N 条')
+    p.add_argument('--tools', action='store_true', help='同时显示工具调用')
+
+    p = add('new', cmd_new, '新建对话，输出对话 ID')
+    p.add_argument('-p', '--project')
+    p.add_argument('--provider')
+    p.add_argument('-m', '--model')
+    p.add_argument('-t', '--title')
+    p.add_argument('--aux', metavar='名称',
+                   help='建在该项目的辅助工作里（测试、对比、探测等由模型发起的对话用这个，不占主项目会话列表）')
+
+    def watch_options(p):
+        p.add_argument('--timeout', type=float, help='最多等待秒数；到时退出码 124，任务继续')
+        p.add_argument('--on-ask', choices=['auto', 'prompt', 'exit', 'wait'], default='auto',
+                       help='模型提问时：prompt 在终端回答；exit 退出码 3 交给调用方；wait 一直等别处回答；'
+                            'auto=终端交互时 prompt，否则 exit')
+        p.add_argument('--stream', action='store_true', help='把流式文字实时写到 stderr')
+        p.add_argument('--all-events', action='store_true', help='--json 时连底层事件（delta/usage 等）一起输出')
+
+    p = add('send', cmd_send, '发消息并等待结果（默认新建对话）', aliases=['ask'])
+    p.add_argument('text', nargs='*', help='消息内容；写 - 时从标准输入读取；省略则显示本帮助')
+    p.add_argument('-f', '--file', help='从 UTF-8 文件读取消息')
+    p.add_argument('-c', '--chat', help='发到这个对话')
+    p.add_argument('-C', '--continue', dest='continue_', action='store_true', help='发到项目里最近的对话')
+    p.add_argument('-p', '--project', help='项目 ID、名称或路径；默认按当前目录匹配')
+    p.add_argument('--provider')
+    p.add_argument('-m', '--model')
+    p.add_argument('--mode', choices=['chat', 'read', 'full'], help='任务模式，默认跟工作台一致（full）')
+    p.add_argument('--effort', choices=['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                   help='本轮推理强度并保存到对话；default 跟随来源设置；省略则沿用对话已选强度。可用档位因模型而异')
+    p.add_argument('-t', '--title', help='新对话的标题')
+    p.add_argument('-d', '--detach', action='store_true', help='只启动，立即输出 run ID')
+    p.add_argument('--keep-running', action='store_true', help='Ctrl+C 只断开，不停止任务')
+    watch_options(p)
+
+    p = add('command', cmd_command, '在已有对话执行其 CLI 的 / 命令')
+    p.add_argument('-c', '--chat', required=True, help='目标 CLI 对话 ID')
+    p.add_argument('words', nargs='+', help='例如 /help、/skills 或 /skill 名称 要求')
+    p.add_argument('-d', '--detach', action='store_true', help='原生运行开始后立即返回')
+    p.add_argument('--keep-running', action='store_true', help='Ctrl+C 只断开，不停止任务')
+    watch_options(p)
+
+    p = add('watch', cmd_watch, '接着看一个运行中的任务，直到结束')
+    p.add_argument('run', help='run ID')
+    p.add_argument('-c', '--chat', help='对话 ID（用于取最终答复）')
+    p.add_argument('--after', type=int, default=0, help='从第几个事件之后开始')
+    watch_options(p)
+
+    p = add('input', cmd_input, '给运行中的任务送回答或补充')
+    p.add_argument('run')
+    p.add_argument('text', nargs='*', help='回答或补充；写 - 时从标准输入读取')
+    p.add_argument('-f', '--file')
+    p.add_argument('--send-now', action='store_true', help='立即交给支持 Send now 的 CLI；普通补充默认排队')
+    p.add_argument('--input-id', help='配合 --send-now，将指定的待送达补充及其他已排队补充立即送出')
+
+    p = add('cancel', cmd_cancel, '停止运行中的任务')
+    p.add_argument('run')
+
+    p = add('api', cmd_api, '直接调用后台 HTTP 接口（高级）')
+    p.add_argument('method', choices=['GET', 'POST'], type=str.upper)
+    p.add_argument('path', help='如 /api/quota 或 "/api/chat?id=…"')
+    p.add_argument('body', nargs='?', help='POST 的 JSON')
+
+    p = sub.add_parser('help', help='显示帮助：mw help [命令]', description='显示帮助：mw help [命令]')
+    p.add_argument('topic', nargs='?', help='命令名')
+    p.set_defaults(func=None, _help=True)
+    parser._commands = sub.choices
+    return parser
+
+
+def _fail(out, message, code):
+    if out.json:
+        out.line({'type': 'error', 'error': message, 'exit_code': code})
+    else:
+        print('mw: ' + message, file=sys.stderr, flush=True)
+    return code
+
+
+def main(argv=None):
+    _setup_streams()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, '_help', False):
+        target = parser._commands.get(args.topic) if args.topic else parser
+        if target is None:
+            parser.error(f'没有命令「{args.topic}」')
+        target.print_help()
+        return EXIT_OK
+    if not getattr(args, 'func', None):
+        parser.print_help()
+        return EXIT_OK
+    out = Output(as_json=args.json, quiet=args.quiet)
+    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+    client = Client(data_dir, autostart=not args.no_start, log=out.info)
+    try:
+        return args.func(client, out, args)
+    except UsageHelp as error:
+        args._parser.print_help()
+        print(f'\n{args._parser.prog}: {error}', file=sys.stderr, flush=True)
+        return error.code
+    except CliError as error:
+        return _fail(out, str(error), error.code)
+    except (OSError, ValueError) as error:
+        return _fail(out, str(error) or type(error).__name__, EXIT_ERROR)
+    except KeyboardInterrupt:
+        return EXIT_CANCELLED
+
+
+if __name__ == '__main__':
+    sys.exit(main())

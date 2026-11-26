@@ -1,0 +1,34 @@
+{
+  "kind": "community_dsh_plugin",
+  "repository": "https://github.com/uckkk/dsh-live-data",
+  "commit": "91e8bb5f8826d81ab67c936ef4b6ce05f2118af2",
+  "commit_message_head": "release: 0.1.1",
+  "commit_date": "2026-09-15T16:06:08Z",
+  "package": "dsh-live-data",
+  "version": "0.1.1",
+  "license": "MIT (package/LICENSE, GitHub API license.spdx_id=MIT)",
+  "retrieved": "2026-10-29 via raw.githubusercontent.com/<owner>/<repo>/<commit>/<path>; every file's git blob SHA-1 recomputed locally and equal to the commit tree",
+  "entry": "package/lib/index.js",
+  "review": {
+    "reviewed_files": ["package/package.json", "package/dsh.plugin.json", "package/cordis.patch.yml", "package/pnpm-lock.yaml", "package/lib/index.js", "package/lib/typert.host.js", "package/lib/client.js (header and imports only; browser bundle, never loaded by the bridge)"],
+    "install_scripts": "none (package.json has no scripts field)",
+    "dependencies": "zod 4.5.4 and @deepseek-ai/dsh-typert-protocol 0.1.1-rc.2 (lockfile). Neither is installed: the entry imports zod only via lib/typert.host.js, which the bridge does not load; typert-protocol resolves to the bridge's refusing shim. No npm install was run.",
+    "entry_behaviour": "inject=['tools']; apply() tries new LiveDataService(ctx) (TypertRemoteService subclass, settings panel) inside try/catch and falls back to DEFAULT_CONFIG; registers 10 tools via ctx.tools.register(defineTool(...)); each tool does HTTPS fetch to a fixed public endpoint and converts any network error into an output.error string.",
+    "local_side_effects": "Config file ~/.dsh/storages/live-data/config.json is read only in the LiveDataService constructor after super() and written only by updateConfig(); with the refusing shim super() throws first, so the bridge path neither reads nor writes it.",
+    "network_endpoints": ["open.er-api.com", "geocoding-api.open-meteo.com", "api.open-meteo.com", "registry.npmjs.org", "api.github.com", "pypi.tuna.tsinghua.edu.cn", "api.bilibili.com", "hq.sinajs.cn", "api.ip.sb"],
+    "credentials": "none used or read"
+  },
+  "files": [
+    {"path": "package/.gitignore", "git_blob_sha1": "3c4593898b1d436e8bae6bcf93d33dfdf968ea61", "sha256": "2f9aebd7a15d0a9e62d69bff1c888bb93ec5eab506a9db272de622defda4735c"},
+    {"path": "package/CHANGELOG.md", "git_blob_sha1": "b6e15e671ff9a669c469e22d6beefb8ba53e636d", "sha256": "4678a1608d5789a327a12480796e71247dcd05848ff22936d1ddc996cf893419"},
+    {"path": "package/LICENSE", "git_blob_sha1": "518dbef829d10203f46768b66eaaf31246d29369", "sha256": "5c5d5f7e2f45f50db80f1a306f5f9c0552f62a0bf1abddb3c6dfb078e5b0d6fe"},
+    {"path": "package/README.md", "git_blob_sha1": "1b7252058c2ab53907fa37cc14c2e1ab0582ab27", "sha256": "dbc62389d57cd53c3c9be76d5d2d617304322ecb69c65520a7d1d122a4f3f525"},
+    {"path": "package/cordis.patch.yml", "git_blob_sha1": "616d37d492aa185ac8deccaee1bb96d44a66e0d4", "sha256": "fa5cc86981d47a1b52181739fe66d1b014376ecd1b020a673b97633340ecbee8"},
+    {"path": "package/dsh.plugin.json", "git_blob_sha1": "d4ba39965cfe26a761d172c9ae7971f272b51ddc", "sha256": "a27b2775a60cf4fab09fe453ed5273fdae249d17587d84c0a163bef83f891968"},
+    {"path": "package/lib/client.js", "git_blob_sha1": "1bdf986f1a3ef539c0445d045bab8807b0fc3e0e", "sha256": "36bff5cdb509ef19d5f1fe71a1a6462dc28d2777b80700321a1a62ab45174aad"},
+    {"path": "package/lib/index.js", "git_blob_sha1": "630250fc5ba1e689f2dbda75b99a7357dd85b4b8", "sha256": "1d071309f8591dfc31103612b38049deec8af217f81fd635a6d0da592d48be9f"},
+    {"path": "package/lib/typert.host.js", "git_blob_sha1": "002ece2a3035953d5c25e2ea97964b9a6f107fe5", "sha256": "c5f48ee1dfc5a8951726f4078ec01d70c4e053ff9cc41e4025b273566098a936"},
+    {"path": "package/package.json", "git_blob_sha1": "97b83c292fefc72dfa224fbfccadb64052f8a3ac", "sha256": "2aa56fb1a53c9bb222542d226e437dad6d3b7f7f75a0f46ccce0478a27734dcb"},
+    {"path": "package/pnpm-lock.yaml", "git_blob_sha1": "74de8b13ee55c42c44cebd8845cf090486286432", "sha256": "6eda6bf527aaa43f4f18b91c0b19404f0e9da9ac214471ff11a59ec7a283fad5"}
+  ]
+}

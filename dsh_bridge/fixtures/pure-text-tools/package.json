@@ -1,0 +1,11 @@
+{
+  "name": "mw-fixture-pure-text-tools",
+  "version": "0.0.1",
+  "description": "Controlled fixture: pure-tool DSH plugin using only ctx.tools + defineTool (no network, no credentials).",
+  "type": "module",
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  }
+}

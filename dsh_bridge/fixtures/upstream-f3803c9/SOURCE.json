@@ -1,0 +1,87 @@
+{
+  "repo": "https://github.com/deepseek-ai/deepseek-harness",
+  "files": [
+    {
+      "fixture": "tool-ask-user/package.json",
+      "upstream": "packages/interaction/tool-ask-user/package.json",
+      "sha256": "19cfb9fb45b8d4697c57413a9a51ee510f018ee45a519e56e2cf059b62113665"
+    },
+    {
+      "fixture": "tool-ask-user/src/index.ts",
+      "upstream": "packages/interaction/tool-ask-user/src/index.ts",
+      "sha256": "e3699b7ff7fe8b57172ffcecf044281a88120edb62dbd4d0236319b93b5958ec"
+    },
+    {
+      "fixture": "skill-office/package.json",
+      "upstream": "packages/skill/skill-office/package.json",
+      "sha256": "f5a0600af783003f5215ae04ceade4c06bfb3dd46d181a66e154222731aa7639"
+    },
+    {
+      "fixture": "skill-office/src/index.ts",
+      "upstream": "packages/skill/skill-office/src/index.ts",
+      "sha256": "e0f74bf63193aec6aa9bd65f0975e0ec9409ad4f40bef6a4a5b0f0e4aff69950"
+    },
+    {
+      "fixture": "skill-office/assets/office/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office/SKILL.md",
+      "sha256": "d5b9c95af707c95ca5d2d92cd7af21d04811dd8e88b99518947bdde11f2d9885"
+    },
+    {
+      "fixture": "skill-office/assets/office-docx/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-docx/SKILL.md",
+      "sha256": "e549651654c9aa7dfcb46cd9b9c6e44b6433f48581eb903c75dff1688f41c818"
+    },
+    {
+      "fixture": "skill-office/assets/office-pptx/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-pptx/SKILL.md",
+      "sha256": "3d2f09443f4ac82b4989ff100fc095c7b3e518dbb606df1c260ea1175eca056f"
+    },
+    {
+      "fixture": "skill-office/assets/office-xlsx/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-xlsx/SKILL.md",
+      "sha256": "5b16d47b06d0b545c99c72f25ba6bd7063843adf2d487b1b0aee5b1f0d6db80e"
+    },
+    {
+      "fixture": "skill-office/assets/office-render/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-render/SKILL.md",
+      "sha256": "7ad77f63958bc5e69b1d5b2ebd2dac36eeaa4737563f72c7a941c2e22bfd551c"
+    },
+    {
+      "fixture": "skill-office/assets/office-recalculate/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-recalculate/SKILL.md",
+      "sha256": "acc3729600af3660348944f0145f36359d60dabd349660947d6740d73feaceaf"
+    },
+    {
+      "fixture": "skill-office/assets/office-export-pdf/SKILL.md",
+      "upstream": "packages/skill/skill-office/assets/office-export-pdf/SKILL.md",
+      "sha256": "f474f6e2daa61875f4a1e346a83bf566e934ef9469de7b04ca2d137b66630723"
+    },
+    {
+      "fixture": "tool-todo/package.json",
+      "upstream": "packages/todo/tool-todo/package.json",
+      "sha256": "e5eda017cbae42cdcfb1a8af129c8c1e54c73ed1154dd021ff621ca35e249ba3"
+    },
+    {
+      "fixture": "tool-todo/src/index.ts",
+      "upstream": "packages/todo/tool-todo/src/index.ts",
+      "sha256": "80559ed95b7fc9c1dc083312f187885254bf2c1498d0f7a079dad21427d24def"
+    },
+    {
+      "fixture": "tool-todo/src/types.ts",
+      "upstream": "packages/todo/tool-todo/src/types.ts",
+      "sha256": "33868cc6852c37d188c79329e0a48c9206adc3c82521f2e52e492c25e0381bbe"
+    },
+    {
+      "fixture": "browser-use-playwright-mcp/package.json",
+      "upstream": "packages/experimental/browser-use-playwright-mcp/package.json",
+      "sha256": "3ac45b1656ab3d61c710f2f7718288de52a9815efb1176047ffe9bd4f4d4d025"
+    },
+    {
+      "fixture": "browser-use-playwright-mcp/src/index.ts",
+      "upstream": "packages/experimental/browser-use-playwright-mcp/src/index.ts",
+      "sha256": "886ee8f590fc8d2a7146378749ea2455b32b02b4a3cb8009159c9b4040a4bf3c"
+    }
+  ],
+  "license": "MIT",
+  "commit": "f3803c96974ad4a94195fb97e5c637e9c2a3afe3"
+}

@@ -1,0 +1,12 @@
+{
+  "name": "dsh-live-data",
+  "description": "实时数据聚合：10 个工具从 8 个免密钥公开接口拉取模型自身没有的实时数据（汇率/天气/npm/GitHub/PyPI/B站/A股/大盘/金价/IP），并在设置面板配置各工具的默认参数。",
+  "version": "0.1.1",
+  "entry": {
+    "name": "dsh-live-data",
+    "inject": []
+  },
+  "client": {
+    "platform": "web"
+  }
+}

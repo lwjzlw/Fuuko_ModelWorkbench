@@ -1,0 +1,21 @@
+/* CLI-specific settings and commands; inherit the application's palette. */
+.cli-source-row,.cli-default-actions,.cli-command-execute,.cli-command-head{display:flex;align-items:center;gap:10px}
+.cli-source-row{margin:14px 0}.cli-source-row>label{white-space:nowrap;font-size:13px}.cli-source-row>select{min-width:0;flex:1}.cli-source-row>button{flex:none}
+.cli-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.cli-tabs>button{border:0;border-bottom:2px solid transparent;background:transparent;color:var(--muted);font:inherit;padding:9px 18px;cursor:pointer}
+.cli-tabs>button[aria-selected=true]{color:var(--fg);border-bottom-color:currentColor;font-weight:600}
+.cli-default-actions{justify-content:flex-end;flex-wrap:wrap}.cli-group-title{font-size:13px;margin:12px 0 0;padding:8px 0 4px;border-top:1px solid var(--line)}
+.cli-dialog #cliProfileHint{margin:8px 0}.cli-dialog .cli-settings-body{max-height:min(43vh,430px)}
+.cli-command-list{max-height:min(42vh,420px);overflow:auto;margin:12px 0;display:flex;flex-direction:column;gap:10px}
+.cli-command-row{padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.cli-command-head{flex-wrap:wrap;gap:8px}.cli-command-head>strong{font-size:13px;font-weight:500}.cli-command-head>code{font-size:13px}.cli-command-kind{font-size:12px;padding:3px 7px;border-radius:5px;background:color-mix(in srgb,var(--fg) 5%,var(--bg));color:var(--muted);margin-left:auto;white-space:nowrap}.cli-command-kind.native{color:var(--fg)}
+.cli-command-row .field-hint{margin:8px 0}.cli-command-usage{display:block;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}.cli-command-execute>input{flex:1;min-width:0;font-family:ui-monospace,Consolas,monospace}.cli-command-execute>button{flex:none}
+.cli-command-suggestions{display:flex;flex-direction:column;gap:2px;max-height:220px;overflow:auto;padding:6px;border-top:1px solid var(--line);margin:0 10px}
+.cli-command-suggestion{font:inherit;font-size:12px;text-align:left;background:transparent;border:0;border-radius:5px;color:var(--fg);padding:7px 9px;cursor:pointer}.cli-command-suggestion:hover,.cli-command-suggestion:focus{background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.cli-api-binding{padding:12px;border:1px solid var(--line);border-radius:8px;display:grid;gap:8px}.cli-api-binding label{font-size:13px;display:grid;gap:6px}.cli-api-binding select{width:100%}
+#cliCommandsButton{font-family:ui-monospace,Consolas,monospace;font-size:18px;font-weight:600}
+.cli-terminal-entry{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:8px 0 12px}
+.native-terminal-dialog{width:min(1100px,94vw);max-width:94vw;padding:16px}
+.native-terminal-dialog iframe{display:block;width:100%;height:min(70vh,720px);margin-top:12px;border:0;border-radius:6px;background:#15171a}
+.cli-dialog [hidden],.cli-api-binding[hidden],.cli-command-suggestions[hidden]{display:none!important}
+@media(max-width:600px){.cli-source-row{flex-wrap:wrap}.cli-source-row>select{flex-basis:65%}.cli-default-actions{justify-content:flex-start}.cli-command-kind{margin-left:0}.cli-dialog .cli-settings-body{max-height:38vh}.cli-command-list{max-height:36vh}.cli-command-execute{gap:6px}.cli-tabs>button{padding:8px 14px}}

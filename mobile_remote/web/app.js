@@ -1,0 +1,1481 @@
+/* MW Remote: a foreground-only client. The computer remains the source of truth. */
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const BASE = new URL('./', location.href);
+  const WEB_VERSION = '1.8.0';
+  let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
+  const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
+  const PREFIX = 'mw-remote-v1:';
+  const storage = {
+    read(key, fallback) { try { return JSON.parse(localStorage.getItem(PREFIX + key)) ?? fallback; } catch { return fallback; } },
+    write(key, value) { try { localStorage.setItem(PREFIX + key, JSON.stringify(value)); return true; } catch { return false; } },
+    clear() { for (const key of Object.keys(localStorage)) if (key.startsWith(PREFIX)) localStorage.removeItem(key); }
+  };
+  const state = { token: storage.read('token', ''), bootstrap: null, chats: [], active: [], chat: null, run: null,
+    selected: storage.read('selected', ''), project: '', query: '', archived: false, next: null, limit: 40,
+    connected: false, chatReady: false, lastSync: 0, busy: false, syncing: false, syncVisual: false, again: false, againVisual: false, generation: 0, timer: 0, paused: false,
+    drafts: storage.read('drafts', {}), requests: storage.read('requests', {}), cached: storage.read('cache', null),
+    rendered: '', bootstrapAt: 0, controllers: new Set(), modelGeneration: 0,
+    view: 'chat', settingsTab: 'connection', modes: storage.read('modes', {}), settingsScroll: 0, messageScroll: 0,
+    processData: null, processBusy: false, quotaData: null, quotaBusy: false, quotaPending: new Set(), quotaCollapsed: new Set(), quotaAll: false, quotaLoading: false, quotaFolding: 0, quotaPoll: null, release: null, releaseBusy: false, updateBusy: false, editId: null,
+    knownActive: null, newContent: false, attachments: storage.read('attachments', {}) };
+  state.settingsTab = storage.read('settingsTab', 'connection');
+  const labels = { running: '进行中', pending: '处理中', complete: '已完成', completed: '已完成', error: '调用未完成', cancelled: '已停止', waiting: '等待回答' };
+  const visible = () => !state.paused && document.visibilityState !== 'hidden';
+  const date = value => { const d = new Date(value); return Number.isNaN(+d) ? '' : d.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }); };
+  // 会话列表时间：今天 14:05 / 昨天 / 周三 / 11/02
+  function listTime(value) {
+    const d = new Date(value); if (Number.isNaN(+d)) return '';
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = Math.floor((today - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+    if (day <= 0) return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    if (day === 1) return '昨天';
+    if (day < 7) return '周' + '日一二三四五六'[d.getDay()];
+    return (d.getMonth() + 1) + '/' + d.getDate();
+  }
+  function dayBucket(value) {
+    const d = new Date(value); if (Number.isNaN(+d)) return '更早';
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = Math.floor((today - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+    return day <= 0 ? '今天' : day === 1 ? '昨天' : day < 7 ? '本周' : '更早';
+  }
+  const icon = name => { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); svg.setAttribute('class', 'icon'); svg.setAttribute('aria-hidden', 'true'); use.setAttribute('href', '#i-' + name); svg.append(use); return svg; };
+  let toastTimer = 0;
+  // 轻提示：成功类反馈不占用顶部警告条；可带一个点击动作。
+  function toast(text, action) {
+    const node = $('toast'); clearTimeout(toastTimer);
+    node.textContent = text; node.hidden = false; node.classList.toggle('actionable', !!action); node.onclick = action ? () => { node.hidden = true; action(); } : null;
+    toastTimer = setTimeout(() => { node.hidden = true; }, action ? 6000 : 2200);
+  }
+  const buzz = ms => { try { navigator.vibrate?.(ms); } catch {} };
+  const element = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = String(text); return node; };
+  function skeletonLines(widths) {
+    const box = document.createDocumentFragment();
+    for (const w of widths) box.append(element('span', 'skeleton-line ' + w));
+    return box;
+  }
+  function emptyBlock(title, detail, iconName = 'chat') {
+    const box = element('div', 'empty empty-state');
+    box.append(icon(iconName), element('strong', '', title));
+    if (detail) box.append(element('p', '', detail));
+    return box;
+  }
+  function errorBlock(text) {
+    const box = element('div', 'error-state');
+    box.append(icon('alert'), element('p', '', text));
+    return box;
+  }
+  function skeletonList(count = 5) {
+    const wrap = element('div', 'skeleton-list'); wrap.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < count; i++) {
+      const row = element('div', 'skeleton-row');
+      row.append(skeletonLines([i % 2 ? 'w-70 lg' : 'w-55 lg', 'w-40']));
+      wrap.append(row);
+    }
+    return wrap;
+  }
+  function skeletonMessages() {
+    const wrap = element('div', 'skeleton-messages'); wrap.setAttribute('aria-hidden', 'true');
+    const u = element('div', 'skeleton-msg-user'); u.append(skeletonLines(['w-85', 'w-55']));
+    const a1 = element('div', 'skeleton-msg-ai'); a1.append(skeletonLines(['w-25', 'w-100 lg', 'w-85', 'w-70']));
+    const a2 = element('div', 'skeleton-msg-ai'); a2.append(skeletonLines(['w-100', 'w-85', 'w-40']));
+    wrap.append(u, a1, a2);
+    return wrap;
+  }
+  function skeletonProcesses() {
+    const wrap = document.createDocumentFragment();
+    for (let i = 0; i < 3; i++) {
+      const row = element('div', 'process-row');
+      row.append(element('span', 'skeleton-line w-70'), element('span', 'skeleton-line w-55'), element('small', 'skeleton-line w-85'));
+      wrap.append(row);
+    }
+    return wrap;
+  }
+  function skeletonQuota() {
+    const grid = element('div', 'quota-grid'); grid.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 2; i++) {
+      const card = element('div', 'skeleton-card');
+      card.append(skeletonLines(['w-40 lg', 'w-55 xl', 'w-85', 'w-25']));
+      grid.append(card);
+    }
+    return grid;
+  }
+  function skeletonViewer() {
+    const box = element('div', 'viewer-loading skeleton-messages'); box.setAttribute('aria-label', '正在读取…');
+    box.append(skeletonLines(['w-55 lg', 'w-100', 'w-85', 'w-100', 'w-70', 'w-40']));
+    return box;
+  }
+  function notice(text = '') { $('notice').textContent = text; $('notice').hidden = !text; }
+  function errorText(error) { return error?.name === 'AbortError' ? '连接超时，输入已保留。请同步后重试。' : (error?.message || '连接未完成，请稍后重试。'); }
+  function uuid() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
+    const h = [...bytes].map(v => v.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+  }
+  async function api(path, body) {
+    const controller = new AbortController(), mutation = body !== undefined;
+    if (!mutation) state.controllers.add(controller);
+    const timeout = setTimeout(() => controller.abort(), mutation ? (path === 'api/quota' ? 130000 : 60000) : 35000);
+    const headers = { Authorization: 'Bearer ' + state.token, Accept: 'application/json' };
+    let key;
+    if (mutation) {
+      headers['Content-Type'] = 'application/json';
+      key = JSON.stringify([path, body]);
+      const previous = state.requests[key];
+      headers['X-Request-ID'] = previous?.id || uuid();
+      state.requests[key] = { id: headers['X-Request-ID'], created: previous?.created || Date.now(), chatId: previous?.chatId || body.chat_id || (path === 'api/chat/update' ? body.id : path === 'api/quota' ? '' : state.selected) };
+      if (!storage.write('requests', state.requests)) { clearTimeout(timeout); throw new Error('设备无法保存发送凭据，请释放存储空间后重试。'); }
+    }
+    try {
+      const response = await fetch(new URL(path, BASE), { method: mutation ? 'POST' : 'GET', headers,
+        body: mutation ? JSON.stringify(body) : undefined, signal: controller.signal, cache: 'no-store', credentials: 'omit', redirect: 'error' });
+      let data;
+      try { data = await response.json(); } catch { throw new Error('电脑暂时无法连接，输入已保留。'); }
+      if (!response.ok) {
+        // 5xx / 409 can mean an accepted operation whose response was lost. Retain its ID.
+        if (key && (path === 'api/quota' || response.status >= 400 && response.status < 500 && ['remote_error', 'unauthorized'].includes(data.code))) { delete state.requests[key]; storage.write('requests', state.requests); }
+        const error = new Error(typeof data.error === 'string' ? data.error : '请求未完成'); error.status = response.status;
+        if (response.status === 401) { state.connected = false; error.message = '连接口令无效或已更换，请在设置中重新连接。'; }
+        if (response.status === 409) error.message += ' 请先同步核对消息；再次提交相同内容会沿用原请求编号。';
+        throw error;
+      }
+      if (key) { delete state.requests[key]; storage.write('requests', state.requests); }
+      return data;
+    } finally { clearTimeout(timeout); state.controllers.delete(controller); }
+  }
+  function saveDraft() {
+    if (!state.selected) return;
+    state.drafts[state.selected] = $('prompt').value;
+    storage.write('drafts', state.drafts);
+  }
+  function selectedProvider() { return state.bootstrap?.providers?.find(p => p.id === state.chat?.provider); }
+  // 运行中补充怎样送达：Kimi 等可「立即发送」的会打断当前轮次马上发出；不能插话的 CLI 等本轮结束再送达。
+  function followupHint() {
+    const p = selectedProvider();
+    if (p?.supports_send_now && p?.send_now_mode === 'interrupt') return '补充会立即打断当前轮次并马上发送…';
+    if (p?.supports_send_now) return '补充会立即交给正在运行的 CLI…';
+    if (p?.supports_steer === false) return '补充会在当前 CLI 轮次结束后送达…';
+    return '补充或调整要求…';
+  }
+  // 运行中补充可带图片或文件：只限 CLI 来源且其接入能传图片（API 来源要等本轮结束）；回答提问时不带附件。
+  function followupFiles() {
+    const p = selectedProvider();
+    return isRunning() && !state.run?.waiting && ['cli', 'cli_api'].includes(p?.kind) && p?.supports_images !== false;
+  }
+  function supportsInput() { const p = selectedProvider(); return typeof p?.supports_input === 'boolean' ? p.supports_input : !['cli', 'external_cli'].includes(p?.source_kind || p?.kind); }
+  function isRunning() { return state.run?.status === 'running'; }
+  function pendingRequest() { return Object.entries(state.requests).find(([key, value]) => value.chatId === state.selected && !['api/chats', 'api/quota'].includes(JSON.parse(key)[0])); }
+  // 输入框随内容增高，最多约三分之一屏，之后在框内滚动。
+  function fitPrompt() {
+    const box = $('prompt'); box.style.height = 'auto';
+    box.style.height = Math.min(box.scrollHeight + 2, Math.round(innerHeight * 0.34)) + 'px';
+  }
+  function renderControls() {
+    $('workspace').hidden = !state.token || state.view === 'settings'; $('welcome').hidden = !!state.token || state.view === 'settings'; $('settingsPage').hidden = state.view !== 'settings';
+    $('connection').textContent = !state.token ? '未连接' : state.syncVisual ? '正在同步…' : state.connected ? '电脑已连接' : '未连接电脑 · 显示缓存';
+    $('connection').dataset.state = !state.token ? 'off' : state.syncVisual ? 'sync' : state.connected ? 'on' : 'cache';
+    $('sync').setAttribute('aria-busy', String(!!state.syncVisual));
+    $('syncTime').textContent = state.lastSync ? `上次同步 ${date(state.lastSync)}${state.connected ? '' : ' · 缓存内容'}` : '尚未同步';
+    $('sync').disabled = !state.token || state.syncVisual;
+    $('newChat').disabled = !state.connected || state.busy;
+    $('prompt').disabled = !state.chat || state.chat.origin === 'delegation';
+    $('chatOptions').disabled = !state.chat || !state.chatReady || state.busy;
+    $('openFiles').disabled = !state.chat || !state.connected;
+    $('send').textContent = isRunning() ? (state.run.waiting ? '回答' : '补充') : '发送';
+    const pending = pendingRequest();
+    const files = draftFiles(), readyFiles = (!isRunning() || followupFiles()) && files.some(a => a.status === 'ready');
+    $('send').disabled = !state.connected || !state.chatReady || !state.chat || state.busy || !!pending || (!$('prompt').value.trim() && !readyFiles) || files.some(a => a.status === 'uploading') || (isRunning() && !supportsInput()) || state.chat.origin === 'delegation';
+    $('attach').disabled = !state.chat || !state.connected || state.busy || (isRunning() && !followupFiles()) || state.chat.origin === 'delegation';
+    $('attach').title = isRunning() ? (followupFiles() ? '给补充附加图片或文件' : state.run?.waiting ? '回答提问时不能附加文件' : '当前来源的运行中补充不能带附件，结束后再添加') : '添加文件或图片';
+    $('stop').hidden = !isRunning(); $('stop').disabled = !state.connected || state.busy;
+    $('logout').disabled = state.busy;
+    $('pendingPanel').hidden = !pending || state.busy;
+    $('pendingText').textContent = pending ? '上次提交结果待核对。请先同步查看消息，再核对原提交；核对操作不会重复执行同一请求。' : '';
+    $('retryPending').disabled = !state.connected || state.busy;
+    $('dismissPending').disabled = state.busy;
+    // 平时不占空间；只有离线或不能补充时才提示。
+    const hint = !state.token || !state.chat ? '' : !state.connected ? '当前显示缓存；联网后同步。草稿保留在手机，不会自动发送。' : isRunning() && !supportsInput() ? '此 CLI 不支持运行中补充；可先写草稿，等本轮结束。' : state.chat.origin === 'delegation' ? '子任务会话只读，请在电脑上查看。' : '';
+    $('composerHint').textContent = hint; $('composerHint').hidden = !hint;
+    $('effortSelect').disabled = !state.chat || !state.chatReady || state.busy || !state.connected;
+    $('prompt').placeholder = isRunning() ? (state.run.waiting ? '输入你的回答…' : supportsInput() ? followupHint() : '下一轮消息草稿…') : '输入消息…';
+    $('settingsConnectionState').textContent = !state.token ? '未配置口令' : state.syncVisual ? '正在连接并同步…' : state.connected ? '电脑已连接' : '离线 · 显示上次同步内容';
+    $('settingsSyncTime').textContent = state.lastSync ? date(state.lastSync) : '尚未同步';
+    $('reconnect').disabled = !state.token || state.syncVisual;
+    fitPrompt();
+  }
+  // 辅助工作（模型自己发起的测试、对比等）挂在所属项目下面，不与主项目并列；最近会话列表里也不出现。
+  function projectCaption(project) {
+    if (project?.kind !== 'auxiliary') return project?.name || project?.id || '';
+    const owner = state.bootstrap?.projects?.find(p => p.id === project.parent_project_id);
+    return (owner ? (owner.name || owner.id) + ' · ' : '') + '辅助 · ' + (project.name || project.id);
+  }
+  function projectOptions(select) {
+    const entries = (state.bootstrap?.projects || []).filter(p => !p.archived), main = entries.filter(p => p.kind !== 'auxiliary'), ids = new Set(main.map(p => p.id));
+    for (const project of main) {
+      select.add(new Option(project.name || project.id, project.id));
+      for (const aux of entries.filter(p => p.kind === 'auxiliary' && p.parent_project_id === project.id)) select.add(new Option('\u3000└ 辅助 · ' + (aux.name || aux.id), aux.id));
+    }
+    for (const aux of entries.filter(p => p.kind === 'auxiliary' && !ids.has(p.parent_project_id))) select.add(new Option('辅助 · ' + (aux.name || aux.id), aux.id));
+  }
+  function renderProjects() {
+    const filter = $('projectFilter'); filter.replaceChildren(new Option('全部项目', ''));
+    projectOptions(filter);
+    filter.value = state.project;
+  }
+  function activeFor(id) { return state.active.find(r => r.id === id || r.chat_id === id); }
+  function chatRow(chat) {
+    const active = activeFor(chat.id);
+    const button = element('button', 'chat-row' + (chat.id === state.selected ? ' selected' : '') + (active ? (active.waiting ? ' is-waiting' : ' is-active') : '')); button.type = 'button'; button.dataset.chatId = chat.id;
+    button.append(element('strong', '', chat.title || '新对话'));
+    if (active) button.append(element('span', 'status-pill ' + (active.waiting ? 'waiting' : 'running'), active.waiting ? '等你回答' : '执行中'));
+    else { const time = element('time', '', listTime(chat.updated_at)); if (chat.updated_at) time.dateTime = chat.updated_at; button.append(time); }
+    const project = state.bootstrap?.projects?.find(p => p.id === chat.project_id), meta = element('span', 'chat-meta');
+    const projectName = project ? projectCaption(project) : chat.project_name;
+    if (projectName) meta.append(element('span', 'project-tag', projectName));
+    if (chat.model) meta.append(element('span', '', chat.model));
+    if (meta.childNodes.length) button.append(meta);
+    const draft = (state.drafts[chat.id] || '').trim();
+    if (draft && chat.id !== state.selected) { const line = element('span', 'draft'); line.append(element('b', '', '草稿 '), document.createTextNode(draft.replace(/\s+/g, ' ').slice(0, 80))); button.append(line); }
+    button.setAttribute('aria-label', [chat.title || '新对话', active ? (active.waiting ? '等你回答' : '正在执行') : '', projectName, draft ? '有草稿' : ''].filter(Boolean).join('，'));
+    button.addEventListener('click', () => chooseChat(chat.id));
+    return button;
+  }
+  function renderList() {
+    const list = $('chatList'); list.replaceChildren();
+    const rows = state.project && state.query ? state.chats.filter(c => (c.title || '').toLocaleLowerCase().includes(state.query.toLocaleLowerCase())) : state.chats;
+    // 执行中/等回答的会话置顶，其余按日期分组。
+    const running = rows.filter(c => activeFor(c.id)), rest = rows.filter(c => !activeFor(c.id));
+    if (running.length) { list.append(element('p', 'chat-group-label', '进行中')); for (const chat of running) list.append(chatRow(chat)); }
+    let bucket = '';
+    for (const chat of rest) {
+      const next = dayBucket(chat.updated_at);
+      if (next !== bucket && (running.length || bucket || next !== '今天')) list.append(element('p', 'chat-group-label', next));
+      bucket = next; list.append(chatRow(chat));
+    }
+    if (!rows.length) {
+      if (state.syncing && !state.lastSync) list.append(skeletonList(5));
+      else if (state.query) list.append(emptyBlock('没有匹配的会话。', '尝试更换搜索关键词或清除项目筛选。', 'search'));
+      else if (state.connected) list.append(emptyBlock('暂无会话，点右上角新建。', '点击顶部「新会话」在电脑项目里发起对话。', 'chat'));
+      else list.append(emptyBlock('暂无缓存，连接后同步会话。', '检查电脑连接桥运行状态后点击右上角同步。', 'sync'));
+    }
+    $('moreChats').hidden = state.project || state.next == null;
+    const waiting = state.active.filter(r => r.waiting).length;
+    document.title = (waiting ? '(' + waiting + ') ' : '') + 'MW 遥控';
+  }
+  function renderChat(forceScroll = false) {
+    const chat = state.chat; refreshEffort();
+    $('chatTitle').textContent = chat?.title || '选择一个会话';
+    const project = state.bootstrap?.projects?.find(p => p.id === chat?.project_id);
+    $('chatMeta').textContent = chat ? [project?.name, chat.model, chat.archived ? '已归档' : ''].filter(Boolean).join(' · ') : '由电脑上的 MW 执行';
+    const messages = chat?.messages || [], live = isRunning() ? state.run.output + state.run.draft : '';
+    const loadingChat = !!chat && !state.chatReady && !messages.length && !live && state.syncing;
+    const signature = JSON.stringify([chat?.id, messages, live, loadingChat]);
+    if (signature !== state.rendered) {
+      const area = $('messages'), nearEnd = area.scrollHeight - area.scrollTop - area.clientHeight < 150, previousTop = area.scrollTop;
+      const oldSelection = getSelection();
+      // Do not destroy a user's text selection during foreground polling.
+      if (!forceScroll && oldSelection && !oldSelection.isCollapsed && area.contains(oldSelection.anchorNode)) { renderRun(); renderControls(); return; }
+      const fragment = document.createDocumentFragment();
+      if (!chat) fragment.append(emptyBlock('选择已有会话，或新建会话。', '会话与运行状态保存在电脑上的模型工作台。', 'chat'));
+      else if (loadingChat) fragment.append(skeletonMessages());
+      else if (!messages.length && !live) fragment.append(emptyBlock('发送一条消息开始工作。', '可在下方输入消息，或附加本机文件与图片。', 'chat'));
+      let hasPending = false;
+      for (const message of messages) {
+        const article = element('article', 'message ' + (message.role === 'user' ? 'user' : 'assistant')); if (message.id) article.dataset.messageId = message.id;
+        const heading = element('div', 'message-header'); heading.append(element('strong', '', message.role === 'user' ? '你' : message.role === 'assistant' ? 'MW' : '系统'), element('time', '', date(message.created_at)));
+        const pending = message.role === 'assistant' && message.status === 'pending'; if (pending) hasPending = true;
+        const text = pending && live ? live : message.content || (pending ? '正在处理…' : '');
+        if (text) { const copy = element('button', 'copy'); copy.type = 'button'; copy.append(icon('copy')); copy.setAttribute('aria-label', '复制消息'); copy.title = '复制'; copy.addEventListener('click', () => copyText(text)); heading.append(copy); }
+        const content = element('div', 'message-content');
+        if (window.MWMarkdown?.render) window.MWMarkdown.render(content, text); else content.textContent = text;
+        article.append(heading, content);
+        if (message.attachments?.length) { const box = element('div', 'message-files'); for (const a of message.attachments) box.append(element('span', '', (a.kind === 'image' ? '🖼 ' : '📄 ') + (a.name || '附件'))); article.append(box); }
+        if (['error', 'cancelled'].includes(message.status)) article.append(element('p', 'message-status', labels[message.status]));
+        if (message.process?.length) { const details = element('details'); details.append(element('summary', '', '工作过程'), element('pre', '', message.process.map(p => p.text || '').join('\n\n'))); article.append(details); }
+        if (message.tools?.length) { const details = element('details'); details.append(element('summary', '', '工具回执 · ' + message.tools.length + ' 项')); for (const tool of message.tools) { const row = element('details'); row.append(element('summary', '', `${tool.name || '工具'} · ${labels[tool.status] || tool.status || '已记录'}`), element('pre', '', JSON.stringify({ arguments: tool.arguments, result: tool.result }, null, 2))); details.append(row); } article.append(details); }
+        if (message.usage) article.append(element('p', 'hint usage-summary', usageSummary(message.usage)));
+        fragment.append(article);
+      }
+      if (live && !hasPending) { const article = element('article', 'message assistant'), content = element('div', 'message-content'); if (window.MWMarkdown?.render) window.MWMarkdown.render(content, live); else content.textContent = live; article.append(element('div', 'message-header', 'MW · 正在执行'), content); fragment.append(article); }
+      const changedChat = !state.rendered.startsWith(JSON.stringify([chat?.id]).slice(0, -1));
+      area.replaceChildren(fragment); state.rendered = signature;
+      if (state.view === 'settings') area.scrollTop = state.messageScroll;
+      else if (forceScroll || nearEnd) { area.scrollTop = area.scrollHeight; state.newContent = false; stickToEnd(); }
+      else { area.scrollTop = previousTop; if (!changedChat) state.newContent = true; }
+      updateJump(); renderRail();
+    }
+    renderRun(); renderControls();
+  }
+  // 公式字体、代码块晚一步排版会撑高内容；在下一帧和字体就绪后再贴底一次。
+  function stickToEnd() {
+    const area = $('messages'), stick = () => { if (state.view !== 'settings' && area.scrollHeight - area.scrollTop - area.clientHeight < 400) area.scrollTop = area.scrollHeight; updateJump(); };
+    requestAnimationFrame(stick); document.fonts?.ready?.then(() => { stick(); renderRail(); }).catch(() => {});
+  }
+
+  // 轮次跳转条：每条你的消息一个刻度，按它在对话中的位置排布；滑动时浮现，可点按或拖动跳转。
+  let railTimer = 0, railDragging = false, railActive = -1;
+  function railNodes() { return [...$('messages').querySelectorAll('.message.user')]; }
+  function railText(node, index) {
+    const text = (node.querySelector('.message-content')?.textContent || '').replace(/\s+/g, ' ').trim() || '（空消息）';
+    return { index: index + 1, text: text.length > 60 ? text.slice(0, 60) + '…' : text };
+  }
+  function renderRail() {
+    const rail = $('chatRail'), area = $('messages'), nodes = railNodes(); rail.replaceChildren();
+    rail.hidden = nodes.length < 2 || !state.chat; if (rail.hidden) { $('railTip').hidden = true; return; }
+    const height = Math.max(area.scrollHeight, 1);
+    nodes.forEach((node, i) => {
+      const tick = element('button', 'rail-tick'), info = railText(node, i); tick.type = 'button'; tick.dataset.index = String(i);
+      tick.style.top = Math.min(100, (node.offsetTop / height) * 100).toFixed(2) + '%';
+      tick.setAttribute('aria-label', '跳到第 ' + info.index + ' 轮：' + info.text);
+      tick.addEventListener('click', () => { jumpTurn(i); showRailTip(i); hideRailSoon(); });
+      rail.append(tick);
+    });
+    railActive = -1; updateRail();
+  }
+  function jumpTurn(index) {
+    const node = railNodes()[index], area = $('messages'); if (!node) return;
+    area.scrollTop = Math.max(0, node.offsetTop - 12);
+    node.classList.remove('rail-flash'); void node.offsetWidth; node.classList.add('rail-flash');
+  }
+  function showRailTip(index) {
+    const node = railNodes()[index], tick = $('chatRail').children[index], tip = $('railTip'); if (!node || !tick) return;
+    const info = railText(node, index); tip.replaceChildren(element('b', '', info.index + '/' + railNodes().length), document.createTextNode(info.text));
+    tip.style.top = (tick.offsetTop + $('chatRail').offsetTop) + 'px'; tip.hidden = false;
+  }
+  function updateRail() {
+    const rail = $('chatRail'); if (rail.hidden) return;
+    const area = $('messages'), edge = area.scrollTop + area.clientHeight / 3; let active = 0;
+    railNodes().forEach((node, i) => { if (node.offsetTop <= edge) active = i; });
+    if (active === railActive) return; railActive = active;
+    [...rail.children].forEach((tick, i) => { tick.classList.toggle('active', i === active); if (i === active) tick.setAttribute('aria-current', 'true'); else tick.removeAttribute('aria-current'); });
+  }
+  function showRail() { const rail = $('chatRail'); if (rail.hidden) return; rail.classList.add('visible'); hideRailSoon(); }
+  function hideRailSoon() { clearTimeout(railTimer); railTimer = setTimeout(() => { if (railDragging) return; $('chatRail').classList.remove('visible'); $('railTip').hidden = true; }, 1800); }
+  function railPick(event) {
+    const rail = $('chatRail'), box = rail.getBoundingClientRect(), y = event.clientY - box.top; let best = -1, distance = Infinity;
+    [...rail.children].forEach((tick, i) => { const d = Math.abs(tick.offsetTop - y); if (d < distance) { distance = d; best = i; } });
+    return best;
+  }
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); toast('已复制'); buzz(10); }
+    catch { notice('复制不可用，可长按选择消息。'); }
+  }
+  // 往上翻看历史时显示「回到最新」；有新内容到达时高亮。
+  function updateJump() {
+    const area = $('messages'), away = area.scrollHeight - area.scrollTop - area.clientHeight > 240;
+    if (!away) state.newContent = false;
+    $('jumpLatest').hidden = !away || !state.chat; $('jumpLatest').classList.toggle('has-new', !!state.newContent);
+    $('jumpLabel').textContent = state.newContent ? '有新内容' : '回到最新';
+  }
+  function renderRun() {
+    $('runPanel').hidden = !state.run;
+    $('runStatus').textContent = state.run?.statusText || labels[state.run?.status] || '';
+    const waiting = state.run?.waiting; $('question').hidden = !waiting; $('question').textContent = waiting?.question || '';
+    $('runPanel').classList.toggle('waiting', !!waiting); $('runPanel').classList.toggle('done', !!state.run && state.run.status !== 'running');
+    const choices = $('choices'); choices.replaceChildren();
+    for (const text of waiting?.options || []) {
+      const button = element('button', '', text); button.type = 'button'; button.disabled = state.busy || !state.connected || !supportsInput();
+      button.setAttribute('aria-pressed', String($('prompt').value.trim() === String(text)));
+      // 点选项只填入输入框，确认后再点「回答」，避免误触直接提交。
+      button.addEventListener('click', () => { $('prompt').value = String(text); saveDraft(); fitPrompt(); renderControls(); renderRun(); }); choices.append(button);
+    }
+  }
+  function processEvents(run, events) {
+    for (const event of events || []) {
+      if (event.type === 'delta') { run.draft = event.reset ? '' : run.draft + (event.text || ''); run.statusText = '正在生成…'; }
+      else if (event.type === 'text') { run.draft = ''; if (event.segment?.final !== false) run.output += event.text || ''; }
+      else if (event.type === 'result') { run.output = event.text || ''; run.draft = ''; run.statusText = '正在保存回复…'; }
+      else if (event.type === 'status' || event.type === 'error') { run.statusText = event.text || ''; }
+      else if (event.type === 'tool') {
+        if (event.status === 'waiting') run.waiting = { call_id: event.call_id, question: event.arguments?.question || '模型在等你回答', options: event.arguments?.options || [] };
+        else if (run.waiting?.call_id === event.call_id) run.waiting = null;
+        run.statusText = event.status === 'waiting' ? '等待你回答' : `${event.name || '工具'} · ${labels[event.status] || event.status || '处理中'}`;
+      } else if (event.type === 'input') { run.statusText = event.kind === 'answer' ? '回答已提交' : event.send_now ? '正在把补充交给模型…' : '补充已排队'; if (event.kind === 'answer') run.waiting = null; }
+      else if (event.type === 'input_ack') run.statusText = '模型已收到补充';
+    }
+  }
+  function persistCache() {
+    const previous = state.cached || {}, chats = { ...(previous.chatData || {}) };
+    if (state.chat) { delete chats[state.chat.id]; chats[state.chat.id] = { ...state.chat, messages: (state.chat.messages || []).slice(-100) }; }
+    const keys = Object.keys(chats); for (const key of keys.slice(0, -8)) delete chats[key];
+    state.cached = { bootstrap: state.bootstrap, chats: state.chats, project: state.project, query: state.query, archived: state.archived, chatData: chats, time: state.lastSync };
+    storage.write('cache', state.cached);
+  }
+  function schedule() {
+    clearTimeout(state.timer);
+    if (visible() && state.token) state.timer = setTimeout(() => sync(), isRunning() ? 1500 : 5000);
+  }
+  async function loadListing() {
+    if (state.project) return api('api/chats?' + new URLSearchParams({ project_id: state.project, archived: String(state.archived) }));
+    const pages = [];
+    for (let offset = 0; offset < state.limit; offset += 100) pages.push(api('api/chats/recent?' + new URLSearchParams({ limit: String(Math.min(100, state.limit - offset)), offset: String(offset), q: state.query, archived: String(state.archived) })));
+    const results = await Promise.all(pages);
+    return { chats: results.flatMap(page => page.chats || []), next_offset: results.at(-1)?.next_offset };
+  }
+  // 前台同步时比较活动任务：别的会话完成或开始等你回答时给轻提示，点一下直接打开。
+  function announceRuns() {
+    const now = new Map(state.active.map(r => [r.id || r.chat_id, r])), before = state.knownActive;
+    state.knownActive = new Map([...now].map(([id, r]) => [id, { waiting: !!r.waiting, title: r.title }]));
+    // 交给 APP：退到后台后由原生服务接着检查这些任务。
+    try { native?.setActive?.(JSON.stringify([...now].map(([id, r]) => ({ id, waiting: !!r.waiting, title: r.title || state.chats.find(c => c.id === id)?.title || '' })))); } catch {}
+    if (!before) return;
+    const viewing = id => id === state.selected && state.view === 'chat' && $('workspace').classList.contains('show-chat');
+    const title = (id, fallback) => '「' + ((state.chats.find(c => c.id === id)?.title || fallback || '会话').slice(0, 24)) + '」';
+    for (const [id, old] of before) if (!now.has(id) && !viewing(id)) { toast(title(id, old.title) + ' 已完成 · 点此查看', () => openFromToast(id)); buzz(25); return; }
+    for (const [id, run] of now) if (run.waiting && !before.get(id)?.waiting && !viewing(id)) { toast(title(id, run.title) + ' 在等你回答 · 点此查看', () => openFromToast(id)); buzz([20, 60, 20]); return; }
+  }
+
+  // 系统通知由 APP 1.2.0 原生实现：退到后台后由前台服务检查活动任务，结束或提问时推送；点通知直接打开会话。
+  function nativeStatus() { try { return JSON.parse(native?.notificationStatus?.() || 'null'); } catch { return null; } }
+  function renderNotify() {
+    const status = nativeStatus(), supported = !!native?.notificationStatus;
+    $('notifyAlways').disabled = $('notifyTest').disabled = !supported; $('notifyAllow').hidden = !supported || !!status?.granted;
+    $('notifyAlways').checked = status?.mode === 'always';
+    $('notifyStatus').textContent = !supported ? (APP_VERSION ? '当前 APP ' + APP_VERSION + ' 不支持系统通知，请在「更新」里安装 APP 1.2.0 或更高版本。' : '浏览器中不提供系统通知；请使用 MW 遥控 APP 1.2.0 或更高版本。')
+      : !status?.granted ? '尚未允许通知。点「允许通知」后，会话结束或模型提问时会提醒你。'
+      : status.mode === 'always' ? '已开启：APP 在后台时持续关注电脑任务（约每分钟检查，有任务时每 15 秒）。' : '已开启：APP 退到后台且有任务进行时检查，任务都结束后自动停止。';
+  }
+  function openFromToast(id) { closeViewer(); if (state.view === 'settings') closeSettings(); chooseChat(id); }
+  async function sync(force = false, options = {}) {
+    const visual = !!options.visual || !state.lastSync;
+    if (!state.token || !visible()) return;
+    if (state.syncing) {
+      state.again = true;
+      if (force) state.bootstrapAt = 0;
+      if (visual) { state.syncVisual = true; state.againVisual = true; renderControls(); }
+      return;
+    }
+    clearTimeout(state.timer); state.syncing = true; state.syncVisual = visual; state.again = false; state.againVisual = false;
+    const generation = state.generation, selected = state.selected;
+    renderControls();
+    if (!state.chats.length && !state.lastSync) renderList();
+    if (selected && !state.chatReady) renderChat();
+    try {
+      const needBootstrap = force || !state.bootstrap || Date.now() - state.bootstrapAt > 60000;
+      const [bootstrap, listing, active, detail] = await Promise.all([
+        needBootstrap ? api('api/bootstrap') : Promise.resolve(state.bootstrap), loadListing(), api('api/runs/active'), selected ? api('api/chat?' + new URLSearchParams({ id: selected })) : Promise.resolve(null)
+      ]);
+      if (generation !== state.generation || !visible()) return;
+      state.bootstrap = bootstrap; if (needBootstrap) state.bootstrapAt = Date.now();
+      state.chats = listing.chats || []; state.next = listing.next_offset; state.active = active.runs || [];
+      announceRuns();
+      state.connected = true; state.lastSync = Date.now();
+      if (detail) {
+        state.chat = detail.chat;
+        if (detail.active_run_id) {
+          if (state.run?.id !== detail.active_run_id) state.run = { id: detail.active_run_id, status: 'running', after: 0, output: '', draft: '', waiting: null, statusText: '正在执行…' };
+          const run = state.run;
+          const update = await api('api/run?' + new URLSearchParams({ id: run.id, after: String(run.after) }));
+          if (generation !== state.generation || !visible()) return;
+          processEvents(run, update.events); run.after = update.next; run.status = update.status;
+          if (run.status !== 'running') {
+            effortCache.delete(chatEffortKey(state.chat)); effortKey = ''; effortCap = null;
+            const saved = await api('api/chat?' + new URLSearchParams({ id: selected }));
+            if (generation !== state.generation || !visible()) return;
+            state.chat = saved.chat; run.statusText = labels[run.status] || run.status;
+          }
+        } else state.run = null;
+        state.chatReady = true;
+      }
+      notice(); renderProjects(); renderList(); renderChat(); persistCache();
+    } catch (error) {
+      if (generation === state.generation && visible()) {
+        state.connected = false;
+        notice(error.status === 401 ? errorText(error) : `暂时连不上电脑。${state.lastSync ? '正在显示上次同步的内容。' : ''} ${errorText(error)}`);
+      }
+    } finally {
+      const nextVisual = state.againVisual;
+      state.syncing = false; state.syncVisual = false; renderControls();
+      if (!state.chats.length) renderList();
+      if (state.selected && !state.chatReady) renderChat();
+      if (state.again && visible() && state.token) { state.again = false; state.againVisual = false; queueMicrotask(() => sync(false, { visual: nextVisual })); } else schedule();
+    }
+  }
+  // Android 返回键走 WebView 历史：每打开一层（会话、设置、对话框）压一条记录，返回时逐层关闭。
+  let skipPop = 0; const afterPop = [];
+  const narrow = () => matchMedia('(max-width: 760px)').matches;
+  const layer = () => history.state?.mwLayer || '';
+  function pushLayer(name) { if (skipPop) { afterPop.push(() => pushLayer(name)); return; } try { history.pushState({ mwLayer: name }, ''); } catch {} }
+  function popLayer(name) { if (layer() === name) { skipPop++; history.back(); } }
+
+  // 临时查看电脑上的文件：只读，内容只在本页面，关闭即清空，不写入手机存储。
+  let viewerText = '', viewerGeneration = 0;
+  function mentionedFiles() {
+    const seen = new Set(), list = [];
+    for (const node of [...$('messages').querySelectorAll('.file-reference')].reverse()) {
+      const path = node.title || node.textContent; const key = path.toLocaleLowerCase();
+      if (path && !seen.has(key)) { seen.add(key); list.push(path); }
+    }
+    return list.slice(0, 30);
+  }
+  function openFilesDialog() {
+    if (!state.chat) return;
+    const list = $('mentionedFiles'), files = mentionedFiles(); list.replaceChildren();
+    $('mentionedTitle').hidden = !files.length;
+    for (const path of files) {
+      const button = element('button'), name = path.split(/[\\/]/).pop(); button.type = 'button';
+      button.append(document.createTextNode(name), element('span', '', path));
+      button.addEventListener('click', () => { $('filesDialog').close(); openFile(path); }); list.append(button);
+    }
+    $('filePath').value = ''; $('filesDialog').showModal(); pushLayer('dialog');
+  }
+  function fileSize(bytes) { return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(2) + ' MB'; }
+  // 查看器：预览（Markdown/HTML 渲染、图片、音视频、PDF 交给 APP 阅读器）/ 文字 / 源码，另可交给其他应用。
+  let viewerData = null, viewerTicket = null, viewerPath = '';
+  const canNative = name => typeof native?.[name] === 'function';
+  const restrictedHtml = () => (!!APP_VERSION || !!native) && nativeStatus()?.bridge_guarded !== true;
+  const restrictedFile = () => restrictedHtml() && (viewerData?.kind === 'html' || /^(text\/html|application\/xhtml\+xml|image\/svg\+xml)(?:;|$)/i.test(viewerData?.mime || ''));
+  function viewerAccess() {
+    if (!viewerData) return;
+    const restricted = restrictedFile();
+    const notes = [viewerData.warning, viewerData.truncated ? '文件较长，只显示前 200000 字。' : '',
+      restricted ? '当前 APP 仅显示静态网页。请在「设置 → 更新」安装新版，再使用网页交互或其他应用打开。' : ''].filter(Boolean);
+    $('viewerNote').textContent = notes.join(' '); $('viewerNote').hidden = !notes.length;
+    $('viewerExternal').disabled = restricted;
+  }
+  async function fileTicket() {
+    if (viewerTicket && viewerTicket.at > Date.now() - 10 * 60 * 1000) return viewerTicket;
+    const data = await api('api/file/ticket?' + new URLSearchParams({ chat_id: state.selected, path: viewerPath }));
+    viewerTicket = { ...data, href: new URL(data.url, BASE).href, at: Date.now() };
+    return viewerTicket;
+  }
+  async function openExternal() {
+    if (restrictedFile()) { toast('请先在「设置 → 更新」安装新版 APP。'); return; }
+    try {
+      const ticket = await fileTicket();
+      if (canNative('openFile')) { native.openFile(ticket.href, ticket.name, ticket.mime || '', 'external'); toast('正在下载，完成后选择应用…'); }
+      else window.open(ticket.href, '_blank', 'noopener');
+    } catch (error) { notice(errorText(error)); }
+  }
+  async function openPdfReader() {
+    try { const ticket = await fileTicket(); native.openFile(ticket.href, ticket.name, 'application/pdf', 'pdf'); toast('正在打开 PDF 阅读器…'); }
+    catch (error) { notice(errorText(error)); }
+  }
+  function viewerTabs(data) {
+    const tabs = [];
+    if (data.kind === 'markdown') tabs.push(['preview', '预览'], ['source', '源码']);
+    else if (data.kind === 'html') tabs.push(['preview', '网页'], ['source', '源码']);
+    else if (data.kind === 'pdf') tabs.push(['preview', '页面'], ['text', '文字']);
+    else if (data.kind === 'document') tabs.push(['text', '文字']);
+    return tabs;
+  }
+  function badge(data) { const box = element('div', 'viewer-card'); box.append(element('span', 'file-badge', (data.name.split('.').pop() || 'file').slice(0, 4))); return box; }
+  async function showView(view) {
+    const data = viewerData, body = $('viewerBody'); if (!data) return;
+    viewerAccess();
+    const generation = viewerGeneration;
+    for (const tab of $('viewerTabs').children) tab.setAttribute('aria-selected', String(tab.dataset.view === view));
+    body.replaceChildren(); body.classList.remove('framed'); body.scrollTop = 0; viewerText = ''; $('viewerWrap').hidden = true;
+    const textView = text => { body.append(element('pre', '', text || '（没有可显示的文字）')); viewerText = text || ''; $('viewerWrap').hidden = !text; };
+    if (data.kind === 'image') {
+      const img = element('img'); img.alt = data.name; img.src = data.data_url; img.addEventListener('click', () => img.classList.toggle('natural')); body.append(img);
+    } else if (data.kind === 'markdown' && view === 'preview') {
+      const content = element('div', 'message-content'); if (window.MWMarkdown?.render) window.MWMarkdown.render(content, data.text); else content.textContent = data.text; body.append(content); viewerText = data.text;
+    } else if (data.kind === 'html' && view === 'preview') {
+      body.append(element('p', 'viewer-loading', '正在加载网页…'));
+      try {
+        const ticket = await fileTicket(); if (generation !== viewerGeneration) return;
+        // Old WebViews expose their unguarded native port to every frame. Fail closed
+        // until the installed shell confirms capability checks, including late injection.
+        const frame = element('iframe'); frame.title = data.name; frame.setAttribute('sandbox', restrictedHtml() ? '' : 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals'); frame.setAttribute('referrerpolicy', 'no-referrer'); frame.src = ticket.href;
+        body.classList.add('framed'); body.replaceChildren(frame); viewerText = data.text || '';
+      } catch (error) { body.replaceChildren(element('p', 'viewer-loading', errorText(error))); }
+    } else if (data.kind === 'pdf' && view === 'preview') {
+      const card = badge(data);
+      if (canNative('openFile')) {
+        const open = element('button', 'primary', '用 APP 内阅读器查看'); open.type = 'button'; open.addEventListener('click', openPdfReader);
+        card.append(element('p', '', '按页渲染，可双指缩放；返回即回到这里。'), open);
+      } else if (APP_VERSION) card.append(element('p', '', 'APP ' + APP_VERSION + ' 没有内置 PDF 阅读器，请到「设置 → 更新」安装新版，或点右上角交给其他应用。'));
+      else {
+        try { const ticket = await fileTicket(); if (generation !== viewerGeneration) return; const frame = element('iframe'); frame.title = data.name; frame.src = ticket.href; body.classList.add('framed'); body.append(frame); return; }
+        catch (error) { card.append(element('p', '', errorText(error))); }
+      }
+      body.append(card);
+    } else if (data.kind === 'audio' || data.kind === 'video') {
+      body.append(element('p', 'viewer-loading', '正在准备播放…'));
+      try {
+        const ticket = await fileTicket(); if (generation !== viewerGeneration) return;
+        const media = element(data.kind); media.controls = true; media.preload = 'metadata'; media.src = ticket.href; if (data.kind === 'video') media.setAttribute('playsinline', '');
+        body.replaceChildren(badge(data), media);
+      } catch (error) { body.replaceChildren(element('p', 'viewer-loading', errorText(error))); }
+    } else if (data.kind === 'binary') {
+      const card = badge(data); card.append(element('p', '', data.warning || '这个文件不能在手机上直接预览。'));
+      if (data.raw) { const open = element('button', 'primary', canNative('openFile') ? '用其他应用打开' : '下载 / 新窗口打开'); open.type = 'button'; open.disabled = restrictedFile(); open.addEventListener('click', openExternal); card.append(open); }
+      body.append(card);
+    } else textView(data.text);
+    $('viewerCopy').disabled = !viewerText;
+  }
+  async function openFile(path) {
+    path = String(path || '').trim(); if (!path || !state.selected) return;
+    if (!state.connected) { notice('电脑未连接，暂时不能打开文件。'); return; }
+    const generation = ++viewerGeneration, body = $('viewerBody');
+    if ($('fileViewer').hidden) { $('fileViewer').hidden = false; pushLayer('viewer'); }
+    viewerData = null; viewerTicket = null; viewerPath = path;
+    $('viewerName').textContent = path.split(/[\\/]/).pop() || path; $('viewerMeta').textContent = '正在从电脑读取…';
+    $('viewerNote').hidden = true; $('viewerCopy').disabled = true; $('viewerWrap').hidden = true; $('viewerTools').hidden = true; viewerText = '';
+    body.classList.remove('framed'); body.replaceChildren(skeletonViewer());
+    try {
+      const data = await api('api/file?' + new URLSearchParams({ chat_id: state.selected, path }));
+      if (generation !== viewerGeneration || $('fileViewer').hidden) return;
+      viewerData = data;
+      $('viewerName').textContent = data.name; $('viewerMeta').textContent = [fileSize(data.size), date(data.modified) + ' 修改', data.path].join(' · ');
+      viewerAccess();
+      const tabs = viewerTabs(data), tabBox = $('viewerTabs'); tabBox.replaceChildren();
+      for (const [view, label] of tabs) { const tab = element('button', '', label); tab.type = 'button'; tab.dataset.view = view; tab.setAttribute('role', 'tab'); tab.addEventListener('click', () => showView(view)); tabBox.append(tab); }
+      $('viewerExternal').hidden = !data.raw || data.kind === 'binary'; $('viewerExternal').textContent = canNative('openFile') ? '其他应用打开' : '下载';
+      $('viewerTools').hidden = tabs.length < 2 && $('viewerExternal').hidden;
+      await showView(tabs[0]?.[0] || 'text');
+      if (data.kind === 'pdf' && canNative('openFile') && generation === viewerGeneration) openPdfReader();
+    } catch (error) {
+      if (generation !== viewerGeneration) return;
+      $('viewerMeta').textContent = '没有打开'; body.replaceChildren(errorBlock(errorText(error)));
+    }
+  }
+  function closeViewer(fromHistory = false) {
+    if ($('fileViewer').hidden) return;
+    viewerGeneration++; $('fileViewer').hidden = true; $('viewerBody').replaceChildren(); $('viewerBody').classList.remove('framed'); viewerText = ''; viewerData = null; viewerTicket = null;
+    if (!fromHistory) popLayer('viewer');
+  }
+  function closeTop() {
+    const dialog = [...document.querySelectorAll('dialog[open]')].pop();
+    if (!$('fileViewer').hidden) closeViewer(true);
+    else if (dialog) dialog.close();
+    else if (state.view === 'settings') closeSettings(true);
+    else if ($('workspace').classList.contains('show-chat')) showList(true);
+  }
+  function showList(fromHistory = false) {
+    closeViewer(); saveDraft(); $('workspace').classList.remove('show-chat'); renderList();
+    if (!fromHistory) popLayer('chat');
+  }
+  function chooseChat(id) {
+    if (!$('workspace').classList.contains('show-chat') && narrow()) pushLayer('chat');
+    saveDraft(); state.generation++; state.selected = id; storage.write('selected', id);
+    state.chat = state.cached?.chatData?.[id] || state.chats.find(c => c.id === id) || { id, messages: [] };
+    state.run = null; state.chatReady = false; state.rendered = ''; $('prompt').value = state.drafts[id] || ''; renderDraftFiles();
+    $('workspace').classList.add('show-chat'); renderList(); renderChat(true); sync();
+  }
+  function resetConnection(token) {
+    clearTimeout(state.timer); for (const controller of state.controllers) controller.abort();
+    state.generation++; state.token = token; state.bootstrap = null; state.bootstrapAt = 0; state.chats = []; state.active = [];
+    state.chat = null; state.run = null; state.selected = ''; state.project = ''; state.query = ''; state.archived = false; state.next = null;
+    state.connected = false; state.syncVisual = false; state.againVisual = false; state.chatReady = false; state.lastSync = 0; state.drafts = {}; state.requests = {}; state.cached = null; state.rendered = ''; state.modes = {}; state.quotaData = null; clearInterval(state.quotaPoll); state.quotaPoll = null; state.quotaPending = new Set(); state.quotaCollapsed = new Set(); state.quotaAll = false; state.quotaLoading = false; state.quotaFolding = 0; state.quotaBusy = false; state.processData = null; state.knownActive = null; state.attachments = {}; previews.clear(); native?.setToken?.(token || '');
+    storage.clear(); if (token) storage.write('token', token);
+    $('prompt').value = ''; $('search').value = ''; $('archiveFilter').value = 'false'; $('workspace').classList.remove('show-chat');
+    renderProjects(); renderList(); renderChat(); renderControls();
+  }
+
+  // 附件：与电脑端同一套规则（单个 ≤10 MiB、每条 ≤8 个、合计 ≤20 MiB），先上传到电脑再随消息发送。
+  const ATTACH_LIMIT = { file: 10 * 1024 * 1024, total: 20 * 1024 * 1024, count: 8 };
+  const previews = new Map();
+  function draftFiles(id = state.selected) { return state.attachments[id] || []; }
+  function saveAttachments() { storage.write('attachments', Object.fromEntries(Object.entries(state.attachments).filter(([, list]) => list.length).map(([key, list]) => [key, list.map(({ localId, name, size, kind, status, id, error }) => ({ localId, name, size, kind, status: status === 'uploading' ? 'error' : status, id, error: status === 'uploading' ? '上传被打断，请移除后重新添加。' : error }))]))); }
+  function renderDraftFiles() {
+    const box = $('draftFiles'), list = draftFiles(); box.replaceChildren(); box.hidden = !list.length;
+    for (const item of list) {
+      const chip = element('div', 'draft-file'); chip.dataset.status = item.status;
+      const preview = previews.get(item.localId);
+      if (preview) { const img = element('img'); img.src = preview; img.alt = ''; chip.append(img); }
+      else chip.append(element('span', 'file-badge', (item.name.split('.').pop() || 'file').slice(0, 4)));
+      const text = element('div'); text.append(element('b', '', item.name), element('small', '', item.status === 'error' ? item.error || '上传失败' : item.status === 'uploading' ? '上传中' : fileSize(item.size)));
+      const remove = element('button', '', '×'); remove.type = 'button'; remove.setAttribute('aria-label', '移除 ' + item.name);
+      remove.addEventListener('click', () => { state.attachments[state.selected] = draftFiles().filter(x => x !== item); previews.delete(item.localId); saveAttachments(); renderDraftFiles(); renderControls(); });
+      chip.append(text, remove); box.append(chip);
+    }
+  }
+  async function addFiles(fileList) {
+    const chatId = state.selected; if (!chatId || !state.connected) return;
+    const list = state.attachments[chatId] = draftFiles(chatId).slice(), errors = [];
+    let total = list.reduce((n, a) => n + (a.size || 0), 0);
+    const queue = [];
+    for (const file of fileList) {
+      if (list.length >= ATTACH_LIMIT.count) { errors.push('每条消息最多 8 个附件。'); break; }
+      if (!file.size) { errors.push(file.name + '：文件为空。'); continue; }
+      if (file.size > ATTACH_LIMIT.file) { errors.push(file.name + '：单个附件不能超过 10 MiB。'); continue; }
+      if (total + file.size > ATTACH_LIMIT.total) { errors.push('每条消息的附件合计不能超过 20 MiB。'); break; }
+      const item = { localId: uuid(), name: file.name || 'image.jpg', size: file.size, kind: /^image\//.test(file.type) ? 'image' : 'file', status: 'uploading' };
+      total += file.size; list.push(item); queue.push([file, item]);
+      if (item.kind === 'image' && file.size <= 6 * 1024 * 1024) { const reader = new FileReader(); reader.onload = () => { previews.set(item.localId, String(reader.result)); renderDraftFiles(); }; reader.readAsDataURL(file); }
+    }
+    if (errors.length) notice([...new Set(errors)].join(' '));
+    saveAttachments(); renderDraftFiles(); renderControls();
+    for (const [file, item] of queue) {
+      try {
+        const response = await fetch(new URL('api/attachments?' + new URLSearchParams({ chat_id: chatId, name: item.name }), BASE), {
+          method: 'POST', body: file, cache: 'no-store', credentials: 'omit', redirect: 'error',
+          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream', Accept: 'application/json' } });
+        let data = {}; try { data = await response.json(); } catch {}
+        if (!response.ok || !data.attachment?.id) throw new Error(data.error || (response.status === 413 ? '文件太大，服务器拒收。' : '附件未保存成功。'));
+        Object.assign(item, { id: data.attachment.id, status: 'ready', kind: data.attachment.kind || item.kind, error: '' });
+        if (data.warning) toast(item.name + '：' + data.warning);
+      } catch (error) { item.status = 'error'; item.error = error.message || '上传失败'; }
+      saveAttachments(); if (state.selected === chatId) { renderDraftFiles(); renderControls(); }
+    }
+  }
+  // 任务权限固定为完全访问；只能纯聊天（不支持工具）的模型自动按聊天发送。
+  function sendMode(chat) {
+    const source = state.bootstrap?.providers?.find(p => p.id === chat.provider);
+    const meta = (source?.models || []).find(m => (typeof m === 'string' ? m : m?.id) === chat.model);
+    const caps = meta && typeof meta === 'object' ? meta.capabilities : null;
+    return Array.isArray(caps) && caps.length && !caps.includes('tools') ? 'chat' : 'full';
+  }
+  async function send(event) {
+    event?.preventDefault(); if (state.busy || pendingRequest() || !state.connected || !state.chatReady || !state.chat) return;
+    const text = $('prompt').value.trim(), files = isRunning() && !followupFiles() ? [] : draftFiles(), ready = files.filter(a => a.status === 'ready');
+    if (files.some(a => a.status === 'uploading')) { notice('附件还在上传，请稍候。'); return; }
+    if (!text && !ready.length) return;
+    const id = state.selected, original = $('prompt').value, chat = state.chat, running = isRunning(), run = state.run;
+    if (running && !supportsInput()) return;
+    saveDraft(); state.busy = true; renderControls(); renderRun(); notice();
+    const body = running ? { run_id: run.id, text, ...(run.waiting?.call_id ? { call_id: run.waiting.call_id } : {}), ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) } : { chat_id: id, provider: chat.provider, model: chat.model, text, mode: sendMode(chat), ...effortField(chat), ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) };
+    try {
+      const sent = await api(running ? 'api/run/input' : 'api/send', body);
+      if (state.drafts[id] === original) { delete state.drafts[id]; storage.write('drafts', state.drafts); if (state.selected === id && $('prompt').value === original) $('prompt').value = ''; }
+      if (ready.length) { state.attachments[id] = draftFiles(id).filter(a => !ready.includes(a)); for (const a of ready) previews.delete(a.localId); saveAttachments(); if (state.selected === id) renderDraftFiles(); }
+      notice(); toast(running ? (run.waiting ? '回答已提交' : sent?.send_now ? '补充已交给模型' : sent?.delivery === 'queued' ? '补充已排队，当前步骤结束后送达' : '补充已提交') : '已发送，电脑继续执行'); buzz(15);
+      sync();
+    } catch (error) { notice(errorText(error)); }
+    finally { state.busy = false; renderControls(); renderRun(); }
+  }
+  async function loadModels() {
+    const generation = ++state.modelGeneration, provider = $('newProvider').value;
+    const source = state.bootstrap?.providers?.find(p => p.id === provider);
+    const populate = models => {
+      $('modelOptions').replaceChildren();
+      for (const m of models || []) { const id = typeof m === 'string' ? m : m.id; if (id) $('modelOptions').append(new Option(typeof m === 'string' ? m : m.label || m.name || id, id)); }
+    };
+    populate(source?.models);
+    $('newModel').value = provider === state.bootstrap?.default_provider ? state.bootstrap.default_model || '' : source?.model || (typeof source?.models?.[0] === 'string' ? source.models[0] : source?.models?.[0]?.id) || '';
+    $('newHint').textContent = '正在读取电脑上的模型目录…';
+    try { const data = await api('api/models?' + new URLSearchParams({ provider })); if (generation !== state.modelGeneration) return; populate(data.models); if (!$('newModel').value && data.models?.[0]) $('newModel').value = data.models[0].id || data.models[0]; $('newHint').textContent = '沿用电脑已配置的模型与权限。'; }
+    catch (error) { if (generation === state.modelGeneration) $('newHint').textContent = '目录暂不可用，可输入已有模型 ID。' + errorText(error); }
+  }
+  function openNew() {
+    const boot = state.bootstrap; if (!boot || !state.connected) return;
+    $('newProject').replaceChildren(); projectOptions($('newProject'));
+    if (state.project || state.chat?.project_id) $('newProject').value = state.project || state.chat.project_id;
+    $('newProvider').replaceChildren(); for (const p of boot.providers || []) if (p.configured !== false) $('newProvider').add(new Option(p.label || p.name || p.id, p.id));
+    if ([...$('newProvider').options].some(o => o.value === boot.default_provider)) $('newProvider').value = boot.default_provider;
+    $('newTitle').value = ''; $('newDialog').showModal(); pushLayer('dialog'); loadModels();
+  }
+  async function createChat(event) {
+    event.preventDefault(); if (state.busy || !state.connected) return;
+    state.busy = true; $('create').disabled = true; renderControls();
+    const body = { project_id: $('newProject').value, provider: $('newProvider').value, model: $('newModel').value.trim(), title: $('newTitle').value.trim() || '新对话' };
+    try { const data = await api('api/chats', body); $('newDialog').close(); state.chats.unshift(data.chat); state.cached ||= {}; state.cached.chatData ||= {}; state.cached.chatData[data.chat.id] = data.chat; chooseChat(data.chat.id); }
+    catch (error) { $('newHint').textContent = errorText(error); }
+    finally { state.busy = false; $('create').disabled = false; renderControls(); }
+  }
+  function finite(value) { return (typeof value === 'number' || typeof value === 'string' && value.trim() !== '') && Number.isFinite(Number(value)) ? Number(value) : null; }
+  function usageSummary(usage) {
+    const value = key => { const n = finite(usage[key]); if (n !== null) return n.toLocaleString('zh-CN'); const known = finite(usage.known_totals?.[key]); return known !== null && finite(usage.reported_requests?.[key]) > 0 ? known.toLocaleString('zh-CN') + '（已报告部分）' : '未报告'; };
+    return `Token · 输入 ${value('input_tokens')} · 输出 ${value('output_tokens')} · 缓存读取 ${value('cache_read_tokens')}`;
+  }
+  function showSettings(tab = state.settingsTab) {
+    saveDraft(); if (state.view !== 'settings') { state.messageScroll = $('messages').scrollTop; pushLayer('settings'); }
+    state.view = 'settings'; state.settingsTab = tab; storage.write('settingsTab', tab);
+    $('token').value = ''; $('token').placeholder = state.token ? '已保存；输入新口令可更换' : '连接口令';
+    $('serviceAddress').textContent = BASE.href;
+    $('installedAppVersion').textContent = $('updateInstalledApp').textContent = APP_VERSION || '旧版或无法识别（非界面版本）';
+    $('installedWebVersion').textContent = $('updateInstalledWeb').textContent = WEB_VERSION;
+    for (const button of document.querySelectorAll('[data-settings-tab]')) {
+      const active = button.dataset.settingsTab === tab; button.toggleAttribute('aria-current', active); if (active) button.setAttribute('aria-current', 'page');
+      $('settings-' + button.dataset.settingsTab).hidden = !active;
+    }
+    renderControls();
+    if (tab === 'connection') renderNotify();
+    if (tab === 'processes') loadProcesses();
+    if (tab === 'quota') loadQuota(false);
+  }
+  function closeSettings(fromHistory = false) {
+    if (state.view !== 'settings') return;
+    state.view = 'chat'; renderControls(); renderList(); if (!fromHistory) popLayer('settings');
+    requestAnimationFrame(() => { $('messages').scrollTop = state.messageScroll; });
+  }
+  function factRow(list, name, value, detail) {
+    const row = element('div', 'process-row'); row.append(element('strong', '', name), element('span', '', value)); if (detail) row.append(element('small', '', detail)); list.append(row);
+  }
+  function renderProcesses() {
+    const data = state.processData, list = $('processList'), runs = $('processRuns'); list.replaceChildren(); runs.replaceChildren();
+    if (!data) { list.append(element('p', 'hint', '尚无进程状态。')); return; }
+    const workbench = data.workbench || {}, bridge = data.bridge || {}, gateway = data.gateway || {};
+    const pid = value => Number.isInteger(value) && value > 0 ? `PID ${value}` : 'PID 未提供';
+    factRow(list, 'MW 后台', workbench.connected ? (workbench.busy ? '已连接 · 正在工作' : '已连接 · 空闲') : '未连接', [workbench.version ? '版本 ' + workbench.version : '', workbench.connected ? pid(workbench.pid) : workbench.error || '', workbench.stale ? '源码有更新，后台尚未重新加载' : ''].filter(Boolean).join(' · '));
+    factRow(list, '遥控网关', '本次请求已连接', ['版本 ' + (gateway.version || '未知'), pid(gateway.pid), finite(gateway.uptime_seconds) !== null ? '运行 ' + Math.floor(Number(gateway.uptime_seconds) / 60) + ' 分钟' : ''].filter(Boolean).join(' · '));
+    for (const [key, title] of [['supervisor', '连接守护'], ['tunnel', 'SSH 通道']]) {
+      const item = bridge[key] || {};
+      factRow(list, title, bridge.stale ? '心跳已过期 · 状态待核实' : item.running === true ? '运行中' : item.running === false ? '未运行' : '状态未知', [pid(item.pid), bridge.heartbeat_at ? '心跳 ' + date(bridge.heartbeat_at) : '未收到心跳'].join(' · '));
+    }
+    for (const run of data.runs || []) {
+      const button = element('button', 'chat-row'); button.type = 'button'; button.append(element('strong', '', run.title || '执行中的会话'), element('span', 'status-pill ' + (run.waiting ? 'waiting' : 'running'), run.waiting ? '等你回答' : '执行中'));
+      button.addEventListener('click', () => { closeSettings(); chooseChat(run.id || run.chat_id); }); runs.append(button);
+    }
+    if (!(data.runs || []).length) runs.append(emptyBlock(workbench.connected ? '本次读取没有执行中的会话。' : '电脑未连接，无法确认活动会话。', '', 'chat'));
+  }
+  async function loadProcesses() {
+    if (state.processBusy) return;
+    if (!state.token) { $('processStatus').textContent = '请先在连接页配置口令。'; return; }
+    state.processBusy = true; $('refreshProcesses').disabled = true; $('processStatus').textContent = '正在读取 MW 相关进程…';
+    if (!state.processData) $('processList').replaceChildren(skeletonProcesses());
+    const generation = state.generation;
+    try { const data = await api('api/remote/status'); if (generation !== state.generation) return; state.processData = data; renderProcesses(); $('processStatus').textContent = `读取时间 ${date(data.checked_at) || '未知'} · 仅展示此时状态`; }
+    catch (error) {
+      if (generation === state.generation) {
+        $('processStatus').textContent = `状态读取失败；${state.processData ? '下方为上次结果。' : ''}${errorText(error)}`;
+        if (!state.processData) $('processList').replaceChildren(errorBlock(errorText(error)));
+      }
+    }
+    finally { state.processBusy = false; $('refreshProcesses').disabled = false; }
+  }
+// QUOTA_MODEL_START 额度视图模型：电脑端与手机端逐字共用（tests 校验一致），只整理展示，不改变账户归属。
+// 同一站点的账户放进一组；账户级余额、已用、总额完全一致的读数合并为一行显示，不相加。
+const mwQuota = (() => {
+  const num = value => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value)) ? Number(value) : null;
+  const clamp = value => Math.max(0, Math.min(1, value));
+  const money = value => value && typeof value === 'object' && num(value.amount) !== null ? {amount: num(value.amount), unit: String(value.unit || '')} : null;
+  const sameMoney = (a, b) => (!a && !b) || !!(a && b && a.amount === b.amount && a.unit === b.unit);
+  const WINDOW_ADAPTERS = ['kimi_code', 'agy', 'codex'];
+  const SITES = {'openai.com': 'OpenAI', 'deepseek.com': 'DeepSeek', '4router.net': '4Router', 'micuapi.ai': '米醋API', 'kimi.com': 'Kimi',
+    'moonshot.cn': 'Moonshot', 'anthropic.com': 'Anthropic', 'x.ai': 'xAI', 'openrouter.ai': 'OpenRouter', 'zhiqiao.ai': '智桥'};
+  const siteName = host => { const domain = host.split('.').slice(-2).join('.'); return SITES[domain] || domain; };
+  const level = ratio => ratio === null ? 'unknown' : ratio <= 0.1 ? 'low' : ratio <= 0.3 ? 'warn' : 'ok';
+  const time = value => { const t = value ? new Date(value).getTime() : NaN; return Number.isFinite(t) ? t : null; };
+  function hostOf(account) {
+    const host = String(account.host || account.result?.host || '').toLowerCase().replace(/:\d+$/, '').replace(/^www\./, '');
+    return host.endsWith('.4router.net') ? '4router.net' : host;
+  }
+  // "Micu · Claude"、"Micu · Grok" → 前缀 Micu，名称 Claude、Grok。
+  function names(labels) {
+    const parts = labels.map(label => String(label).split(' · ')), first = parts[0]?.[0];
+    if (labels.length > 1 && parts.every(p => p.length > 1 && p[0] === first)) return {prefix: first, names: parts.map(p => p.slice(1).join(' · '))};
+    return {prefix: '', names: labels.map(String)};
+  }
+  function estimateOf(value) {
+    if (!value || typeof value !== 'object') return null;
+    if (value.error) return {error: String(value.error)};
+    const balance = money(value.balance), total = money(value.total);
+    return {balance, used: money(value.used), total, resetAt: value.reset_at || '', since: value.since || '', requests: num(value.requests),
+      note: String(value.note || ''), unpriced: Array.isArray(value.unpriced) ? value.unpriced.map(String) : [],
+      ratio: balance && total && total.amount > 0 ? clamp(balance.amount / total.amount) : null};
+  }
+  function reading(account) {
+    const result = account.result && typeof account.result === 'object' ? account.result : null;
+    const members = Array.isArray(account.members) ? account.members : [];
+    const owners = members.filter(m => !m.alias), aliases = members.filter(m => m.alias);
+    const probeIds = (account.probe_ids?.length ? account.probe_ids : account.ids || []).map(String);
+    const base = {accounts: [account], result, labels: (owners.length ? owners : members).map(m => String(m.label || m.id)),
+      aliases: aliases.map(m => String(m.label || m.id)), probeIds, checkedAt: result?.checked_at || account.checked_at || '',
+      stale: !!(result?.stale || account.stale), estimate: estimateOf(result?.estimate), adapter: String(account.adapter || result?.adapter || ''),
+      note: String(result?.note || ''), error: String(result?.error || ''), extra: Array.isArray(result?.extra) ? result.extra.map(String) : [],
+      link: typeof result?.link === 'string' && /^https:\/\//.test(result.link) ? result.link : ''};
+    if (!result) return {...base, kind: 'idle', state: 'idle', ratio: null};
+    if (result.status === 'ok' && (result.kind === 'windows' || (Array.isArray(result.windows) && result.windows.length && !result.balance))) {
+      const windows = (result.windows || []).map(w => { const r = num(w.remaining); return {group: String(w.group || ''), name: String(w.name || '额度'), ratio: r === null ? null : clamp(r), resetAt: w.reset_at || ''}; });
+      if (new Set(windows.map(w => w.group)).size <= 1) for (const w of windows) w.group = ''; // 单一分组不另起标题
+      const known = windows.filter(w => w.ratio !== null), worst = known.length ? known.reduce((a, b) => b.ratio < a.ratio ? b : a) : null;
+      return {...base, kind: 'windows', state: 'ok', windows, worst, ratio: worst ? worst.ratio : null};
+    }
+    if (result.status === 'ok') {
+      const balance = money(result.balance), used = money(result.used), total = money(result.total);
+      const scope = String(result.scope || (result.kind === 'token_only' ? 'token' : ''));
+      // 中转站与 DeepSeek 都是充多少用多少：总额只是累计充值，不按百分比提醒。
+      if (balance) return {...base, kind: 'balance', state: 'ok', balance, used, total, scope, ratio: null};
+      if (used) return {...base, kind: 'used', state: 'ok', used, usedLabel: String(result.used_label || ''), scope, ratio: null};
+      return {...base, kind: 'unknown', state: 'ok', ratio: null};
+    }
+    const state = result.status === 'unsupported' ? 'unsupported' : result.status === 'unauthorized' ? 'unauthorized' : 'error';
+    const usable = base.estimate && !base.estimate.error && base.estimate.balance;
+    return {...base, kind: usable ? 'estimate' : 'unavailable', state, webOnly: result.kind === 'web_only', ratio: usable ? base.estimate.ratio : null};
+  }
+  // 只在账户级余额三项完全相同时合并显示；读数不同就分行，避免把不同钱包当成一个。
+  const mergeable = (a, b) => a.kind === 'balance' && b.kind === 'balance' && a.scope === 'account' && b.scope === 'account' &&
+    sameMoney(a.balance, b.balance) && sameMoney(a.used, b.used) && sameMoney(a.total, b.total) && !a.estimate && !b.estimate;
+  function merge(into, other) {
+    into.accounts.push(...other.accounts); into.labels.push(...other.labels); into.aliases.push(...other.aliases);
+    for (const id of other.probeIds) if (!into.probeIds.includes(id)) into.probeIds.push(id);
+    if ((time(other.checkedAt) || 0) > (time(into.checkedAt) || 0)) into.checkedAt = other.checkedAt;
+    into.stale = into.stale || other.stale;
+  }
+  function percent(ratio) { return Math.round(ratio * 100) + '%'; }
+  function build(data) {
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : [], groups = [], index = {};
+    for (const account of accounts) {
+      const item = reading(account), host = hostOf(account);
+      const windowed = item.kind === 'windows' || WINDOW_ADAPTERS.includes(item.adapter);
+      const key = windowed || !host ? 'account|' + item.probeIds.join(',') : 'host|' + host;
+      let group = groups[index[key]];
+      if (!group) { index[key] = groups.length; group = {key, host, section: windowed ? 'windows' : 'wallets', readings: []}; groups.push(group); }
+      const twin = group.readings.find(existing => mergeable(existing, item));
+      if (twin) merge(twin, item); else group.readings.push(item);
+    }
+    const attention = [], counts = {groups: groups.length, readings: 0, ok: 0, failed: 0, unsupported: 0, idle: 0, stale: 0};
+    for (const group of groups) {
+      const labels = group.readings.flatMap(r => r.labels), split = names(labels);
+      group.title = group.readings.flatMap(r => r.accounts).map(a => a.result?.site).find(Boolean) || split.prefix || (labels.length === 1 ? labels[0] : group.host ? siteName(group.host) : '') || '账户';
+      group.names = split.prefix ? split.names : labels;
+      group.aliases = group.readings.flatMap(r => r.aliases);
+      group.probeIds = [...new Set(group.readings.flatMap(r => r.probeIds))];
+      group.checkedAt = group.readings.map(r => r.checkedAt).sort((a, b) => (time(b) || 0) - (time(a) || 0))[0] || '';
+      for (const r of group.readings) {
+        r.names = split.prefix ? r.labels.map(l => l.replace(split.prefix + ' · ', '')) : r.labels;
+        r.level = r.state === 'error' || r.state === 'unauthorized' ? 'error' : level(r.ratio);
+        counts.readings++;
+        if (r.state === 'ok') counts.ok++; else if (r.state === 'unsupported') counts.unsupported++; else if (r.state === 'idle') counts.idle++; else counts.failed++;
+        if (r.stale) counts.stale++;
+      }
+      const order = {error: 0, low: 1, warn: 2, ok: 3, unknown: 4};
+      group.level = group.readings.map(r => r.level).sort((a, b) => order[a] - order[b])[0] || 'unknown';
+      group.stale = group.readings.some(r => r.stale);
+      for (const r of group.readings) {
+        const who = group.title + (group.readings.length > 1 ? ' · ' + r.names.join('、') : '');
+        if (r.level === 'error') attention.push({level: 'error', key: group.key, text: who + (r.state === 'unauthorized' ? ' 需要重新登录或验证' : ' 查询失败')});
+        else if (r.level === 'low' || r.level === 'warn') {
+          const what = r.kind === 'windows' ? [r.worst.group, r.worst.name].filter(Boolean).join(' ') + ' 剩 ' : r.kind === 'estimate' ? '估算剩 ' : '余额剩 ';
+          attention.push({level: r.level, key: group.key, text: who + ' ' + what + percent(r.ratio)});
+        }
+      }
+    }
+    // 过期缓存只提醒一次：一组写名字，多组合并成一条。
+    const stale = groups.filter(g => g.stale && !attention.some(a => a.key === g.key));
+    if (stale.length === 1) attention.push({level: 'stale', key: stale[0].key, text: stale[0].title + ' 缓存已过期'});
+    else if (stale.length > 1) attention.push({level: 'stale', key: stale[0].key, text: stale.length + ' 组账户的缓存已过期，建议全部刷新'});
+    const rank = {error: 0, low: 1, warn: 2, stale: 3};
+    attention.sort((a, b) => rank[a.level] - rank[b.level]);
+    const sections = [{key: 'windows', title: '订阅窗口', groups: groups.filter(g => g.section === 'windows')},
+      {key: 'wallets', title: '余额与用量', groups: groups.filter(g => g.section === 'wallets')}].filter(s => s.groups.length);
+    return {updatedAt: data?.updated_at || '', busy: !!data?.busy, sections, groups, attention, counts};
+  }
+  const pad = n => String(n).padStart(2, '0');
+  const format = {
+    money(value) {
+      const m = money(value); if (!m) return '—';
+      const symbol = {CNY: '¥', USD: '$', EUR: '€'}[m.unit] || '';
+      const text = m.amount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+      return symbol ? symbol + text : text + (m.unit ? ' ' + m.unit : '');
+    },
+    percent,
+    // 今天 11:47 / 昨天 11:47 / 11-14 11:47
+    when(value, now = Date.now()) {
+      const t = time(value); if (t === null) return '';
+      const d = new Date(t), today = new Date(now); today.setHours(0, 0, 0, 0);
+      const clock = pad(d.getHours()) + ':' + pad(d.getMinutes()), day = Math.floor((today.getTime() - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+      return day === 0 ? clock : day === 1 ? '昨天 ' + clock : (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + clock;
+    },
+    // 重置时间：45 分钟后重置 / 3 小时后重置 / 4 天后重置
+    until(value, now = Date.now()) {
+      const t = time(value); if (t === null) return '';
+      const minutes = Math.round((t - now) / 60000);
+      if (minutes <= 0) return '已过重置时间';
+      if (minutes < 60) return minutes + ' 分钟后重置';
+      if (minutes < 48 * 60) return Math.round(minutes / 60) + ' 小时后重置';
+      return Math.round(minutes / 1440) + ' 天后重置';
+    },
+    absolute(value) { const t = time(value); if (t === null) return ''; const d = new Date(t); return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); },
+    stateText: {unsupported: '无查询接口', unauthorized: '验证失败', error: '查询失败', idle: '尚未查询'},
+  };
+  return {build, format, level};
+})();
+// QUOTA_MODEL_END
+  const QF = mwQuota.format;
+  function quotaBar(ratio, label) {
+    const bar = element('span', 'quota-bar'), fill = element('span'); fill.style.width = (ratio * 100).toFixed(1) + '%'; bar.append(fill);
+    bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-label', label); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100'); bar.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    return bar;
+  }
+  function quotaFigure(label, value, sub, ratio, level) {
+    const box = element('div', 'quota-figure'); box.dataset.level = level;
+    box.append(element('span', 'quota-figure-label', label));
+    const main = element('div', 'quota-figure-main'); main.append(element('span', 'quota-number', value));
+    if (ratio !== null && ratio !== undefined) main.append(element('span', 'quota-ratio', '剩 ' + QF.percent(ratio)));
+    box.append(main);
+    if (ratio !== null && ratio !== undefined) box.append(quotaBar(ratio, label + '剩余比例'));
+    if (sub) box.append(element('span', 'quota-figure-sub', sub));
+    return box;
+  }
+  function quotaReading(group, reading) {
+    const box = element('div', 'quota-reading'); box.dataset.level = reading.level;
+    if (group.readings.length > 1) box.append(element('div', 'quota-reading-name', reading.names.join('、')));
+    if (reading.kind === 'windows') {
+      if (!reading.windows.length) box.append(element('p', 'quota-unavailable', '窗口额度未知'));
+      let heading = '';
+      for (const item of reading.windows) {
+        if (item.group && item.group !== heading) { heading = item.group; box.append(element('div', 'quota-window-group', heading)); }
+        const row = element('div', 'quota-window'); row.dataset.level = mwQuota.level(item.ratio);
+        row.append(element('span', '', item.name), element('strong', '', item.ratio === null ? '剩余未知' : '剩 ' + QF.percent(item.ratio)));
+        if (item.ratio !== null) row.append(quotaBar(item.ratio, (item.group ? item.group + ' ' : '') + item.name + '剩余额度'));
+        row.append(element('small', '', item.resetAt ? QF.until(item.resetAt) + ' · ' + QF.absolute(item.resetAt) : '重置时间未知'));
+        box.append(row);
+      }
+    } else if (reading.kind === 'balance') box.append(quotaFigure(reading.scope === 'token' ? '该令牌余额' : '余额', QF.money(reading.balance), reading.used ? '累计已用 ' + QF.money(reading.used) : '', reading.ratio, reading.level));
+    else if (reading.kind === 'used') box.append(quotaFigure(reading.usedLabel || (reading.scope === 'token' ? '该令牌已用' : '已用'), QF.money(reading.used), '', null, reading.level));
+    else if (reading.kind === 'unknown') box.append(element('p', 'quota-unavailable', '余额未知'));
+    else {
+      box.append(element('span', 'quota-badge', reading.webOnly ? '余额仅网页可见' : QF.stateText[reading.state] || '查询失败'));
+      if (reading.kind === 'estimate') { const e = reading.estimate; box.append(quotaFigure('本机记录估算', '≈' + QF.money(e.balance), '估算已用 ' + QF.money(e.used) + ' / 每月 ' + QF.money(e.total) + (e.resetAt ? ' · ' + QF.until(e.resetAt) : ''), e.ratio, reading.level)); }
+    }
+    if (reading.kind !== 'estimate' && reading.estimate) {
+      const e = reading.estimate;
+      box.append(e.error ? element('p', 'quota-error', '本机记录估算失败：' + e.error) : quotaFigure('本机记录估算', '≈' + QF.money(e.balance), '估算已用 ' + QF.money(e.used) + ' / 每月 ' + QF.money(e.total), e.ratio, mwQuota.level(e.ratio)));
+    }
+    if (reading.estimate && !reading.estimate.error) {
+      const e = reading.estimate;
+      if (e.note) box.append(element('p', 'quota-note', e.note));
+      if (e.unpriced.length) box.append(element('p', 'quota-note', '未计价：' + e.unpriced.join('、')));
+    }
+    if (reading.error) box.append(element('p', 'quota-error', reading.error));
+    for (const line of [...reading.extra, reading.error ? '' : reading.note].filter(Boolean)) box.append(element('p', 'quota-note', line));
+    return box;
+  }
+  // 每张卡独立刷新：各自记录在查的来源，先查完的先显示，慢的不挡别的卡；电脑端按来源去重，同一来源不会查两遍。
+  // 收起的卡片与电脑端共用（保存在电脑上）：不随「全部刷新」查询，也不显示读数和报错。
+  function quotaRefreshing(ids) { const remote = state.quotaData?.refreshing || []; return ids.some(id => state.quotaPending.has(id) || remote.includes(id)); }
+  function quotaFolded(group) { return state.quotaCollapsed.has(group.key); }
+  function quotaBusySync() { state.quotaBusy = state.quotaLoading || state.quotaPending.size > 0; }
+  function acceptQuota(data) {
+    if (!data || !Array.isArray(data.accounts)) return;
+    // 并行刷新可能乱序返回：旧快照不覆盖新快照（旧版电脑端没有 revision 时照常接收）。
+    const current = state.quotaData?.revision;
+    if (typeof current === 'number' && typeof data.revision === 'number' && data.revision < current) return;
+    state.quotaData = data;
+    // 正在保存的收起/展开比任何已在路上的快照都新。
+    if (Array.isArray(data.collapsed) && !state.quotaFolding) state.quotaCollapsed = new Set(data.collapsed.map(String));
+  }
+  function quotaFoldButton(group, folded) {
+    const button = element('button', 'quota-fold', folded ? '展开' : '收起'); button.type = 'button'; button.disabled = !state.token;
+    button.setAttribute('aria-expanded', String(!folded)); button.setAttribute('aria-label', (folded ? '展开 ' : '收起 ') + group.title);
+    button.title = folded ? '展开后可查询，并随全部刷新一起查询' : '收起后不随全部刷新查询，也不显示报错';
+    button.addEventListener('click', () => toggleQuotaFold(group.key, !folded));
+    return button;
+  }
+  function quotaCard(group) {
+    const card = element('article', 'quota-card'); card.dataset.key = group.key;
+    const head = element('div', 'quota-card-head'), title = element('div'), actions = element('div', 'quota-card-actions');
+    title.append(element('h3', '', group.title));
+    const subtitle = group.names.join('、'); if (subtitle && subtitle !== group.title) title.append(element('p', 'hint', subtitle));
+    if (quotaFolded(group)) {
+      // 收起：只留一行，不显示读数与报错，也不随全部刷新。
+      card.classList.add('is-collapsed'); card.dataset.level = 'folded';
+      actions.append(quotaFoldButton(group, true)); head.append(title, actions); card.append(head);
+      const checked = QF.when(group.checkedAt);
+      card.append(element('div', 'quota-meta', '已收起 · 不随全部刷新' + (checked ? ' · 上次 ' + checked : '')));
+      return card;
+    }
+    card.dataset.level = group.level;
+    const refreshing = quotaRefreshing(group.probeIds), idle = group.readings.every(r => r.state === 'idle');
+    const refresh = element('button', '', refreshing ? '查询中…' : idle ? '查询' : '刷新'); refresh.type = 'button'; refresh.disabled = refreshing || !state.token;
+    if (refreshing) refresh.setAttribute('aria-busy', 'true');
+    refresh.setAttribute('aria-label', '刷新 ' + group.title); refresh.addEventListener('click', () => loadQuota(true, group.probeIds));
+    actions.append(quotaFoldButton(group, false), refresh); head.append(title, actions); card.append(head);
+    for (const reading of group.readings) card.append(quotaReading(group, reading));
+    const meta = element('div', 'quota-meta'), checked = QF.when(group.checkedAt);
+    meta.append(element('span', group.stale ? 'quota-stale' : '', idle ? '尚未查询' : (checked ? checked + ' 查询' : '查询时间未知') + (group.stale ? ' · 旧缓存，建议刷新' : '')));
+    const merged = group.readings.find(r => r.accounts.length > 1);
+    if (merged) meta.append(element('span', '', merged.accounts.length + ' 个来源读数一致，合并显示'));
+    card.append(meta);
+    if (group.aliases.length) { const details = element('details', 'quota-members'); details.append(element('summary', '', group.aliases.length + ' 个 CLI 引用共用此额度'), element('p', '', group.aliases.join('、'))); card.append(details); }
+    return card;
+  }
+  // 「需要留意」不含收起的卡片：它们的报错和旧缓存是用户主动收起的。
+  function quotaAttentionItems(model) {
+    const items = model.attention.filter(item => item.level !== 'stale' && !state.quotaCollapsed.has(item.key));
+    const stale = model.groups.filter(g => g.stale && !quotaFolded(g) && !items.some(a => a.key === g.key));
+    if (stale.length === 1) items.push({ level: 'stale', key: stale[0].key, text: stale[0].title + ' 缓存已过期' });
+    else if (stale.length > 1) items.push({ level: 'stale', key: stale[0].key, text: stale.length + ' 组账户的缓存已过期，建议全部刷新' });
+    return items;
+  }
+  function renderQuota() {
+    const list = $('quotaList'), model = mwQuota.build(state.quotaData || {}); list.replaceChildren();
+    const folded = model.groups.filter(quotaFolded).length, all = $('refreshQuota');
+    all.disabled = state.quotaAll || !state.token; all.textContent = state.quotaAll ? '查询中…' : '全部刷新';
+    if (state.quotaAll) all.setAttribute('aria-busy', 'true'); else all.removeAttribute('aria-busy');
+    const updated = QF.when(model.updatedAt);
+    $('quotaUpdated').textContent = (updated ? '最近查询 ' + updated + ' · ' + model.counts.groups + ' 组账户' : state.quotaData ? '尚无查询时间' : '尚未读取') + (folded ? '（' + folded + ' 组已收起）' : '');
+    const strip = $('quotaAttention'), attention = quotaAttentionItems(model); strip.replaceChildren(); strip.hidden = !attention.length;
+    if (attention.length) strip.append(element('span', 'quota-attention-title', '需要留意'));
+    for (const item of attention) {
+      const chip = element('button', 'quota-chip', item.text); chip.type = 'button'; chip.dataset.level = item.level;
+      chip.addEventListener('click', () => { const card = list.querySelector('[data-key="' + CSS.escape(item.key) + '"]'); if (!card) return; card.scrollIntoView({ block: 'center', behavior: 'smooth' }); card.classList.remove('quota-flash'); void card.offsetWidth; card.classList.add('quota-flash'); });
+      strip.append(chip);
+    }
+    for (const section of model.sections) {
+      const block = element('section', 'quota-section'); block.setAttribute('aria-label', section.title);
+      block.append(element('h3', 'quota-section-title', section.title));
+      // 收起的卡片排在本组末尾，展开的留在上面。
+      const grid = element('div', 'quota-grid'); for (const group of [...section.groups.filter(g => !quotaFolded(g)), ...section.groups.filter(quotaFolded)]) grid.append(quotaCard(group));
+      block.append(grid); list.append(block);
+    }
+    if (!model.groups.length) {
+      if (state.quotaBusy) list.append(skeletonQuota());
+      else list.append(emptyBlock(state.quotaData ? '暂无账户额度记录。' : '尚未读取额度缓存。', '点击右上角「全部刷新」从来源查询当前额度。', 'sync'));
+    }
+  }
+  // 有卡片在查（本机发起，或电脑上另一次刷新）且额度页在前台时轮询缓存，让先查完的来源先显示。
+  function quotaPolling() {
+    const active = () => state.quotaPending.size > 0 || (state.quotaData?.refreshing || []).length > 0;
+    const showing = () => state.view === 'settings' && state.settingsTab === 'quota' && visible() && !!state.token;
+    if (active() && showing() && !state.quotaPoll) {
+      const generation = state.generation; let reading = false;
+      state.quotaPoll = setInterval(async () => {
+        if (!active() || !showing() || generation !== state.generation) { clearInterval(state.quotaPoll); state.quotaPoll = null; return; }
+        if (reading) return; reading = true;
+        try { const data = await api('api/quota'); if (generation === state.generation) { acceptQuota(data); renderQuota(); } } catch {} finally { reading = false; }
+      }, 1500);
+    } else if ((!active() || !showing()) && state.quotaPoll) { clearInterval(state.quotaPoll); state.quotaPoll = null; }
+  }
+  function quotaTargets() {
+    const groups = mwQuota.build(state.quotaData || {}).groups, open = groups.filter(g => !quotaFolded(g));
+    return { ids: [...new Set(open.flatMap(g => g.probeIds))], groups: open.length, folded: groups.length - open.length };
+  }
+  function quotaSummary(data, ids) {
+    const accounts = (data?.accounts || []).filter(a => (a.ids || []).some(id => ids.includes(id)) || (a.probe_ids || []).some(id => ids.includes(id)));
+    if (!accounts.length) return { text: '没有可刷新的来源。', failed: 0 };
+    const counts = { ok: 0, failed: 0, unsupported: 0, idle: 0 };
+    for (const account of accounts) { const status = account.result?.status; if (status === 'ok') counts.ok++; else if (status === 'unsupported') counts.unsupported++; else if (status === 'error' || status === 'unauthorized') counts.failed++; else counts.idle++; }
+    return { failed: counts.failed, text: '刷新完成：' + counts.ok + ' 项成功' + (counts.failed ? '，' + counts.failed + ' 项失败' : '') + (counts.unsupported ? '，' + counts.unsupported + ' 项无查询接口' : '') + (counts.idle ? '，' + counts.idle + ' 项未查询' : '') + '。' };
+  }
+  async function loadQuota(refresh = false, ids) {
+    if (!state.token) { $('quotaStatus').textContent = '请先在连接页配置口令。'; return; }
+    const generation = state.generation, status = text => { if (generation === state.generation) $('quotaStatus').textContent = text; };
+    if (!refresh) {
+      if (state.quotaLoading) return;
+      state.quotaLoading = true; quotaBusySync();
+      if (!state.quotaPending.size) status('正在读取电脑上的缓存…');
+      renderQuota();
+      try { const data = await api('api/quota'); if (generation === state.generation) { acceptQuota(data); if (!state.quotaPending.size) status(''); } }
+      catch (error) { status(`额度读取失败；${state.quotaData ? '保留上次结果。' : ''}${errorText(error)}`); }
+      finally { if (generation === state.generation) { state.quotaLoading = false; quotaBusySync(); renderQuota(); quotaPolling(); } }
+      return;
+    }
+    const all = !ids?.length;
+    if (all && state.quotaAll) return;
+    if (all && !state.quotaData) { try { const data = await api('api/quota'); if (generation === state.generation) acceptQuota(data); } catch {} if (generation !== state.generation) return; }
+    const plan = all ? quotaTargets() : { ids, groups: 1, folded: 0 };
+    const targets = plan.ids.filter(id => !state.quotaPending.has(id));
+    if (!targets.length) { status(all ? (plan.folded ? '没有展开的卡片需要刷新；' + plan.folded + ' 组收起的卡片不随全部刷新查询。' : '没有可刷新的来源。') : '这张卡片正在刷新。'); return; }
+    for (const id of targets) state.quotaPending.add(id);
+    if (all) state.quotaAll = true;
+    quotaBusySync();
+    status(all ? '正在并行刷新 ' + plan.groups + ' 组账户，先查完的先显示…' + (plan.folded ? '（跳过 ' + plan.folded + ' 组收起的卡片）' : '') : '正在刷新这张卡片；其他卡片可以同时刷新。');
+    renderQuota(); quotaPolling();
+    try {
+      // 网关每次最多 64 个来源，多了分批并行。
+      const chunks = []; for (let i = 0; i < targets.length; i += 60) chunks.push(targets.slice(i, i + 60));
+      const answers = await Promise.all(chunks.map(part => api('api/quota', { action: 'refresh', ids: part })));
+      if (generation !== state.generation) return;
+      for (const data of answers) acceptQuota(data);
+      const summary = quotaSummary(state.quotaData, targets), others = [...state.quotaPending].some(id => !targets.includes(id));
+      const limited = answers.some(data => data.limited), busy = answers.some(data => data.busy && !data.limited);
+      status(limited ? '同时查询的卡片过多，这次未查询；等其他卡片查完再刷新。' : summary.text + (all && plan.folded ? '已跳过 ' + plan.folded + ' 组收起的卡片。' : '') +
+        (busy ? ' 部分来源正由电脑上的另一次查询处理，完成后自动显示。' : '') + (others ? ' 其他卡片仍在刷新…' : ''));
+      if (!limited && !busy) toast(summary.failed ? '刷新完成，有 ' + summary.failed + ' 项失败' : '额度已刷新');
+    } catch (error) {
+      status(error.name === 'AbortError' ? '查询暂未完成。可稍后重新打开额度页读取缓存，下方仍为上次结果。' : `额度刷新失败；${state.quotaData ? '保留上次结果。' : ''}${errorText(error)}`);
+    } finally {
+      if (generation === state.generation) {
+        for (const id of targets) state.quotaPending.delete(id);
+        if (all) state.quotaAll = false;
+        quotaBusySync(); renderQuota(); quotaPolling();
+      }
+    }
+  }
+  async function toggleQuotaFold(key, fold) {
+    if (!state.token) return;
+    const generation = state.generation, previous = new Set(state.quotaCollapsed);
+    if (fold) state.quotaCollapsed.add(key); else state.quotaCollapsed.delete(key);
+    state.quotaFolding++; renderQuota(); buzz(8);
+    try {
+      const data = await api('api/quota', { action: 'collapse', key, collapsed: fold });
+      if (generation !== state.generation) return;
+      state.quotaCollapsed = new Set((data.collapsed || []).map(String));
+      if (state.quotaData) state.quotaData.collapsed = [...state.quotaCollapsed];
+    } catch (error) {
+      if (generation !== state.generation) return;
+      state.quotaCollapsed = previous;
+      $('quotaStatus').textContent = (fold ? '收起' : '展开') + '未保存：' + errorText(error) + (error.status === 400 ? ' 电脑端 MW 需要更新后才能收起卡片。' : '');
+    } finally { if (generation === state.generation) { state.quotaFolding--; renderQuota(); } }
+  }
+  function versionAtLeast(version, minimum) {
+    if (!version) return false; const a = version.split('.').map(Number), b = minimum.split('.').map(Number);
+    for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] > b[i]; } return true;
+  }
+  function releaseDownload(release) {
+    if (!release || !/^\d+\.\d+\.\d+$/.test(release.version || '') || !/^[a-f0-9]{64}$/i.test(release.sha256 || '') || !(finite(release.size) > 0)) throw new Error('版本信息不完整，未启用下载。');
+    if (versionAtLeast(APP_VERSION, '1.3.2')) {
+      if (!/^download\/mw-remote-\d+\.\d+\.\d+\.apk$/.test(release.apk || '')) throw new Error('安装包地址不在允许的下载目录。');
+      const url = new URL(release.apk, BASE); if (url.origin !== BASE.origin || url.pathname !== BASE.pathname + release.apk || url.search || url.hash) throw new Error('安装包地址不可信。'); return url.href;
+    }
+    const url = new URL(release.browser_apk || '');
+    if (url.protocol !== 'https:' || url.host !== 'download.example.invalid' || !/^\/mw-download\/mw-remote-\d+\.\d+\.\d+\.apk$/.test(url.pathname) || url.username || url.password || url.search || url.hash) throw new Error('浏览器下载地址不在允许范围。');
+    return url.href;
+  }
+  async function checkUpdate() {
+    if (state.releaseBusy) return;
+    state.releaseBusy = true; $('checkUpdate').disabled = true; $('downloadApk').hidden = true; $('releaseInfo').hidden = true; $('updateStatus').textContent = '正在检查发布版本…';
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(new URL('release.json', BASE), { cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal });
+      if (!response.ok) throw new Error('发布信息暂时不可用。');
+      const release = await response.json(), download = releaseDownload(release); state.release = release;
+      $('releaseInfo').hidden = false; $('releaseVersion').textContent = 'APP ' + release.version + ' · 界面 ' + (release.web_version || '未提供');
+      $('releaseDate').textContent = release.published_at ? '发布于 ' + date(release.published_at) : '';
+      $('releaseNotes').replaceChildren(); for (const note of Array.isArray(release.notes) ? release.notes : []) $('releaseNotes').append(element('li', '', note));
+      $('releaseSize').textContent = '安装包 ' + (Number(release.size) / 1024 / 1024).toFixed(2) + ' MiB'; $('releaseHash').textContent = release.sha256;
+      const alreadyInstalled = !!APP_VERSION && versionAtLeast(APP_VERSION, release.version);
+      const link = $('downloadApk'); if (alreadyInstalled) link.removeAttribute('href'); else link.href = download; link.hidden = alreadyInstalled; link.textContent = versionAtLeast(APP_VERSION, '1.3.2') ? '下载并安装 APP ' + release.version : '用浏览器下载 APP ' + release.version;
+      $('downloadHint').textContent = alreadyInstalled ? '无需重复安装 APP，仍可拉取界面更新。' : versionAtLeast(APP_VERSION, '1.3.2') ? '下载后由 Android 确认安装，安装完成才算 APP 已更新。' : '旧版 APP 的系统安装交接可能仍显示旧版本。请用浏览器下载并安装一次，保留原设置；新版之后可在 APP 内更新。';
+      $('updateStatus').textContent = !APP_VERSION ? '当前 APP 版本无法识别。可下载安装下面的已发布版本。' : alreadyInstalled ? 'APP 已是此版本或更高版本。' : '有可用 APP 更新。';
+    } catch (error) { state.release = null; $('downloadApk').removeAttribute('href'); $('updateStatus').textContent = '检查更新未完成：' + errorText(error); }
+    finally { clearTimeout(timeout); state.releaseBusy = false; $('checkUpdate').disabled = false; }
+  }
+  async function refreshInterface() {
+    if (state.updateBusy || state.busy || state.quotaBusy) { $('updateStatus').textContent = '请等待当前提交或查询结束，再更新界面。'; return; }
+    state.updateBusy = true; $('refreshInterface').disabled = true; $('updateStatus').textContent = '正在拉取界面，草稿已保存…'; saveDraft(); persistCache();
+    storage.write('resumeView', { view: 'settings', tab: 'updates', selected: state.selected, scroll: state.messageScroll });
+    try {
+      const response = await fetch(new URL('index.html', BASE), { cache: 'reload', credentials: 'omit', redirect: 'error' }); if (!response.ok) throw new Error('下载界面失败。');
+      if ('serviceWorker' in navigator) {
+        const registration = await navigator.serviceWorker.getRegistration(BASE.href);
+        if (registration) {
+          await registration.update();
+          if (registration.installing) await new Promise(resolve => { const worker = registration.installing; let timer = setTimeout(resolve, 5000); worker.addEventListener('statechange', () => { if (['installed', 'redundant'].includes(worker.state)) { clearTimeout(timer); resolve(); } }); });
+          if (registration.waiting) { const changed = new Promise(resolve => { const timer = setTimeout(resolve, 2000); navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(timer); resolve(); }, { once: true }); }); registration.waiting.postMessage({ type: 'SKIP_WAITING' }); await changed; }
+        }
+      }
+      location.reload();
+    } catch (error) { $('updateStatus').textContent = '界面更新未完成：' + errorText(error); state.updateBusy = false; $('refreshInterface').disabled = false; }
+  }
+  async function editModels(initial = false) {
+    const provider = $('editProvider').value, editId = state.editId, generation = ++state.modelGeneration;
+    const source = state.bootstrap?.providers?.find(p => p.id === provider);
+    if (!initial) $('editModel').value = source?.model || (typeof source?.models?.[0] === 'string' ? source.models[0] : source?.models?.[0]?.id) || '';
+    const populate = models => { $('editModelOptions').replaceChildren(); for (const m of models || []) { const id = typeof m === 'string' ? m : m.id; if (id) $('editModelOptions').append(new Option(typeof m === 'string' ? m : m.name || id, id)); } }; populate(source?.models);
+    try { const data = await api('api/models?' + new URLSearchParams({ provider })); if (generation === state.modelGeneration && state.editId === editId) populate(data.models); } catch (error) { if (state.editId === editId) $('editHint').textContent = '模型目录读取失败，可保留原模型或填写已有模型 ID。'; }
+  }
+  // 推理强度：按会话保存；agy 通过切换同系列模型变体调整。
+  const EFFORT_LABELS = { '': '默认', none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极限', ultra: 'Ultra' };
+  const effortCache = new Map(); let effortCap = null, effortKey = '', effortSignature = '';
+  const chatEffortKey = chat => chat ? chat.provider + '\n' + chat.model : '';
+  async function refreshEffort() {
+    const chat = state.chat, key = chatEffortKey(chat);
+    if (!chat?.provider || !chat?.model || !state.token) { effortCap = null; effortKey = ''; renderEffort(); return; }
+    if (key === effortKey && effortCap) { renderEffort(); return; }
+    effortKey = key;
+    if (effortCache.has(key)) { effortCap = effortCache.get(key); renderEffort(); return; }
+    effortCap = null; renderEffort();
+    try { const cap = await api('api/effort?' + new URLSearchParams({ provider: chat.provider, model: chat.model })); effortCache.set(key, cap); if (effortKey === key) { effortCap = cap; renderEffort(); } }
+    catch { if (effortKey === key) { effortKey = ''; renderEffort(); } }
+  }
+  function currentEffort() {
+    if (!effortCap || effortCap.mode !== 'level') return '';
+    const value = state.chat?.effort || '';
+    return effortCap.options.some(o => o.value === value) ? value : '';
+  }
+  // 只有当前模型的档位已加载时才随消息提交；否则不带字段，由电脑沿用会话设置。
+  function effortField(chat) { return effortCap && effortKey === chatEffortKey(chat) && effortCap.mode === 'level' ? { effort: currentEffort() } : {}; }
+  function renderEffort() {
+    const chip = $('effortChip'), select = $('effortSelect'), cap = effortCap;
+    if (!cap || cap.mode === 'none' || !cap.options?.length || !state.chat || effortKey !== chatEffortKey(state.chat)) { chip.hidden = true; effortSignature = ''; return; }
+    const value = cap.mode === 'variant' ? cap.current : currentEffort();
+    const signature = JSON.stringify([cap.mode, cap.default_label, cap.options]);
+    if (signature !== effortSignature) {
+      const options = [];
+      if (cap.mode === 'level') options.push(new Option('默认' + (cap.default_label ? '（' + cap.default_label + '）' : ''), ''));
+      for (const item of cap.options) { const o = new Option((EFFORT_LABELS[item.value] || item.value) + (item.status === 'declared' ? ' · CLI 声明' : item.status === 'unverified' ? ' · 未实测' : item.status === 'doubtful' ? ' · 可能无效' : ''), item.value); if (item.model) o.dataset.model = item.model; options.push(o); }
+      select.replaceChildren(...options); effortSignature = signature;
+    }
+    if (select.value !== value) select.value = value;
+    $('effortText').textContent = EFFORT_LABELS[value] || value;
+    chip.title = (cap.executor_label ? cap.executor_label + '：' : '') + (cap.note || '');
+    chip.classList.toggle('is-set', cap.mode === 'level' && !!value);
+    chip.hidden = false;
+  }
+  async function changeEffort() {
+    const select = $('effortSelect'), cap = effortCap, chat = state.chat;
+    if (!cap || !chat || state.busy || !state.connected) { renderEffort(); return; }
+    const id = chat.id; let body;
+    if (cap.mode === 'variant') {
+      const model = select.selectedOptions[0]?.dataset.model;
+      if (!model || model === chat.model) return;
+      if (isRunning()) { notice('会话正在执行，结束后再切换模型档位。'); renderEffort(); return; }
+      body = { id, provider: chat.provider, model };
+    } else body = { id, effort: select.value };
+    state.busy = true; renderControls();
+    try { const data = await api('api/chat/update', body); if (state.selected === id) state.chat = data.chat; buzz(8); renderChat(); }
+    catch (error) { notice(errorText(error)); renderEffort(); }
+    finally { state.busy = false; renderControls(); }
+  }
+  function openChatSettings() {
+    if (!state.chat || state.busy) return;
+    saveDraft(); state.editId = state.selected; $('editTitle').value = state.chat.title || '新对话'; $('editProvider').replaceChildren();
+    for (const provider of state.bootstrap?.providers || []) if (provider.configured !== false || provider.id === state.chat.provider) $('editProvider').add(new Option(provider.label || provider.name || provider.id, provider.id));
+    $('editProvider').value = state.chat.provider; $('editModel').value = state.chat.model;
+    $('editProvider').disabled = $('editModel').disabled = isRunning();
+    $('archiveChat').textContent = state.chat.archived ? '恢复会话' : '归档会话'; $('archiveChat').disabled = isRunning();
+    $('editHint').textContent = isRunning() ? '会话正在执行，可改标题；模型和归档需等任务结束。' : '任务由电脑上的 MW 执行。';
+    $('chatDialog').showModal(); pushLayer('dialog'); editModels(true);
+  }
+  async function updateChat(event, archive = false) {
+    event?.preventDefault(); if (state.busy || !state.connected || state.editId !== state.selected || !state.chat) return;
+    const id = state.editId, running = isRunning(); if (archive && running) return;
+    const body = archive ? { id, archived: !state.chat.archived } : { id, title: $('editTitle').value.trim(), ...(!running ? { provider: $('editProvider').value, model: $('editModel').value.trim() } : {}) };
+    state.busy = true; $('saveChat').disabled = $('archiveChat').disabled = true; renderControls();
+    try { const data = await api('api/chat/update', body); if (state.selected === id) state.chat = data.chat; $('chatDialog').close(); renderChat(); sync(true); }
+    catch (error) { $('editHint').textContent = errorText(error); }
+    finally { state.busy = false; $('saveChat').disabled = false; $('archiveChat').disabled = isRunning(); renderControls(); }
+  }
+  $('composer').addEventListener('submit', send);
+  $('retryPending').addEventListener('click', async () => {
+    const entry = pendingRequest(); if (!entry || state.busy || !state.connected) return;
+    const [key] = entry, [path, body] = JSON.parse(key), chatId = state.selected;
+    state.busy = true; renderControls();
+    try {
+      await api(path, body);
+      if (body.text && state.drafts[chatId]?.trim() === body.text) { delete state.drafts[chatId]; storage.write('drafts', state.drafts); if (state.selected === chatId && $('prompt').value.trim() === body.text) $('prompt').value = ''; }
+      notice('已确认提交结果，正在同步。'); sync();
+    } catch (error) { notice(errorText(error)); }
+    finally { state.busy = false; renderControls(); }
+  });
+  $('dismissPending').addEventListener('click', () => {
+    const entry = pendingRequest(); if (!entry || state.busy) return;
+    delete state.requests[entry[0]]; storage.write('requests', state.requests);
+    notice('已解除待核对状态。草稿仍保留，请按已看到的电脑记录决定下一步。'); renderControls();
+  });
+  $('prompt').addEventListener('input', () => { saveDraft(); renderControls(); });
+  $('prompt').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) send(event); });
+  $('back').addEventListener('click', () => showList());
+  window.addEventListener('popstate', () => { if (skipPop) { skipPop--; afterPop.splice(0).forEach(fn => fn()); return; } closeTop(); });
+  for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('close', () => popLayer('dialog'));
+  $('sync').addEventListener('click', () => sync(true, { visual: true }));
+  $('newChat').addEventListener('click', openNew);
+  $('newProvider').addEventListener('change', loadModels);
+  $('newForm').addEventListener('submit', createChat);
+  $('stop').addEventListener('click', async () => {
+    if (state.busy || !isRunning() || !state.connected) return;
+    const runId = state.run.id; state.busy = true; renderControls();
+    try { await api('api/cancel', { run_id: runId }); sync(); } catch (error) { notice(errorText(error)); }
+    finally { state.busy = false; renderControls(); }
+  });
+  $('settings').addEventListener('click', () => showSettings()); $('connect').addEventListener('click', () => showSettings('connection'));
+  $('settingsBack').addEventListener('click', () => closeSettings());
+  document.querySelectorAll('[data-settings-tab]').forEach(button => button.addEventListener('click', () => showSettings(button.dataset.settingsTab)));
+  $('reconnect').addEventListener('click', () => sync(true, { visual: true }));
+  $('refreshProcesses').addEventListener('click', loadProcesses);
+  $('refreshQuota').addEventListener('click', () => loadQuota(true));
+  $('checkUpdate').addEventListener('click', checkUpdate);
+  $('refreshInterface').addEventListener('click', refreshInterface);
+  $('chatOptions').addEventListener('click', openChatSettings);
+  $('effortSelect').addEventListener('change', changeEffort);
+  $('openFiles').addEventListener('click', openFilesDialog);
+  $('attach').addEventListener('click', () => { if (APP_VERSION && !versionAtLeast(APP_VERSION, '1.2.0')) { notice('选择文件需要 APP 1.2.0：请到「设置 → 更新」安装新版。'); return; } $('fileInput').click(); });
+  $('fileInput').addEventListener('change', () => { const chosen = [...$('fileInput').files]; $('fileInput').value = ''; if (chosen.length) addFiles(chosen); });
+  $('notifyAllow').addEventListener('click', () => { native?.requestNotifications?.(); setTimeout(renderNotify, 1500); });
+  $('notifyTest').addEventListener('click', () => { native?.testNotification?.(); toast('已发送测试通知'); });
+  $('notifyAlways').addEventListener('change', () => { native?.setWatchMode?.($('notifyAlways').checked ? 'always' : 'active'); renderNotify(); });
+  window.addEventListener('mw-open', event => { const id = String(event.detail || ''); if (/^[A-Za-z0-9_-]{1,100}$/.test(id) && state.token) openFromToast(id); });
+  $('filesForm').addEventListener('submit', event => { event.preventDefault(); const path = $('filePath').value.trim(); if (!path) return; $('filesDialog').close(); openFile(path); });
+  $('viewerBack').addEventListener('click', () => closeViewer());
+  $('viewerCopy').addEventListener('click', () => { if (viewerText) copyText(viewerText); });
+  $('viewerExternal').addEventListener('click', openExternal);
+  $('viewerWrap').addEventListener('click', () => { const wrap = $('viewerBody').classList.toggle('nowrap'); $('viewerWrap').setAttribute('aria-pressed', String(!wrap)); });
+  // 消息里的文件路径：点一下临时打开。
+  $('messages').addEventListener('click', event => {
+    const ref = event.target instanceof Element ? event.target.closest('.file-reference') : null;
+    if (ref && !getSelection()?.toString()) { event.preventDefault(); openFile(ref.title || ref.textContent); }
+  });
+  let jumpFrame = 0;
+  $('messages').addEventListener('scroll', () => { cancelAnimationFrame(jumpFrame); jumpFrame = requestAnimationFrame(() => { updateJump(); updateRail(); }); showRail(); }, { passive: true });
+  $('chatRail').addEventListener('pointerdown', event => {
+    if (event.target.closest('.rail-tick') && event.pointerType === 'mouse') return;
+    railDragging = true; $('chatRail').setPointerCapture?.(event.pointerId); clearTimeout(railTimer);
+    const i = railPick(event); if (i >= 0) { jumpTurn(i); showRailTip(i); buzz(5); } event.preventDefault();
+  });
+  $('chatRail').addEventListener('pointermove', event => {
+    if (!railDragging) return; const i = railPick(event);
+    if (i >= 0 && i !== railActive) { jumpTurn(i); showRailTip(i); buzz(5); }
+  });
+  const endRail = () => { if (!railDragging) return; railDragging = false; hideRailSoon(); };
+  $('chatRail').addEventListener('pointerup', endRail); $('chatRail').addEventListener('pointercancel', endRail);
+  window.addEventListener('resize', () => { if (state.chat) renderRail(); });
+  $('jumpLatest').addEventListener('click', () => { const area = $('messages'); state.newContent = false; area.scrollTo({ top: area.scrollHeight, behavior: 'smooth' }); });
+  // 会话列表顶部下拉同步。
+  let pullStart = null, pullReady = false;
+  const sessions = $('sessions'), pullHint = $('pullHint');
+  sessions.addEventListener('touchstart', event => { pullStart = sessions.scrollTop <= 0 && event.touches.length === 1 && state.token ? event.touches[0].clientY : null; pullReady = false; }, { passive: true });
+  // 跟手：拖动时高度不走过渡，按阻尼曲线渐进；越过阈值只轻震一次，回退再越过才再震。
+  const PULL_READY = 84, PULL_MAX = 56;
+  sessions.addEventListener('touchmove', event => {
+    if (pullStart === null) return;
+    const distance = event.touches[0].clientY - pullStart; if (distance <= 0) { pullHint.style.height = '0px'; pullHint.style.setProperty('--pull', '0'); return; }
+    const ready = distance > PULL_READY; if (ready && !pullReady) buzz(8); pullReady = ready;
+    pullHint.classList.add('dragging');
+    pullHint.style.height = (PULL_MAX * (1 - Math.exp(-distance / 110))).toFixed(1) + 'px';
+    pullHint.style.setProperty('--pull', Math.min(distance / PULL_READY, 1).toFixed(3));
+    const label = pullReady ? '松开同步' : '下拉同步'; if (pullHint.textContent !== label) pullHint.textContent = label; pullHint.classList.toggle('ready', pullReady);
+  }, { passive: true });
+  const endPull = () => { if (pullStart !== null && pullReady) sync(true, { visual: true }); pullStart = null; pullReady = false; pullHint.classList.remove('dragging', 'ready'); pullHint.style.height = '0px'; pullHint.style.setProperty('--pull', '0'); };
+  sessions.addEventListener('touchend', endPull); sessions.addEventListener('touchcancel', endPull);
+  $('chatForm').addEventListener('submit', updateChat);
+  $('editProvider').addEventListener('change', () => editModels(false));
+  $('archiveChat').addEventListener('click', event => updateChat(event, true));
+  document.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => $(button.dataset.close).close()));
+  $('settingsForm').addEventListener('submit', event => {
+    event.preventDefault(); if (state.busy) { notice('请等待当前提交结束。'); return; }
+    const token = $('token').value.trim(); if (!token) return;
+    if (token !== state.token) resetConnection(token);
+    $('token').value = ''; notice(); sync(true, { visual: true });
+  });
+  $('logout').addEventListener('click', () => { if (state.busy || state.quotaBusy) return; resetConnection(''); $('token').value = ''; closeSettings(); notice('已清除此设备的口令、消息缓存和草稿。'); });
+  $('projectFilter').addEventListener('change', () => { state.project = $('projectFilter').value; state.limit = 40; state.generation++; sync(); });
+  $('archiveFilter').addEventListener('change', () => { state.archived = $('archiveFilter').value === 'true'; state.limit = 40; state.generation++; sync(); });
+  let searchTimer;
+  $('search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.query = $('search').value.trim(); state.limit = 40; state.generation++; sync(); }, 250); });
+  $('moreChats').addEventListener('click', () => { state.limit += 40; state.generation++; sync(); });
+  function resume() { if (visible()) { sync(true); if (state.view === 'settings' && state.settingsTab === 'processes') loadProcesses(); if (state.view === 'settings' && state.settingsTab === 'quota') loadQuota(false); } }
+  document.addEventListener('visibilitychange', () => {
+    if (visible()) resume(); else { saveDraft(); clearTimeout(state.timer); state.again = false; for (const controller of state.controllers) controller.abort(); }
+  });
+  window.addEventListener('pageshow', resume); window.addEventListener('online', resume);
+  window.addEventListener('mw-resume', () => { state.paused = false; resume(); });
+  window.addEventListener('mw-pause', () => { state.paused = true; saveDraft(); clearTimeout(state.timer); state.again = false; for (const controller of state.controllers) controller.abort(); });
+  window.addEventListener('offline', () => { state.connected = false; notice('手机已离线。缓存仍可查看，草稿不会自动发送。'); renderControls(); });
+  window.addEventListener('pagehide', () => { saveDraft(); clearTimeout(state.timer); });
+  const fragmentToken = new URLSearchParams(location.hash.slice(1)).get('token');
+  if (fragmentToken) { history.replaceState(null, '', location.pathname + location.search); if (fragmentToken !== state.token) resetConnection(fragmentToken); }
+  if (state.token && state.cached) {
+    state.bootstrap = state.cached.bootstrap; state.chats = state.cached.chats || []; state.lastSync = state.cached.time || 0;
+    state.project = state.cached.project || ''; state.query = state.cached.query || ''; state.archived = !!state.cached.archived; $('search').value = state.query; $('archiveFilter').value = String(state.archived);
+    state.chat = state.cached.chatData?.[state.selected] || null; $('prompt').value = state.drafts[state.selected] || '';
+    if (state.chat) $('workspace').classList.add('show-chat');
+  }
+  try { history.replaceState({ mwLayer: 'base' }, ''); } catch {}
+  if ($('workspace').classList.contains('show-chat') && narrow()) pushLayer('chat');
+  renderProjects(); renderList(); renderChat(); renderControls();
+  const resumeView = storage.read('resumeView', null); if (resumeView) { try { localStorage.removeItem(PREFIX + 'resumeView'); } catch {} if (resumeView.view === 'settings') { showSettings(resumeView.tab || 'updates'); state.messageScroll = finite(resumeView.scroll) || 0; } }
+  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register(new URL('sw.js', BASE)).catch(() => {});
+  // A raw ticket in a message must not bypass the legacy-shell preview sandbox.
+  document.addEventListener('click', event => {
+    if (!restrictedHtml()) return;
+    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    if (!link) return;
+    try {
+      const url = new URL(link.href, BASE);
+      // Decode routing bytes without rejecting valid filenames such as "100%.html".
+      const decoded = url.pathname.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      const path = new URL(decoded, url.origin).pathname;
+      if (url.origin === BASE.origin && path.startsWith(BASE.pathname + 'api/file/view/')) {
+        event.preventDefault(); event.stopImmediatePropagation(); toast('请先在「设置 → 更新」安装新版 APP，再打开文件链接。');
+      }
+    } catch {}
+  }, true);
+  window.addEventListener('mw-native-ready', () => {
+    native = window.MWNative || null;
+    try { native?.setToken?.(state.token || ''); } catch {}
+    announceRuns();
+    renderNotify();
+    if (viewerData && !$('fileViewer').hidden) showView($('viewerTabs').querySelector('[aria-selected="true"]')?.dataset.view || 'preview');
+  });
+  native?.setToken?.(state.token || '');
+  renderDraftFiles();
+  if (state.token) sync(true);
+})();

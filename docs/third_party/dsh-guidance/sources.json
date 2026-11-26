@@ -1,0 +1,29 @@
+{
+  "commit": "ce7073d51254c26cd63b22a60835b8f948deb447",
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "bytes": 1065,
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/ce7073d51254c26cd63b22a60835b8f948deb447/LICENSE",
+      "github_blob": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "local_file": "LICENSE.txt"
+    },
+    {
+      "path": "packages/guard/repeat-tool-reminder/src/index.ts",
+      "sha256": "1e917986fe9c5187d8f0fa11154ab2bf3b7c1d30db991540f4d1e62a2c59236d",
+      "bytes": 10619,
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/ce7073d51254c26cd63b22a60835b8f948deb447/packages/guard/repeat-tool-reminder/src/index.ts",
+      "github_blob": "a79722aad0362e9f7360f33dd3cfe0f96e2fc804",
+      "local_file": "repeat-tool-reminder.ts"
+    },
+    {
+      "path": "packages/todo/tool-todo/src/index.ts",
+      "sha256": "80559ed95b7fc9c1dc083312f187885254bf2c1498d0f7a079dad21427d24def",
+      "bytes": 8696,
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/ce7073d51254c26cd63b22a60835b8f948deb447/packages/todo/tool-todo/src/index.ts",
+      "github_blob": "0f59f7be17899156b622d1fb98e6952f1153aa39",
+      "local_file": "tool-todo.ts"
+    }
+  ]
+}

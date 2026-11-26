@@ -1,0 +1,18 @@
+const fs=require('fs'),path=require('path'),assert=require('assert');
+const source=fs.readFileSync(path.join(__dirname,'..','static','app.js'),'utf8');
+const a=source.indexOf('function applyRequestEvent('),b=source.indexOf('function renderRequests(',a);
+const {applyRequestEvent,requestStatusText}=new Function(source.slice(a,b)+'; return {applyRequestEvent,requestStatusText};')();
+const run={},base={step:2,request_seq:2,attempt:1,seq:1,stage:'start',elapsed_ms:0,timestamp:'2026-10-23T00:00:00Z'};
+applyRequestEvent(run,{event:base});applyRequestEvent(run,{event:base});
+assert.equal(run.requests.attempts,1);assert.equal(run.requests.events,1);
+assert(requestStatusText(run,Date.parse(base.timestamp)+65000).includes('等待模型响应 65 秒'));
+applyRequestEvent(run,{event:{...base,seq:2,stage:'error',elapsed_ms:65000,http_status:524}});
+applyRequestEvent(run,{event:{...base,seq:3,stage:'retry',elapsed_ms:65000,http_status:524}});
+applyRequestEvent(run,{event:{...base,seq:4,attempt:2,stage:'start'}});
+applyRequestEvent(run,{event:{...base,seq:5,attempt:2,stage:'complete',elapsed_ms:200}});
+assert.equal(run.requests.attempts,2);assert.equal(run.requests.requests,1);
+assert.equal(run.requests.errors,1);assert.equal(run.requests.elapsed_ms,65200);
+assert(source.includes('renderRequests(node,message.requests)'));
+assert(source.includes('renderRequests(node,run.requests)'));
+assert(source.includes("textContent=requestStatusText(run)"));
+console.log('request_timeline_test OK');

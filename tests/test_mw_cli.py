@@ -1,0 +1,373 @@
+"""End-to-end checks for the mw command line against a real Handler and a synthetic worker."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+def fake_worker():
+    request = json.load(sys.stdin)
+    last = request['messages'][-1]['content']
+    if isinstance(last, list):
+        last = ' '.join(part.get('text', '') for part in last if isinstance(part, dict))
+    emit = lambda **event: print(json.dumps(event, ensure_ascii=False), flush=True)
+    emit(type='status', text='合成进度')
+    if last.startswith('hello'):
+        emit(type='tool', name='read_file', arguments={'path': 'a.txt'}, call_id='c1', status='running')
+        emit(type='tool', name='read_file', arguments={'path': 'a.txt'}, result={'ok': True}, call_id='c1', status='complete')
+        emit(type='result', text='答复：' + last)
+    elif last == 'CLI child receipt':
+        emit(type='tool', name='Read', call_id='tool-1', status='running', arguments={'path':'fixture'},
+             parent_call_id='dispatch-1', agent_id='child-1', agent_label='reader')
+        emit(type='tool', name='Read', call_id='tool-1', status='complete', arguments={}, result={'value':'verified'})
+        emit(type='result', text='done')
+    elif last == 'fail':
+        emit(type='error', text='synthetic failure')
+    elif last == 'slow':
+        time.sleep(30)
+    elif last == 'ask':
+        emit(type='tool', name='ask_user', arguments={'question': '选什么颜色？', 'options': ['红', '蓝']},
+             call_id='ask1', status='waiting')
+        inbox = Path(request['data_dir']) / 'run-inbox' / request['run_id']
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            files = sorted(inbox.glob('*.json')) if inbox.is_dir() else []
+            if files:
+                answer = json.loads(files[0].read_text(encoding='utf-8'))['text']
+                emit(type='tool', name='ask_user', arguments={}, result={'answer': answer}, call_id='ask1', status='complete')
+                emit(type='result', text='收到：' + answer)
+                return
+            time.sleep(.05)
+        emit(type='error', text='no answer')
+    else:
+        emit(type='result', text='echo:' + last)
+
+
+if __name__ == '__main__' and os.environ.get('MW_CLI_FAKE_WORKER') == '1':
+    fake_worker()
+    raise SystemExit(0)
+
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import server
+import transport
+
+MW = ROOT / 'mw.py'
+PROVIDERS = [{'id': 'fixture', 'name': 'Fixture', 'models': [{'id': 'fixture-model'}, {'id': 'other-model'}]}]
+
+
+class MwCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+        cls.temp = tempfile.TemporaryDirectory(prefix='mw-cli-')
+        cls.root = Path(cls.temp.name)
+        cls.data = cls.root / 'data'
+        cls.project_dir = cls.root / 'proj'
+        cls.project_dir.mkdir()
+        cls.patches = [patch.object(transport, 'providers', return_value=PROVIDERS),
+                       patch.dict(os.environ, {'MW_CLI_FAKE_WORKER': '1'})]
+        for item in cls.patches:
+            item.start()
+        cls.app = server.Workbench(cls.data, worker=Path(__file__))
+        cls.project = cls.app.store.add_project('CLI 测试', str(cls.project_dir))
+        cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        cls.httpd.daemon_threads = True
+        cls.httpd.app = cls.app
+        cls.app.httpd = cls.httpd
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        (cls.data / 'session.json').write_text(json.dumps({'port': cls.httpd.server_port, 'token': cls.app.token,
+                                                           'pid': os.getpid(), 'version': 'test'}), encoding='utf-8')
+
+    @classmethod
+    def tearDownClass(cls):
+        for run in list(cls.app.runs.values()):
+            if run['status'] == 'running':
+                cls.app.cancel(run['id'])
+        deadline = time.monotonic() + 10
+        while any(r['status'] == 'running' for r in cls.app.runs.values()) and time.monotonic() < deadline:
+            time.sleep(.05)
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=3)
+        cls.app.shutdown()
+        for item in reversed(cls.patches):
+            item.stop()
+        cls.temp.cleanup()
+
+    def mw(self, *args, stdin=None, data_dir=None, timeout=40):
+        env = {k: v for k, v in os.environ.items() if k not in ('MW_DATA_DIR', 'MW_CLI_FAKE_WORKER')}
+        result = subprocess.run([sys.executable, str(MW), '--data-dir', str(data_dir or self.data), '--no-start', *args],
+                                input=(stdin or '').encode('utf-8'), capture_output=True, timeout=timeout,
+                                cwd=str(self.project_dir), env=env)
+        return result.returncode, result.stdout.decode('utf-8'), result.stderr.decode('utf-8')
+
+    def lines(self, stdout):
+        return [json.loads(line) for line in stdout.splitlines() if line.strip()]
+
+    def send(self, *args, stdin=None):
+        return self.mw('send', '-p', self.project['id'], '--provider', 'fixture', '-m', 'fixture-model',
+                       '--mode', 'chat', *args, stdin=stdin)
+
+    def test_status_and_missing_backend(self):
+        code, out, _ = self.mw('status', '--json')
+        self.assertEqual(code, 0)
+        info = self.lines(out)[0]
+        self.assertTrue(info['running'])
+        self.assertEqual(info['port'], self.httpd.server_port)
+        self.assertNotIn('token', out)
+        code, out, err = self.mw('--json', 'status', data_dir=self.root / 'empty')
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.lines(out)[0], {'running': False, 'data_dir': str(self.root / 'empty')})
+
+    def test_listing_commands(self):
+        code, out, _ = self.mw('projects', '--json')
+        self.assertEqual(code, 0)
+        self.assertIn(self.project['id'], [row['id'] for row in self.lines(out)])
+        code, out, _ = self.mw('models')
+        self.assertEqual(code, 0)
+        self.assertIn('fixture', out)
+        self.assertIn('other-model', out)
+
+    def test_cli_command_uses_registry_and_distinguishes_terminal_only(self):
+        import providers
+        source = {'id': 'fixture', 'label': 'Synthetic CLI', 'protocol': 'cli_claude', 'model': 'fixture-model'}
+        chat = self.app.store.create_chat(self.project['id'], 'fixture', 'fixture-model')
+        with patch.object(providers, 'get_provider', return_value=source):
+            code, out, err = self.mw('command', '-c', chat['id'], '/help')
+            self.assertEqual(code, 0, err)
+            self.assertIn('/skill', out)
+            code, out, err = self.mw('command', '-c', chat['id'], '--json', '/loop')
+            self.assertNotEqual(code, 0, err)
+            self.assertFalse(self.lines(out)[0]['executed'])
+            self.assertEqual(len(self.app.store.get_chat(chat['id'])['messages']), 0)
+            code, out, err = self.mw('command', '-c', chat['id'], '--json', '/skill', 'sample')
+            self.assertEqual(code, 0, err or out)
+            self.assertEqual(self.lines(out)[-1]['content'], 'echo:/skill sample')
+
+    def test_child_tool_owner_and_initial_arguments_survive_history_reload(self):
+        chat = self.app.store.create_chat(self.project['id'], 'fixture', 'fixture-model')
+        code, out, err = self.mw('send', '-c', chat['id'], '--json', 'CLI child receipt')
+        self.assertEqual(code, 0, err or out)
+        tool, = self.app.store.get_chat(chat['id'])['messages'][-1]['tools']
+        self.assertEqual((tool['parent_call_id'], tool['agent_id'], tool['agent_label']), ('dispatch-1','child-1','reader'))
+        self.assertEqual((tool['arguments'], tool['result']), ({'path':'fixture'},{'value':'verified'}))
+
+    def test_cli_memory_search_and_explicit_versioned_use(self):
+        import providers
+        source = {'id': 'fixture', 'label': 'Synthetic CLI', 'protocol': 'cli_claude', 'model': 'fixture-model'}
+        store = self.app.store
+        memory = self.app.long_memory
+        project = self.project['id']
+        chat = store.create_chat(project, 'fixture', 'fixture-model')
+        selected = memory.save_note(project, 'fixture', 'fixture-model', 'project', 'orchid receipt',
+                                    'synthetic selected text', 'fixture')
+        memory.save_note(project, 'fixture', 'different-model', 'model', 'orchid private', 'other model secret', 'fixture')
+        pending = memory.save_note(project, 'fixture', 'fixture-model', 'model', 'orchid pending', 'unadopted', 'fixture', actor='model')
+        other = store.add_project('other CLI memory project', self.root)
+        unrelated = memory.save_note(other['id'], 'fixture', 'fixture-model', 'project', 'orchid unrelated', 'out of scope', 'fixture')
+        def command(name, *args):
+            return self.mw('command', '-c', chat['id'], '--json', name, *args)
+        with patch.object(providers, 'get_provider', return_value=source):
+            send = {'chat_id': chat['id'], 'provider': 'fixture', 'model': 'fixture-model', 'mode': 'chat'}
+            for line in ['/mw-remember private | first line\nsecond line', '/mw-notes private', '/MW-USE private']:
+                with self.assertRaisesRegex(ValueError, '记忆命令'):
+                    self.app.send({**send, 'text': line, 'attachment_ids': ['unopened-file']})
+                with self.assertRaisesRegex(ValueError, '记忆命令'):
+                    self.app.run_input({'run_id': 'absent', 'text': line})
+            args = selected['id'] + '@1 summarize'
+            with self.assertRaisesRegex(ValueError, '记忆命令'):
+                self.app.send({**send, 'text': '/mw-use '+args+' other data',
+                               'cli_command': {'name': 'mw-use', 'arguments': args}})
+            self.assertNotEqual(command('/mw-remember', 'missing title separator')[0], 0)
+            code, out, err = command('/mw-remember', 'separate entry | a manually saved value')
+            self.assertEqual(code, 0, err or out)
+            self.assertIn('@1', out)
+            code, out, err = command('/mw-notes', 'orchid')
+            self.assertEqual(code, 0, err or out)
+            ref = selected['id'] + '@1'
+            self.assertIn(ref, out)
+            self.assertNotIn('other model secret', out)
+            self.assertNotIn('unadopted', out)
+            self.assertNotIn('out of scope', out)
+            self.assertEqual(store.get_chat(chat['id'])['messages'], [])
+            for invalid in [selected['id'] + '@2', pending['id'] + '@1', unrelated['id'] + '@1']:
+                self.assertNotEqual(command('/mw-use', invalid, 'summarize')[0], 0)
+            # The CLI should not pay for a native history/recall pass it will never see.
+            with patch.object(store, 'build_context', side_effect=AssertionError('native history sent to CLI')):
+                code, out, err = command('/mw-use', ref, 'summarize')
+            self.assertEqual(code, 0, err or out)
+            answer = self.lines(out)[-1]['content']
+            self.assertIn('synthetic selected text', answer)
+            self.assertNotIn('out of scope', answer)
+            self.assertTrue(answer.endswith('summarize'))
+            self.assertEqual(store.get_chat(chat['id'])['messages'][0]['content'], '/mw-use '+ref+' summarize')
+
+    def test_model_listing_loads_cold_cli_and_refreshes_shared_api_once(self):
+        import providers
+        sources = [
+            {'id': 'cli_link', 'api_source_id': 'owner', 'kind': 'cli_api', 'models': ['old']},
+            {'id': 'owner', 'kind': 'api', 'models': ['old']},
+            {'id': 'native', 'kind': 'cli', 'models': [], 'models_loaded': False},
+            {'id': 'offline', 'kind': 'api', 'models': ['last-known']},
+        ]
+        def discover(identity, refresh=False):
+            if identity == 'native':
+                return [{'id': 'native-model', 'label': 'Native Model'}]
+            if identity == 'owner':
+                return []
+            raise ValueError('offline fixture')
+        with patch.object(transport, 'providers', return_value=sources), patch.object(providers, 'models', side_effect=discover) as get:
+            code, out, err = self.mw('models', '--provider', 'native', '--json')
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.lines(out)[0]['name'], 'Native Model')
+            get.assert_called_once_with('native', refresh=False)
+            get.reset_mock()
+            code, out, err = self.mw('models', '--refresh', '--json')
+            self.assertEqual((code, err), (1, ''))
+            rows = self.lines(out)
+            self.assertEqual([(r['provider'], r['model']) for r in rows if 'model' in r],
+                             [('native', 'native-model'), ('offline', 'last-known')])
+            self.assertEqual(rows[1]['catalog_status'], 'cached_after_error')
+            self.assertEqual(rows[-1]['type'], 'error')
+            self.assertEqual(rows[-1]['provider'], 'offline')
+            self.assertEqual([call.args[0] for call in get.call_args_list], ['owner', 'native', 'offline'])
+            self.assertTrue(all(call.kwargs['refresh'] for call in get.call_args_list))
+
+    def test_send_prints_answer_and_progress(self):
+        code, out, err = self.send('hello', 'world')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), '答复：hello world')
+        self.assertIn('→ read_file', err)
+        self.assertIn('✓ read_file 已完成', err)
+        self.assertIn('合成进度', err)
+        chat_id = err.split('新对话 ', 1)[1].split('（', 1)[0]
+        code, out, _ = self.mw('show', chat_id, '--json')
+        messages = self.lines(out)[0]['messages']
+        self.assertEqual([m['role'] for m in messages], ['user', 'assistant'])
+        self.assertEqual(messages[-1]['content'], '答复：hello world')
+
+    def test_provider_choice_uses_listed_default_and_skips_specialized(self):
+        import mw
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        source = {'id':'owner', 'model':'preferred', 'models':[{'id':'image', 'selectable':False},'other','preferred']}
+        client = Mock()
+        client.bootstrap.return_value = {'providers':[source]}
+        args = SimpleNamespace(provider='owner', model=None)
+        self.assertEqual(mw._selection(client,args), ('owner','preferred'))
+        source['model'] = 'retired'
+        self.assertEqual(mw._selection(client,args), ('owner','other'))
+        source['models'] = source['models'][:1]
+        with self.assertRaises(mw.CliError): mw._selection(client,args)
+        self.assertEqual(mw._selection(client,args,chat={'provider':'owner','model':'retired'}),('owner','retired'))
+
+    def test_json_stdin_and_continue(self):
+        code, out, err = self.send('--json', '-t', '接续测试', '-', stdin='第一句')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, '')  # --json keeps stderr empty (PowerShell 5.1 2>&1 safety)
+        events = self.lines(out)
+        final = events[-1]
+        self.assertEqual((final['type'], final['status'], final['content'], final['exit_code']), ('final', 'complete', 'echo:第一句', 0))
+        self.assertTrue(all(e['type'] not in ('usage', 'delta') for e in events))
+        code, out, err = self.send('--continue', '--json', '第二句')
+        self.assertEqual(code, 0, err)
+        again = self.lines(out)[-1]
+        self.assertEqual(again['chat_id'], final['chat_id'])
+        chat = self.app.store.get_chat(final['chat_id'])
+        self.assertEqual(len(chat['messages']), 4)
+
+    def test_failure_exit_code(self):
+        code, out, err = self.send('fail')
+        self.assertEqual(code, 1)
+        self.assertIn('synthetic failure', err)
+
+    def test_ask_user_round_trip(self):
+        code, out, err = self.send('--json', 'ask')
+        self.assertEqual(code, 3, err)
+        waiting = self.lines(out)[-1]
+        self.assertEqual(waiting['type'], 'waiting')
+        self.assertEqual((waiting['question'], waiting['options']), ('选什么颜色？', ['红', '蓝']))
+        run_id, chat_id = waiting['run_id'], waiting['chat_id']
+        code, out, err = self.mw('input', run_id, '蓝')
+        self.assertEqual(code, 0, err)
+        self.assertIn('回答', err)
+        code, out, err = self.mw('watch', run_id, '--chat', chat_id, '--json', '--timeout', '20')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.lines(out)[-1]['content'], '收到：蓝')
+
+    def test_timeout_then_cancel(self):
+        code, out, err = self.send('--json', '--timeout', '1', 'slow')
+        self.assertEqual(code, 124, err)
+        timeout = self.lines(out)[-1]
+        self.assertEqual(timeout['type'], 'timeout')
+        code, _, err = self.mw('cancel', timeout['run_id'])
+        self.assertEqual(code, 0, err)
+        code, out, err = self.mw('watch', timeout['run_id'], '--chat', timeout['chat_id'], '--json', '--timeout', '15')
+        self.assertEqual(code, 130, err)
+        self.assertEqual(self.lines(out)[-1]['status'], 'cancelled')
+
+    def test_detach_and_new_chat(self):
+        code, out, err = self.mw('new', '-p', self.project['id'], '--provider', 'fixture', '-m', 'other-model', '-t', '手动')
+        self.assertEqual(code, 0, err)
+        chat_id = out.strip()
+        self.assertEqual(self.app.store.get_chat(chat_id)['model'], 'other-model')
+        code, out, err = self.mw('send', '-c', chat_id, '--mode', 'chat', '--detach', 'hi')
+        self.assertEqual(code, 0, err)
+        run_id = out.strip()
+        code, out, err = self.mw('watch', run_id, '-c', chat_id, '--timeout', '20')
+        self.assertEqual((code, out.strip()), (0, 'echo:hi'))
+        self.assertEqual(self.app.store.get_chat(chat_id)['model'], 'other-model')
+
+    def test_project_defaults_to_cwd(self):
+        code, out, err = self.mw('chats', '--json')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(all(row['project_id'] == self.project['id'] for row in self.lines(out)))
+
+    def test_api_passthrough_guards(self):
+        code, out, _ = self.mw('api', 'GET', '/api/ping', '--json')
+        self.assertEqual(code, 0)
+        self.assertTrue(self.lines(out)[0]['ok'])
+        code, _, err = self.mw('api', 'POST', '/api/shutdown')
+        self.assertEqual(code, 2)
+        self.assertIn('不提供关闭后台', err)
+        code, _, err = self.mw('api', 'GET', '/index.html')
+        self.assertEqual(code, 2)
+
+    def test_missing_arguments_print_help(self):
+        code, out, err = self.mw()
+        self.assertEqual(code, 0)
+        self.assertIn('send (ask)', out)
+        code, out, err = self.mw('help', 'watch')
+        self.assertEqual(code, 0)
+        self.assertIn('--on-ask', out)
+        for args, marker in ((('send',), '--detach'), (('input', 'r1'), 'run'), (('show',), '--tools'),
+                             (('cancel',), 'run'), (('watch',), '--on-ask'), (('send', '-'), '--detach')):
+            code, out, err = self.mw(*args)
+            self.assertEqual(code, 2, args)
+            self.assertIn('usage: mw ' + args[0], out, args)
+            self.assertIn(marker, out, args)
+            self.assertTrue(err.strip(), args)
+        chats = len(self.app.store.chats(self.project['id']))
+        self.mw('send', '-p', self.project['id'])
+        self.assertEqual(len(self.app.store.chats(self.project['id'])), chats)  # no empty chat created
+
+    def test_unknown_chat_reports_error(self):
+        code, out, err = self.mw('show', 'nope', '--json')
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(self.lines(out)[0]['type'], 'error')
+        code, out, err = self.mw('show', 'nope')
+        self.assertEqual((code, out), (1, ''))
+        self.assertTrue(err.startswith('mw: '))
+
+
+if __name__ == '__main__':
+    unittest.main()

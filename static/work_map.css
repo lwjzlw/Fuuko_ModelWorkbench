@@ -1,0 +1,152 @@
+/* Work map: docked panel with a pannable, zoomable plane. Depth comes from layered shadows and a parallax grid. */
+.work-panel{position:fixed;top:0;right:0;bottom:0;width:var(--dock-width);z-index:44;display:flex;flex-direction:column;background:var(--bg);border-left:1px solid color-mix(in srgb,var(--fg) 11%,var(--bg));box-shadow:-10px 0 36px #4141410a}
+.work-panel[hidden]{display:none}
+.work-panel.maximized{left:var(--sidebar-width);width:auto}
+.sidebar-collapsed .work-panel.maximized{left:0}
+.work-head{display:flex;align-items:center;gap:6px;padding:12px 12px 10px 16px;border-bottom:1px solid color-mix(in srgb,var(--fg) 8%,var(--bg));flex-shrink:0}
+.work-head h2{margin:0 4px 0 0;font-size:14px;white-space:nowrap}
+.work-project{flex:1;min-width:0;max-width:260px;height:30px;font-size:13px;padding:2px 8px;line-height:1.3}
+.map-stage{position:relative;flex:1;min-height:0;overflow:hidden;background:color-mix(in srgb,var(--fg) 1.6%,var(--bg))}
+.map-viewport{position:absolute;inset:0;overflow:hidden;cursor:grab;touch-action:none;outline:none}
+.map-viewport:focus-visible{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--accent) 45%,var(--bg))}
+.map-viewport.panning{cursor:grabbing}
+.map-grid{position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(circle,color-mix(in srgb,var(--fg) 13%,transparent) 1px,transparent 1.4px),
+    linear-gradient(color-mix(in srgb,var(--fg) 4%,transparent) 1px,transparent 1px);background-size:24px 24px,120px 120px}
+.map-world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+.map-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.map-edge{fill:none;stroke:color-mix(in srgb,var(--fg) 16%,var(--bg));stroke-width:1.4;vector-effect:non-scaling-stroke}
+.map-edge.you{stroke:color-mix(in srgb,#d4902a 70%,var(--bg))}.map-edge.done{stroke:color-mix(in srgb,#4b9a5c 40%,var(--bg))}
+/* Radial map: every node is a dot coloured by its state (--c); the element box is the dot itself (the click target),
+   its name and, when selected, its card hang off it. Dots grow when zoomed far out (--k from the camera). */
+.map-node{--r:6px;--c:#9aa3ad;position:absolute;left:0;top:0;width:calc(var(--r)*2);height:calc(var(--r)*2);margin:calc(var(--r)*-1) 0 0 calc(var(--r)*-1);
+  border-radius:50%;color:var(--fg);cursor:pointer;user-select:none;outline:none;transition:opacity .22s ease}
+.map-node.entering,.map-node.leaving{opacity:0}
+.map-node.st-active{--c:#3d7fd6}.map-node.st-waiting{--c:#d4902a}.map-node.st-blocked{--c:#c8513a}.map-node.st-done{--c:#4b9a5c}
+.map-node.at-review{--c:#8b62d9}.map-node.at-you{--c:#d4902a}
+.map-node.root{--c:var(--accent)}
+/* Containers (branches with no state of their own) show the most urgent state below them as a ring with a pale fill. */
+.map-node.container.agg-active{--c:#3d7fd6}.map-node.container.agg-blocked{--c:#c8513a}.map-node.container.agg-done{--c:#4b9a5c}
+.map-node.container.agg-review{--c:#8b62d9}.map-node.container.agg-you{--c:#d4902a}
+.map-node.container .map-dot{background:color-mix(in srgb,var(--c) 30%,var(--bg));border:2.5px solid var(--c);box-sizing:border-box}
+/* The selected node's card already names it. */
+.map-node.selected .map-label{display:none}
+.map-dot{position:absolute;inset:0;border-radius:50%;background:var(--c);box-shadow:0 0 0 2px var(--bg),0 2px 6px #00000026;
+  transform:scale(max(1,calc(.55 / var(--k,1))));transition:transform .12s ease}
+.map-node.branch .map-dot,.map-node.folded .map-dot{box-shadow:0 0 0 2px var(--bg),0 0 0 4px color-mix(in srgb,var(--c) 35%,transparent),0 2px 6px #00000026}
+.map-node.unfiled .map-dot{background:var(--bg);border:2px dashed color-mix(in srgb,var(--fg) 42%,var(--bg));box-sizing:border-box}
+.map-node:hover .map-dot{transform:scale(max(1.25,calc(.7 / var(--k,1))))}
+.map-node.selected,.map-node:focus-visible{z-index:6}
+.map-node.selected .map-dot,.map-node:focus-visible .map-dot{box-shadow:0 0 0 2px var(--bg),0 0 0 6px color-mix(in srgb,var(--c) 45%,transparent),0 4px 12px #0000002e}
+/* Names: branches under their dot, leaves along their ray (flipped on the left half so text never reads upside down). */
+.map-label{position:absolute;left:50%;top:50%;white-space:nowrap;font-size:12.5px;line-height:1.3;color:color-mix(in srgb,var(--fg) 84%,var(--bg));pointer-events:none}
+.map-label.ray{transform-origin:0 0;transform:rotate(var(--a)) translate(calc(var(--r) + 6px),-50%)}
+.map-label.ray.left{transform:rotate(var(--a)) translate(calc(-100% - var(--r) - 6px),-50%);text-align:right}
+.map-label.pill{transform:translate(-50%,calc(var(--r) + 5px));padding:1px 7px;border-radius:8px;text-align:center;font-weight:600;
+  background:color-mix(in srgb,var(--bg) 86%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--fg) 7%,transparent)}
+/* Branch names lie along the branch that leads in, just above it in the text's reading direction. */
+.map-label.inward{transform-origin:0 0;transform:rotate(var(--a)) translate(calc(-100% - var(--r) - 6px),calc(-100% - 1px));font-weight:600}
+.map-label.inward.left{transform:rotate(var(--a)) translate(calc(var(--r) + 6px),calc(-100% - 1px));text-align:left}
+.map-label.ray,.map-label.inward{padding:0 3px;border-radius:4px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
+/* Names that would overlap at this zoom wait for hover/focus (cullLabels); zooming in brings more back. */
+.map-label.culled{opacity:0;transition:opacity .12s}
+.map-node:hover .map-label.culled,.map-node:focus-visible .map-label.culled{opacity:1;z-index:4}
+/* Trunks to the areas cross other areas' space, so they stay faint; branches inside an area read stronger. */
+.map-edge[data-depth="1"]{stroke-width:1.6;stroke-dasharray:1 5;stroke-linecap:round;opacity:.75}
+.map-edge[data-depth="2"]{stroke-width:2}.map-edge[data-depth="3"]{stroke-width:1.5}.map-edge[data-depth="4"]{stroke-width:1.2}
+.map-node.root .map-label.pill{font-size:14px;padding:2px 10px}
+.map-label-sub{margin-left:6px;font-size:11px;font-weight:400;color:color-mix(in srgb,var(--fg) 52%,var(--bg))}
+.map-label.pill .map-label-sub{display:block;margin:0}
+.map-node.st-done .map-label-text{color:color-mix(in srgb,var(--fg) 52%,var(--bg))}
+.map-node.at-you .map-label-text{color:color-mix(in srgb,#8b6420 85%,var(--fg))}
+/* Semantic zoom: far shows dots and the root/area names (kept at screen size); mid names everything; near adds state. */
+.map-viewport[data-level="far"] .map-node.goal:not(.selected) .map-label{display:none}
+.map-viewport[data-level="far"] .map-label.pill,.map-viewport[data-level="far"] .map-node.area .map-label{font-size:calc(12px / var(--k,1))}
+.map-viewport[data-level="mid"] .map-label{font-size:calc(12px / max(var(--k,1),.8))}
+.map-fold{position:absolute;left:calc(100% + 1px);top:calc(-1 * var(--r) - 4px);min-width:22px;height:16px;padding:0 5px;border-radius:8px;
+  border:1px solid color-mix(in srgb,var(--fg) 14%,var(--bg));background:var(--bg);font-size:10.5px;line-height:14px;color:color-mix(in srgb,var(--fg) 65%,var(--bg));cursor:pointer;display:none}
+.map-node.folded .map-fold,.map-node.selected .map-fold,.map-node:hover .map-fold{display:block}
+.map-viewport[data-level="far"] .map-node:not(.folded) .map-fold{display:none}
+/* Card of the selected node: beside the dot on the map's outer side. */
+.map-card{position:absolute;left:calc(100% + 14px);top:-14px;width:300px;max-height:420px;overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:10px 12px;
+  border-radius:12px;background:var(--bg);border:1px solid color-mix(in srgb,var(--fg) 11%,var(--bg));box-shadow:0 12px 32px #00000022,0 2px 6px #00000012;cursor:auto;user-select:text;z-index:2}
+.map-card.left{left:auto;right:calc(100% + 14px)}
+.map-card .map-title{white-space:normal;overflow-wrap:anywhere}
+.map-legend{position:absolute;left:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:3px 10px;max-width:calc(100% - 210px);padding:5px 9px;font-size:11px;
+  color:color-mix(in srgb,var(--fg) 62%,var(--bg));background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(6px);
+  border:1px solid color-mix(in srgb,var(--fg) 9%,var(--bg));border-radius:10px;z-index:2;pointer-events:none}
+.map-legend[hidden]{display:none}
+.map-legend-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;--c:#9aa3ad}
+.map-legend-item i{width:8px;height:8px;border-radius:50%;background:var(--c)}
+.map-legend-item.st-active{--c:#3d7fd6}.map-legend-item.st-blocked{--c:#c8513a}.map-legend-item.st-done{--c:#4b9a5c}.map-legend-item.at-review{--c:#8b62d9}.map-legend-item.at-you{--c:#d4902a}
+.map-row{display:flex;align-items:center;gap:7px;min-width:0}.map-row+.map-row{margin-top:6px}
+.map-title{font-size:13.5px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.map-sub,.map-hint{font-size:11.5px;color:color-mix(in srgb,var(--fg) 50%,var(--bg));white-space:nowrap}
+.map-line,.map-text{margin:6px 0 0;font-size:12.5px;line-height:1.5;color:color-mix(in srgb,var(--fg) 76%,var(--bg));overflow-wrap:anywhere}
+.map-line.you{color:#8b6420}.map-line.muted,.map-text{color:color-mix(in srgb,var(--fg) 54%,var(--bg))}
+.map-steps{list-style:none;margin:8px 0 0;padding:6px 0 0;border-top:1px solid color-mix(in srgb,var(--fg) 8%,var(--bg));display:grid;gap:3px;font-size:12.5px}
+.map-step{display:flex;gap:7px}.map-step-mark{width:1em;text-align:center;flex-shrink:0}
+.map-step.done{color:color-mix(in srgb,var(--fg) 45%,var(--bg));text-decoration:line-through}.map-step.active{font-weight:600}.map-step.blocked{color:#a1452c}
+.map-chats{display:grid;gap:2px;margin-top:8px}
+.map-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.map-actions .secondary-button{padding:3px 10px;font-size:12px;min-height:0}
+.work-badge{flex-shrink:0;font-size:11px;line-height:1;padding:3px 6px;border-radius:5px;background:color-mix(in srgb,var(--fg) 7%,var(--bg));color:color-mix(in srgb,var(--fg) 62%,var(--bg))}
+.work-badge.you{background:color-mix(in srgb,#c9a25a 20%,var(--bg));color:#8b6420}.work-badge.review{background:color-mix(in srgb,var(--accent) 14%,var(--bg));color:color-mix(in srgb,var(--accent) 90%,var(--fg))}
+.work-badge.state.done{background:color-mix(in srgb,#4b9a5c 15%,var(--bg));color:#2f7a40}.work-badge.state.blocked{background:color-mix(in srgb,#c0583d 14%,var(--bg));color:#a1452c}
+.work-bar{display:inline-block;width:56px;height:5px;border-radius:3px;background:color-mix(in srgb,var(--fg) 10%,var(--bg));overflow:hidden;flex-shrink:0}
+.work-bar-fill{display:block;height:100%;background:color-mix(in srgb,#4b9a5c 75%,var(--bg))}
+.work-muted{font-size:11.5px;color:color-mix(in srgb,var(--fg) 48%,var(--bg));white-space:nowrap}
+.work-empty{font-size:12px;color:color-mix(in srgb,var(--fg) 45%,var(--bg));margin:6px 0}
+.work-chat-link{border:0;background:none;padding:0;font:inherit;font-size:12.5px;color:color-mix(in srgb,var(--accent) 90%,var(--fg));cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.work-chat-link:hover{text-decoration:underline}
+.work-move{height:26px;font-size:12px;max-width:150px;padding:1px 6px;line-height:1.3;width:auto}
+/* Overlays */
+.map-inbox{position:absolute;top:12px;left:12px;width:min(330px,calc(100% - 24px));max-height:calc(100% - 80px);display:flex;flex-direction:column;
+  background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:blur(6px);border:1px solid color-mix(in srgb,var(--fg) 10%,var(--bg));border-radius:12px;box-shadow:0 10px 28px #0000001a;z-index:2}
+.map-inbox.collapsed{width:auto}
+.map-inbox-head{display:flex;align-items:center;gap:8px;padding:8px 10px}
+.map-inbox-toggle{border:0;background:none;font:inherit;font-size:13px;font-weight:600;cursor:pointer;padding:0;color:var(--fg);margin-right:auto}
+.map-inbox-list{overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;padding:0 10px 10px;display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+.map-inbox-row{min-width:0;padding:8px 9px;border-radius:9px;background:var(--bg);border:1px solid color-mix(in srgb,var(--fg) 9%,var(--bg))}
+.map-inbox-row.you{border-left:3px solid #c08a2e}.map-inbox-row.review{border-left:3px solid color-mix(in srgb,var(--accent) 70%,var(--bg))}
+.map-inbox-title{display:flex;align-items:center;gap:7px;width:100%;min-width:0;border:0;background:none;padding:0;font:inherit;text-align:left;cursor:pointer;color:var(--fg)}
+.map-inbox-title strong{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.map-inbox-text{margin:4px 0 6px;font-size:12px;line-height:1.5;color:color-mix(in srgb,var(--fg) 70%,var(--bg));display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.map-inbox-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.map-inbox-actions .secondary-button{padding:2px 9px;font-size:12px;min-height:0}
+.map-zoom{position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:4px;padding:4px 6px;background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:blur(6px);
+  border:1px solid color-mix(in srgb,var(--fg) 10%,var(--bg));border-radius:10px;box-shadow:0 6px 18px #00000014;z-index:2}
+.map-zoom .icon-button{font-size:15px;font-weight:600;width:26px;height:26px}
+.map-zoom-label{min-width:42px;text-align:center;font-size:12px;color:color-mix(in srgb,var(--fg) 60%,var(--bg));font-variant-numeric:tabular-nums}
+.map-empty{position:absolute;left:50%;top:55%;transform:translate(-50%,-50%);width:min(360px,80%);text-align:center;font-size:13px;line-height:1.7;color:color-mix(in srgb,var(--fg) 50%,var(--bg))}
+@media(prefers-reduced-motion:reduce){.map-node{transition:none}}
+/* Goal chip in the conversation bar: one fixed-height line instead of the old work-item text row and composer strip. */
+#currentWorkItem{display:none!important}
+.goal-chip{display:inline-flex;align-items:center;gap:6px;height:24px;max-width:min(320px,40vw);padding:0 10px;margin-left:8px;border-radius:12px;flex-shrink:1;min-width:0;
+  border:1px solid color-mix(in srgb,var(--fg) 11%,var(--bg));background:color-mix(in srgb,var(--fg) 2%,var(--bg));font:inherit;font-size:12px;color:color-mix(in srgb,var(--fg) 75%,var(--bg));cursor:pointer}
+.goal-chip[hidden]{display:none}.goal-chip:hover{background:color-mix(in srgb,var(--fg) 5%,var(--bg))}.goal-chip.loading{opacity:.6}
+.goal-chip-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:color-mix(in srgb,var(--accent) 55%,var(--bg))}.goal-chip-dot.you{background:#c9a25a}
+.goal-chip-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.goal-chip-meta{flex-shrink:0;font-variant-numeric:tabular-nums;color:color-mix(in srgb,var(--fg) 50%,var(--bg))}.goal-chip-meta.you{color:#8b6420}
+@media(max-width:760px){.work-panel,.work-panel.maximized{left:0;width:100vw}.goal-chip{max-width:46vw;margin-left:0}}
+.map-projects{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.map-unfiled{display:grid;gap:6px;margin-top:8px}.map-unfiled-row{display:grid;gap:3px;padding:6px 8px;border-radius:8px;background:var(--bg);border:1px solid color-mix(in srgb,var(--fg) 8%,var(--bg))}
+.map-unfiled-row .map-line{margin:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.map-unfiled-row .work-move{justify-self:start}
+.work-more{width:34px;flex:0 0 34px;height:28px;padding:0 4px;font-size:13px;appearance:none;text-align:center;cursor:pointer}
+.map-empty .map-actions{justify-content:center}.map-empty p{margin:0 0 10px}
+.map-picker{width:min(420px,calc(100vw - 32px))}.map-picker h2{font-size:15px;margin:0 0 10px}.map-picker .text-input{width:100%;margin-bottom:8px}
+.map-picker-list{display:grid;gap:2px;max-height:min(50vh,420px);overflow-y:auto;overflow-x:hidden;margin-bottom:10px}
+.map-picker-item{border:0;background:none;text-align:left;padding:6px 8px;border-radius:6px;font:inherit;font-size:13px;white-space:pre;overflow:hidden;text-overflow:ellipsis;cursor:pointer;color:var(--fg)}
+.map-picker-item:hover,.map-picker-item:focus-visible{background:color-mix(in srgb,var(--fg) 6%,var(--bg))}
+/* Node dragging: the dragged subtree floats above, the node under the pointer shows it will become the parent. */
+.map-viewport.dragging-node{cursor:grabbing}
+.map-node.dragging{z-index:7;transition:none}
+.map-node.dragging .map-dot{box-shadow:0 0 0 2px var(--bg),0 6px 16px #00000033}
+.map-node.drop-target .map-dot{transform:scale(max(1.7,calc(.9 / var(--k,1))));box-shadow:0 0 0 3px var(--bg),0 0 0 6px color-mix(in srgb,var(--accent) 60%,transparent)}
+.map-drop-hint{position:absolute;left:0;top:0;z-index:5;padding:3px 9px;border-radius:7px;font-size:12px;white-space:nowrap;pointer-events:none;
+  background:var(--bg);color:var(--fg);border:1px solid color-mix(in srgb,var(--fg) 14%,var(--bg));box-shadow:0 4px 14px #0000001f}
+.map-drop-hint[hidden]{display:none}
+/* A node whose position was set by dragging carries a tiny mark. */
+.map-node.pinned::after{content:'';position:absolute;right:-4px;top:-4px;width:5px;height:5px;border-radius:50%;background:color-mix(in srgb,var(--fg) 45%,var(--bg));pointer-events:none}
+/* Work map in its own tab/window (#view=map): the panel is the whole page; the chat UI behind it stays idle. */
+body.map-window .work-panel,body.map-window .work-panel.maximized{left:0;width:100vw;border-left:0;box-shadow:none}
+body.map-window .work-head h2{font-size:15px}

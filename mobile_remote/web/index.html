@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121214" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>MW 遥控</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="markdown.css">
+  <script src="vendor/katex/katex.min.js" defer></script>
+  <script src="markdown.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<svg class="icon-sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.6 16.5a8 8 0 1 1 14.8 0"/><path d="m12 13.5 3.6-4.2"/><circle cx="12" cy="13.5" r="1.1"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8.5 8.5 0 0 1-12.5 7.5L3 21l1.5-5A8.5 8.5 0 1 1 21 12z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".7" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+</svg>
+<header class="app-header">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">m</span>
+    <strong class="brand-name">MW 遥控</strong>
+    <span id="connection" role="status" data-state="off">未连接</span>
+  </div>
+  <nav aria-label="应用操作">
+    <button id="sync" class="icon-button" type="button" aria-label="同步" title="同步"><svg class="icon"><use href="#i-sync"/></svg></button>
+    <button id="settings" class="icon-button" type="button" aria-label="设置" title="设置"><svg class="icon"><use href="#i-gear"/></svg></button>
+  </nav>
+</header>
+<div id="notice" class="notice-banner" role="alert" hidden></div>
+<main id="workspace" class="workspace" hidden>
+  <section id="sessions" class="sessions" aria-label="会话列表">
+    <div id="pullHint" class="pull-hint" aria-hidden="true">下拉同步</div>
+    <div class="section-heading">
+      <h1>会话</h1>
+      <button id="newChat" class="primary compact-button" type="button"><svg class="icon"><use href="#i-plus"/></svg>新会话</button>
+    </div>
+    <div class="search-box">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <label class="sr-only" for="search">搜索会话</label>
+      <input id="search" type="search" maxlength="200" placeholder="搜索会话标题" autocomplete="off" enterkeyhint="search">
+    </div>
+    <div class="list-filters">
+      <label class="sr-only" for="projectFilter">筛选项目</label>
+      <select id="projectFilter"><option value="">全部项目</option></select>
+      <label class="sr-only" for="archiveFilter">归档筛选</label>
+      <select id="archiveFilter"><option value="false">当前</option><option value="true">已归档</option></select>
+    </div>
+    <p id="syncTime" class="hint">打开手机端时同步</p>
+    <div id="chatList" class="chat-list"></div>
+    <button id="moreChats" class="subtle-action" type="button" hidden>加载更多会话</button>
+  </section>
+  <section id="conversation" class="conversation" aria-label="当前会话">
+    <div class="conversation-heading">
+      <button id="back" class="icon-button" type="button" aria-label="返回会话列表"><svg class="icon"><use href="#i-back"/></svg></button>
+      <div class="conversation-title">
+        <h2 id="chatTitle">选择一个会话</h2>
+        <p id="chatMeta" class="hint">由电脑上的 MW 执行</p>
+      </div>
+      <button id="openFiles" class="icon-button" type="button" aria-label="查看电脑上的文件" title="查看文件"><svg class="icon"><use href="#i-file"/></svg></button>
+      <button id="chatOptions" class="icon-button" type="button" aria-label="会话设置" title="会话设置"><svg class="icon"><use href="#i-more"/></svg></button>
+    </div>
+    <div class="messages-wrap">
+      <div id="messages" class="messages" aria-live="off"><div class="empty empty-state"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><strong>选择一个会话</strong><p>从左侧或列表选择一个已有会话，或发起新会话。</p></div></div>
+      <div id="chatRail" class="chat-rail" role="navigation" aria-label="按轮次跳转" hidden></div>
+      <div id="railTip" class="rail-tip" aria-hidden="true" hidden></div>
+      <button id="jumpLatest" class="jump-latest" type="button" hidden><svg class="icon"><use href="#i-down"/></svg><span id="jumpLabel">回到最新</span></button>
+    </div>
+    <section id="runPanel" class="run-panel" aria-label="任务状态" hidden>
+      <p id="runStatus" role="status"></p>
+      <p id="question" hidden></p>
+      <div id="choices" class="choices"></div>
+    </section>
+    <section id="pendingPanel" class="pending-panel" aria-label="待核对提交" hidden>
+      <p id="pendingText"></p>
+      <div>
+        <button id="retryPending" type="button">核对提交结果</button>
+        <button id="dismissPending" type="button">已核对，不再重试</button>
+      </div>
+    </section>
+    <form id="composer" class="composer">
+      <div class="composer-box">
+        <div id="draftFiles" class="draft-files" hidden></div>
+        <label class="sr-only" for="prompt">消息</label>
+        <textarea id="prompt" rows="1" maxlength="50000" placeholder="输入消息…" disabled enterkeyhint="enter"></textarea>
+        <div class="composer-actions">
+          <div class="composer-left">
+            <button id="attach" class="icon-button attach-button" type="button" aria-label="添加文件或图片" title="添加文件或图片"><svg class="icon"><use href="#i-clip"/></svg></button>
+            <input id="fileInput" type="file" multiple hidden>
+            <label id="effortChip" class="mode-chip effort-chip" hidden><svg class="icon" aria-hidden="true"><use href="#i-gauge"/></svg><span class="effort-prefix">推理 · </span><span id="effortText">默认</span><select id="effortSelect" aria-label="推理强度"></select></label>
+          </div>
+          <div class="composer-right">
+            <button id="stop" class="danger" type="button" hidden>停止</button>
+            <button id="send" class="primary send-button" type="submit" disabled>发送</button>
+          </div>
+        </div>
+      </div>
+      <p id="composerHint" class="hint" hidden></p>
+    </form>
+  </section>
+</main>
+<section id="welcome" class="welcome">
+  <div class="welcome-panel">
+    <div class="welcome-eyebrow">
+      <div class="welcome-mark" aria-hidden="true">m</div>
+      <span>MODEL WORKBENCH · REMOTE</span>
+    </div>
+    <h1>连接电脑上的 MW</h1>
+    <p class="welcome-lead">输入独立连接口令，在手机上浏览长篇回复、查看本机文件、回复提问并追踪运行状态。</p>
+    <ul class="welcome-features">
+      <li><strong>电脑为主源</strong><span>会话历史、模型目录与 API 密钥均只保存在电脑端。</span></li>
+      <li><strong>按需同步与防重</strong><span>离开电脑仍可撰写草稿，断网恢复后不会自动重复提交。</span></li>
+      <li><strong>只读文件阅览</strong><span>随时查看对话提到的代码、Markdown、表格、HTML 与 PDF。</span></li>
+    </ul>
+    <div class="welcome-actions">
+      <button id="connect" class="primary" type="button">连接</button>
+      <p class="hint">电脑端连接口令在工作台数据目录旁的 <code>ModelWorkbenchRemote\access-token.txt</code>（电脑上运行 <code>python mobile_remote\remote_paths.py state-dir</code> 可查完整路径）</p>
+    </div>
+  </div>
+</section>
+<section id="settingsPage" class="settings-page" aria-label="应用设置" hidden>
+  <div class="settings-heading">
+    <button id="settingsBack" class="icon-button" type="button" aria-label="返回"><svg class="icon"><use href="#i-back"/></svg></button>
+    <h1>设置</h1>
+  </div>
+  <nav class="settings-tabs" aria-label="设置类别">
+    <button type="button" data-settings-tab="connection" aria-current="page">连接</button>
+    <button type="button" data-settings-tab="updates">更新</button>
+    <button type="button" data-settings-tab="processes">进程</button>
+    <button type="button" data-settings-tab="quota">额度</button>
+  </nav>
+  <div class="settings-body">
+    <section id="settings-connection" class="settings-panel" aria-label="连接设置">
+      <dl class="setting-facts surface-group">
+        <div><dt>服务地址</dt><dd id="serviceAddress"></dd></div>
+        <div><dt>连接状态</dt><dd id="settingsConnectionState">未连接</dd></div>
+        <div><dt>上次同步</dt><dd id="settingsSyncTime">尚未同步</dd></div>
+        <div><dt>APP 版本</dt><dd id="installedAppVersion">旧版或无法识别</dd></div>
+        <div><dt>界面版本</dt><dd id="installedWebVersion">1.8.0</dd></div>
+      </dl>
+      <button id="reconnect" type="button">重新连接并同步</button>
+      <section class="surface-group notify-card" aria-labelledby="notifyTitle">
+        <h2 id="notifyTitle"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>通知</h2>
+        <p id="notifyStatus" class="hint">会话结束、模型提问时用系统通知提醒。</p>
+        <label class="switch-row" for="notifyAlways">
+          <span>没有任务时也保持关注<small>关闭时只在有任务进行时后台检查，结束后自动停止，更省电</small></span>
+          <input id="notifyAlways" type="checkbox">
+        </label>
+        <div class="settings-actions">
+          <button id="notifyAllow" type="button">允许通知</button>
+          <button id="notifyTest" type="button">发送测试通知</button>
+        </div>
+      </section>
+      <form id="settingsForm" class="surface-group">
+        <label for="token">更换连接口令</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+        <p class="hint">口令保存在此设备，只发送到上面的服务地址。电脑需要开机并联网。</p>
+        <div class="dialog-actions"><button type="submit" class="primary">连接</button></div>
+      </form>
+      <div class="settings-footer">
+        <button id="logout" class="danger" type="button">退出并清除缓存</button>
+        <p class="hint">清除此设备的口令、消息缓存和草稿。电脑记录保留。</p>
+      </div>
+    </section>
+    <section id="settings-updates" class="settings-panel" aria-label="更新设置" hidden>
+      <dl class="setting-facts surface-group">
+        <div><dt>已安装 APP</dt><dd id="updateInstalledApp"></dd></div>
+        <div><dt>当前界面</dt><dd id="updateInstalledWeb"></dd></div>
+      </dl>
+      <div class="settings-actions">
+        <button id="checkUpdate" class="primary" type="button">检查更新</button>
+        <button id="refreshInterface" type="button">拉取界面更新</button>
+      </div>
+      <p id="updateStatus" class="settings-status" role="status">检查更新后可查看新版本及下载安装包。</p>
+      <article id="releaseInfo" class="release-info" hidden>
+        <h2 id="releaseVersion"></h2>
+        <p id="releaseDate" class="hint"></p>
+        <ul id="releaseNotes"></ul>
+        <p id="releaseSize" class="hint"></p>
+        <a id="downloadApk" class="button-link primary" href="#" hidden>下载安装包</a>
+        <p id="downloadHint" class="hint"></p>
+        <details><summary>安装包校验值</summary><code id="releaseHash"></code></details>
+      </article>
+      <p class="hint">界面更新会保留草稿和待核对提交。APP 更新需要完成 Android 安装。</p>
+    </section>
+    <section id="settings-processes" class="settings-panel" aria-label="进程状态" hidden>
+      <div class="section-heading">
+        <h2>电脑与连接服务</h2>
+        <button id="refreshProcesses" type="button">刷新状态</button>
+      </div>
+      <p id="processStatus" class="settings-status" role="status">尚未读取</p>
+      <div id="processList" class="surface-group process-card"></div>
+      <h2 class="subheading">正在执行的会话</h2>
+      <div id="processRuns" class="chat-list"></div>
+    </section>
+    <section id="settings-quota" class="settings-panel" aria-label="额度查询" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>账户额度</h2>
+          <p id="quotaUpdated" class="hint">尚未查询</p>
+        </div>
+        <button id="refreshQuota" type="button">全部刷新</button>
+      </div>
+      <p id="quotaStatus" class="settings-status" role="status"></p>
+      <div id="quotaAttention" class="quota-attention" hidden></div>
+      <div id="quotaList" class="quota-list"></div>
+      <p class="hint quota-footnote">打开只显示电脑缓存，点刷新才向来源查询。同一站点的来源归为一组，读数完全一致时合并显示；各账户额度不相加。</p>
+    </section>
+  </div>
+</section>
+<section id="fileViewer" class="file-viewer" aria-label="文件查看" hidden>
+  <div class="viewer-heading">
+    <button id="viewerBack" class="icon-button" type="button" aria-label="关闭文件"><svg class="icon"><use href="#i-back"/></svg></button>
+    <div class="conversation-title">
+      <h2 id="viewerName">文件</h2>
+      <p id="viewerMeta" class="hint"></p>
+    </div>
+    <button id="viewerWrap" class="icon-button text-button" type="button" aria-pressed="true" title="自动换行">换行</button>
+    <button id="viewerCopy" class="icon-button" type="button" aria-label="复制文件内容" title="复制"><svg class="icon"><use href="#i-copy"/></svg></button>
+  </div>
+  <div id="viewerTools" class="viewer-tools" hidden>
+    <div id="viewerTabs" class="viewer-tabs" role="tablist" aria-label="查看方式"></div>
+    <button id="viewerExternal" type="button" hidden>用其他应用打开</button>
+  </div>
+  <p id="viewerNote" class="viewer-note" hidden></p>
+  <div id="viewerBody" class="viewer-body"></div>
+</section>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="filesDialog">
+  <form id="filesForm">
+    <div class="section-heading"><h2>查看电脑上的文件</h2><button type="button" data-close="filesDialog">关闭</button></div>
+    <label for="filePath">文件路径</label>
+    <input id="filePath" maxlength="500" autocomplete="off" spellcheck="false" placeholder="项目内相对路径，或完整路径" enterkeyhint="go">
+    <p class="hint">只读、临时查看，内容不保存在手机。相对路径按本会话项目目录解析，也可填任意完整路径。支持文本、Markdown、PDF/DOCX 文字和图片。</p>
+    <div class="dialog-actions"><button id="fileOpen" type="submit" class="primary">打开</button></div>
+    <h3 class="files-subheading" id="mentionedTitle">本会话提到的文件</h3>
+    <div id="mentionedFiles" class="mentioned-files"></div>
+  </form>
+</dialog>
+<dialog id="chatDialog">
+  <form id="chatForm">
+    <div class="section-heading"><h2>会话设置</h2><button type="button" data-close="chatDialog">关闭</button></div>
+    <label for="editTitle">标题</label><input id="editTitle" maxlength="200" required>
+    <label for="editProvider">模型来源</label><select id="editProvider" required></select>
+    <label for="editModel">模型</label><input id="editModel" list="editModelOptions" required autocomplete="off"><datalist id="editModelOptions"></datalist>
+    <p id="editHint" class="hint">任务由电脑上的 MW 执行。</p>
+    <div class="dialog-actions"><button id="archiveChat" type="button">归档会话</button><button id="saveChat" type="submit" class="primary">保存</button></div>
+  </form>
+</dialog>
+<dialog id="newDialog">
+  <form id="newForm">
+    <div class="section-heading"><h2>新会话</h2><button type="button" data-close="newDialog" aria-label="关闭新会话">关闭</button></div>
+    <label for="newProject">项目</label><select id="newProject" required></select>
+    <label for="newProvider">模型来源</label><select id="newProvider" required></select>
+    <label for="newModel">模型</label><input id="newModel" list="modelOptions" required autocomplete="off" placeholder="选择或输入模型 ID"><datalist id="modelOptions"></datalist>
+    <label for="newTitle">会话标题（可选）</label><input id="newTitle" maxlength="200" placeholder="新对话">
+    <p id="newHint" class="hint"></p>
+    <div class="dialog-actions"><button id="create" type="submit" class="primary">创建会话</button></div>
+  </form>
+</dialog>
+</body>
+</html>

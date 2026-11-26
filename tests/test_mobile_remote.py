@@ -1,0 +1,391 @@
+"""Phone boundary regression tests; temporary stores and a synthetic worker only."""
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from mobile_remote.gateway import Gateway, RemoteError, make_server
+import mw
+import server
+import transport
+
+
+class FakeClient:
+    def __init__(self):
+        self.ping = {'version': '0.6.37'}
+        self.calls = []
+        self.reads = []
+        self.offline = False
+        self.failure = None
+        self.events = []
+
+    def connect(self):
+        if self.offline:
+            raise mw.CliError('synthetic offline')
+        return self.ping
+
+    def get(self, path, query=None):
+        self.reads.append((path, query))
+        if path == '/api/run':
+            return {'id': 'run', 'status': 'running', 'events': self.events, 'next': len(self.events)}
+        return {'ok': True, 'version': '0.6.37', 'pid': 123, 'busy': False}
+
+    def post(self, path, body):
+        self.calls.append((path, dict(body)))
+        if self.failure:
+            raise self.failure
+        return {'run_id': 'fixture-run', 'accepted': len(self.calls)}
+
+
+class HttpHelper:
+    def request(self, method='GET', path='/api/ping', body=None, *, auth=True, headers=None, raw=None):
+        hdr = {'Host': '127.0.0.1:' + str(self.remote.server_port)}
+        if auth:
+            hdr['Authorization'] = 'Bearer ' + self.gateway.token
+        if body is not None:
+            raw = json.dumps(body).encode()
+            hdr['Content-Type'] = 'application/json'
+            hdr['X-Request-ID'] = uuid.uuid4().hex
+        hdr.update(headers or {})
+        conn = HTTPConnection('127.0.0.1', self.remote.server_port, timeout=15)
+        try:
+            conn.request(method, path, raw, hdr)
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, dict(response.getheaders()), json.loads(data)
+        finally:
+            conn.close()
+
+    def start_remote(self):
+        self.remote = make_server(self.gateway, 0)
+        self.remote_thread = threading.Thread(target=self.remote.serve_forever, daemon=True)
+        self.remote_thread.start()
+
+    def stop_remote(self):
+        self.remote.shutdown()
+        self.remote.server_close()
+        self.remote_thread.join(3)
+
+
+class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='mw-phone-boundary-')
+        self.root = Path(self.temp.name)
+        self.client = FakeClient()
+        self.gateway = Gateway(self.root / 'data', self.root / 'remote', client_factory=lambda: self.client)
+        self.start_remote()
+
+    def tearDown(self):
+        self.stop_remote()
+        self.temp.cleanup()
+
+    def test_auth_host_origin_and_no_store(self):
+        self.assertEqual(self.request(auth=False)[0], 401)
+        self.assertEqual(self.request(headers={'Authorization': 'Bearer wrong'})[0], 401)
+        self.assertEqual(self.request(headers={'Host': 'attacker.example'})[0], 403)
+        self.assertEqual(self.request(headers={'Origin': 'https://attacker.example'})[0], 403)
+        self.assertEqual(self.request(headers={'Origin': 'null'})[0], 403)
+        status, headers, result = self.request(headers={'Host': 'remote.example.invalid', 'Origin': 'https://remote.example.invalid'})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertNotIn('pid', result)
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(self.request(path='/mw/api/ping')[0], 200)
+
+    def test_auth_bruteforce_is_limited(self):
+        for _ in range(20):
+            self.assertEqual(self.request(auth=False, headers={'X-Real-IP': 'fixture-peer'})[0], 401)
+        self.assertEqual(self.request(auth=False, headers={'X-Real-IP': 'fixture-peer'})[0], 429)
+        self.assertEqual(self.request()[0], 200)
+
+    def test_read_route_query_and_path_allowlist(self):
+        for path in ('/api/providers', '/api/shutdown', '/api/attachment?id=a', '/api/ping?refresh=1',
+                     '/api/models?provider=a&refresh=1', '/api/open?path=x', '/../local_settings.json'):
+            self.assertEqual(self.request(path=path)[0], 404, path)
+        self.assertEqual(self.request(path='/api/chat?id=a&id=b')[0], 400)
+        self.assertEqual(self.request(path='/api/chats/recent?q=' + 'a' * 4001)[0], 400)
+        self.assertEqual(self.client.reads, [])
+
+    def test_mutation_fields_mode_ids_and_framing(self):
+        cases = [('/api/shutdown', {}, 404), ('/api/send', {'text': 'ok', 'mode': 'elevated'}, 400),
+                 ('/api/send', {'text': 'ok', 'files': []}, 400), ('/api/send', {'text': ['invalid']}, 400)]
+        for path, body, expected in cases:
+            self.assertEqual(self.request('POST', path, body)[0], expected)
+        self.assertEqual(self.request('POST', '/api/send', {'text': 'ok'}, headers={'X-Request-ID': ''})[0], 400)
+        self.assertEqual(self.request('POST', '/api/send', {'text': 'ok'}, headers={'Content-Type': 'text/plain'})[0], 415)
+        self.assertEqual(self.request('POST', '/api/send?x=1', {'text': 'ok'})[0], 400)
+        self.assertEqual(self.request('POST', '/api/send', {'text': 'ok'}, headers={'Content-Length': '256001'})[0], 413)
+        self.assertEqual(self.request('POST', '/api/send', raw=b'not json', headers={'Content-Type': 'application/json'})[0], 400)
+        self.assertEqual(self.client.calls, [])
+
+    def test_bootstrap_projects_and_models_do_not_export_config(self):
+        original = {'version': 'fixture', 'data_path': 'private-data', 'default_provider': 'p',
+                    'default_model': 'm', 'default_mode': 'full',
+                    'providers': [{'id': 'p', 'name': 'P', 'kind': 'api', 'configured': True,
+                                   'base_url': 'secret-url', 'auth': {'token': 'secret-auth'},
+                                   'headers': {'Authorization': 'secret-header'}, 'options': {'key': 'secret-option'},
+                                   'models': [{'id': 'm', 'capabilities': ['text'], 'key': 'secret-model'}]}],
+                    'projects': [{'id': 'project', 'name': 'Project', 'path': 'private-project'}]}
+        result = Gateway.filtered('/api/bootstrap', original)
+        encoded = json.dumps(result)
+        self.assertNotIn('secret', encoded)
+        self.assertNotIn('private', encoded)
+        self.assertTrue(result['providers'][0]['supports_input'])
+        self.assertEqual(result['projects'], [{'id': 'project', 'name': 'Project'}])
+        self.assertEqual(Gateway.filtered('/api/models', {'models': [{'id': 'm', 'auth': 'private'}]}), {'models': [{'id': 'm'}]})
+
+    def test_bootstrap_keeps_auxiliary_owner_and_followup_delivery(self):
+        original = {'providers': [{'id': 'k', 'kind': 'api', 'name': 'K', 'supports_send_now': True, 'send_now_mode': 'interrupt',
+                                   'supports_steer': False, 'supports_images': True, 'options': {'key': 'secret-option'}}],
+                    'projects': [{'id': 'p', 'name': 'P', 'kind': 'regular', 'path': 'private-main'},
+                                 {'id': 'a', 'name': 'A', 'kind': 'auxiliary', 'parent_project_id': 'p', 'path': 'private-aux'}]}
+        result = Gateway.filtered('/api/bootstrap', original)
+        encoded = json.dumps(result)
+        self.assertNotIn('secret', encoded)
+        self.assertNotIn('private', encoded)
+        self.assertEqual(result['projects'][1], {'id': 'a', 'name': 'A', 'kind': 'auxiliary', 'parent_project_id': 'p'})
+        source = result['providers'][0]
+        self.assertEqual((source['supports_send_now'], source['send_now_mode'], source['supports_steer'], source['supports_images']),
+                         (True, 'interrupt', False, True))
+
+    def test_post_identity_survives_restart_and_rejects_different_body(self):
+        identity = uuid.uuid4().hex
+        body = {'chat_id': 'c', 'text': 'one', 'mode': 'full'}
+        first = self.gateway.mutate('/api/send', body, identity)
+        second = self.gateway.mutate('/api/send', body, identity)
+        self.assertEqual(first, second)
+        restarted = Gateway(self.root / 'data', self.root / 'remote', client_factory=lambda: self.client)
+        self.assertEqual(restarted.token, self.gateway.token)
+        self.assertEqual(restarted.mutate('/api/send', body, identity), first)
+        self.assertEqual(len(self.client.calls), 1)
+        with self.assertRaises(RemoteError) as cm:
+            restarted.mutate('/api/send', {**body, 'text': 'two'}, identity)
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, 'request_conflict'))
+
+    def test_concurrent_same_request_is_forwarded_once(self):
+        identity = uuid.uuid4().hex
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.gateway.mutate('/api/send', {'text': 'one'}, identity), range(8)))
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertTrue(all(item == results[0] for item in results))
+
+    def test_lost_upstream_response_is_never_replayed(self):
+        identity = uuid.uuid4().hex
+        self.client.failure = ConnectionResetError('response lost after acceptance')
+        with self.assertRaises(RemoteError) as cm:
+            self.gateway.mutate('/api/send', {'text': 'one'}, identity)
+        self.assertEqual(cm.exception.code, 'ambiguous')
+        restarted = Gateway(self.root / 'data', self.root / 'remote', client_factory=lambda: self.client)
+        self.client.failure = None
+        with self.assertRaises(RemoteError) as cm:
+            restarted.mutate('/api/send', {'text': 'one'}, identity)
+        self.assertEqual(cm.exception.code, 'ambiguous')
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_upstream_rejection_is_saved_and_never_reforwarded(self):
+        identity = uuid.uuid4().hex
+        self.client.failure = mw.ApiError('rejected after accepted message', 400)
+        first = self.gateway.mutate('/api/send', {'text': 'one'}, identity)
+        self.assertEqual(first[0], 400)
+        self.client.failure = None
+        self.assertEqual(self.gateway.mutate('/api/send', {'text': 'one'}, identity), first)
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_offline_preflight_does_not_consume_request(self):
+        identity = uuid.uuid4().hex
+        self.client.offline = True
+        with self.assertRaises(mw.CliError):
+            self.gateway.mutate('/api/send', {'text': 'one'}, identity)
+        self.assertEqual(self.request()[0], 503)
+        self.client.offline = False
+        self.assertEqual(self.gateway.mutate('/api/send', {'text': 'one'}, identity)[0], 200)
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_run_reply_preflight_and_atomic_condition_forwarding(self):
+        self.client.events = [{'type': 'tool', 'status': 'waiting', 'call_id': 'question-a'}]
+        with self.assertRaises(RemoteError) as cm:
+            self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'old', 'call_id': 'question-b'}, uuid.uuid4().hex)
+        self.assertEqual(cm.exception.code, 'question_changed')
+        with self.assertRaises(RemoteError):
+            self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'note'}, uuid.uuid4().hex)
+        body = {'run_id': 'r', 'text': 'answer', 'call_id': 'question-a'}
+        self.gateway.mutate('/api/run/input', body, uuid.uuid4().hex)
+        self.assertEqual(self.client.calls[-1][1], {'run_id': 'r', 'text': 'answer', 'expected_waiting': 'question-a'})
+        self.client.events.append({'type': 'tool', 'status': 'complete', 'call_id': 'question-a'})
+        self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'note'}, uuid.uuid4().hex)
+        self.assertIsNone(self.client.calls[-1][1]['expected_waiting'])
+
+    def test_running_followup_may_carry_validated_attachments(self):
+        for ids in ('one', [''], ['bad/id'], ['a'] * 9):
+            with self.assertRaises(RemoteError) as cm:
+                self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'note', 'attachment_ids': ids}, uuid.uuid4().hex)
+            self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(self.client.calls, [])
+        self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'see image', 'attachment_ids': ['att_1']}, uuid.uuid4().hex)
+        self.assertEqual(self.client.calls[-1][1], {'run_id': 'r', 'text': 'see image', 'attachment_ids': ['att_1'], 'expected_waiting': None})
+
+    def test_old_backend_rejects_remote_answers(self):
+        self.client.ping['version'] = '0.6.36'
+        with self.assertRaises(RemoteError) as cm:
+            self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'answer'}, uuid.uuid4().hex)
+        self.assertEqual(cm.exception.code, 'backend_update_required')
+        self.assertEqual(self.client.calls, [])
+
+
+class GatewayEndToEndTests(HttpHelper, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix='mw-phone-e2e-')
+        cls.root = Path(cls.temp.name)
+        cls.data = cls.root / 'data'
+        cls.project_dir = cls.root / 'project'
+        cls.project_dir.mkdir()
+        cls.patches = [patch.object(transport, 'providers', return_value=[
+            {'id': 'fixture', 'name': 'Fixture', 'kind': 'api', 'configured': True, 'models': [{'id': 'fixture-model'}]}]),
+            patch.dict(os.environ, {'MW_CLI_FAKE_WORKER': '1'})]
+        for item in cls.patches:
+            item.start()
+        cls.app = server.Workbench(cls.data, worker=ROOT / 'tests' / 'test_mw_cli.py')
+        cls.project = cls.app.store.add_project('Remote synthetic test', str(cls.project_dir))
+        cls.backend = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        cls.backend.daemon_threads = True
+        cls.backend.app = cls.app
+        cls.app.httpd = cls.backend
+        cls.backend_thread = threading.Thread(target=cls.backend.serve_forever, daemon=True)
+        cls.backend_thread.start()
+        (cls.data / 'session.json').write_text(json.dumps({'port': cls.backend.server_port,
+            'token': cls.app.token, 'pid': os.getpid(), 'version': server.VERSION}), encoding='utf-8')
+
+    @classmethod
+    def tearDownClass(cls):
+        for run in list(cls.app.runs.values()):
+            if run['status'] == 'running':
+                cls.app.cancel(run['id'])
+        deadline = time.monotonic() + 10
+        while any(r['status'] == 'running' for r in cls.app.runs.values()) and time.monotonic() < deadline:
+            time.sleep(.05)
+        cls.backend.shutdown()
+        cls.backend.server_close()
+        cls.backend_thread.join(3)
+        cls.app.shutdown()
+        for item in reversed(cls.patches):
+            item.stop()
+        cls.temp.cleanup()
+
+    def setUp(self):
+        self.gateway = Gateway(self.data, self.root / ('remote-' + uuid.uuid4().hex), autostart=False)
+        self.start_remote()
+
+    def tearDown(self):
+        self.stop_remote()
+
+    def post(self, path, body, identity=None):
+        status, _, data = self.request('POST', path, body, headers={'X-Request-ID': identity or uuid.uuid4().hex})
+        self.assertEqual(status, 200, data)
+        return data
+
+    def get(self, path):
+        status, _, data = self.request(path=path)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def new_chat(self):
+        return self.post('/api/chats', {'project_id': self.project['id'], 'provider': 'fixture',
+                         'model': 'fixture-model', 'title': '手机测试'})['chat']
+
+    def send(self, chat, text, identity=None):
+        return self.post('/api/send', {'chat_id': chat['id'], 'provider': 'fixture',
+                         'model': 'fixture-model', 'mode': 'full', 'text': text}, identity)
+
+    def wait_run(self, run_id, *, waiting=False):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            run = self.get('/api/run?id=' + run_id)
+            if waiting and any(e.get('status') == 'waiting' for e in run['events']):
+                return run
+            if not waiting and run['status'] != 'running':
+                return run
+            time.sleep(.05)
+        self.fail('synthetic run did not reach expected state')
+
+    def test_phone_create_send_reopen_reply_and_desktop_share_one_store(self):
+        bootstrap = self.get('/api/bootstrap')
+        self.assertEqual(bootstrap['projects'][0]['id'], self.project['id'])
+        chat = self.new_chat()
+        self.assertEqual(self.app.store.get_chat(chat['id'])['title'], '手机测试')
+        identity = uuid.uuid4().hex
+        sent = self.send(chat, 'hello phone', identity)
+        self.assertEqual(self.send(chat, 'hello phone', identity), sent)
+        self.assertEqual(self.wait_run(sent['run_id'])['status'], 'complete')
+        reopened = self.get('/api/chat?id=' + chat['id'])
+        self.assertEqual([m['content'] for m in reopened['chat']['messages']], ['hello phone', '答复：hello phone'])
+        self.assertIsNone(reopened['active_run_id'])
+        self.assertEqual(self.app.store.get_chat(chat['id'])['messages'][-1]['content'], '答复：hello phone')
+        second = self.send(chat, 'phone followup')
+        self.wait_run(second['run_id'])
+        self.assertEqual(len(self.get('/api/chat?id=' + chat['id'])['chat']['messages']), 4)
+        recent = self.get('/api/chats/recent?limit=40')
+        self.assertIn(chat['id'], [c['id'] for c in recent['chats']])
+
+    def test_question_answer_roundtrip_and_stale_question_refusal(self):
+        chat = self.new_chat()
+        run_id = self.send(chat, 'ask')['run_id']
+        self.wait_run(run_id, waiting=True)
+        wrong = {'run_id': run_id, 'text': '旧问题答案', 'call_id': 'wrong-question'}
+        self.assertEqual(self.request('POST', '/api/run/input', wrong)[0], 409)
+        self.assertEqual(len(self.app.runs[run_id]['inputs']), 0)
+        # The actual backend rejects an obsolete CAS even without sidecar preflight.
+        client = mw.Client(self.data, autostart=False)
+        with self.assertRaises(mw.ApiError):
+            client.post('/api/run/input', {'run_id': run_id, 'text': 'bad', 'expected_waiting': None})
+        answered = self.post('/api/run/input', {'run_id': run_id, 'text': '蓝', 'call_id': 'ask1'})
+        self.assertEqual(answered['kind'], 'answer')
+        self.assertEqual(self.wait_run(run_id)['status'], 'complete')
+        self.assertEqual(self.get('/api/chat?id=' + chat['id'])['chat']['messages'][-1]['content'], '收到：蓝')
+
+    def test_stopping_run_does_not_delete_messages(self):
+        chat = self.new_chat()
+        run_id = self.send(chat, 'slow')['run_id']
+        self.assertEqual(self.get('/api/chat?id=' + chat['id'])['active_run_id'], run_id)
+        self.assertIn(run_id, [r['run_id'] for r in self.get('/api/runs/active')['runs']])
+        self.post('/api/cancel', {'run_id': run_id})
+        self.assertEqual(self.wait_run(run_id)['status'], 'cancelled')
+        saved = self.get('/api/chat?id=' + chat['id'])['chat']['messages']
+        self.assertEqual(saved[0]['content'], 'slow')
+        self.assertEqual(saved[-1]['status'], 'cancelled')
+
+    def test_backend_question_compare_and_set_rejects_duplicate_answer(self):
+        # A controlled run fixture isolates the exact backend critical section;
+        # no worker can race consumption before the second request is examined.
+        run_id = uuid.uuid4().hex
+        (self.app.inbox_root / run_id).mkdir(parents=True)
+        fixture = {'id': run_id, 'status': 'running', 'cancel': False, 'provider': 'fixture',
+                   'waiting': 'q1', 'inputs': [], 'events': []}
+        self.app.runs[run_id] = fixture
+        try:
+            first = self.app.run_input({'run_id': run_id, 'text': 'one', 'expected_waiting': 'q1'})
+            self.assertEqual(first['kind'], 'answer')
+            fixture['inputs'][0]['consumed'] = True
+            with self.assertRaisesRegex(ValueError, '已提交回答'):
+                self.app.run_input({'run_id': run_id, 'text': 'two', 'expected_waiting': 'q1'})
+            fixture['waiting'] = 'q2'
+            with self.assertRaisesRegex(ValueError, '状态已变化'):
+                self.app.run_input({'run_id': run_id, 'text': 'old', 'expected_waiting': 'q1'})
+            self.assertEqual(len(fixture['inputs']), 1)
+        finally:
+            self.app.runs.pop(run_id)
+
+
+if __name__ == '__main__':
+    unittest.main()

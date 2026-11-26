@@ -1,0 +1,348 @@
+const env=require('./browser_env.cjs');const {chromium}=env.loadPlaywright();
+const fs=require('fs'),path=require('path'),cp=require('child_process'),assert=require('assert'),http=require('http'),crypto=require('crypto');
+const app=path.resolve(__dirname,'..'),work=env.outputDir('ui');
+const data=path.join(work,'ui-data-'+Date.now());fs.mkdirSync(data,{recursive:true});
+const python=env.pythonExe();
+const wait=ms=>new Promise(r=>setTimeout(r,ms));let server,browser,session,url,modelServer;
+const evidence={data,checks:[],errors:[],requests:[],passed:false};
+const timeoutOnly=process.env.WORKBENCH_UI_TIMEOUT_ONLY==='1';const evidenceDirectory=timeoutOnly?path.join(work,'timeout-settings-20261013'):work;fs.mkdirSync(evidenceDirectory,{recursive:true});const receiptPath=path.join(evidenceDirectory,timeoutOnly?'ui-verification.json':'ui-receipt.json');
+async function api(route,body){const r=await fetch(url+route,{method:body?'POST':'GET',headers:{'X-Workbench-Token':session.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;}
+const fixtureModels=[{id:'claude-fixture-strong',family:'Claude',tier:'flagship',capabilities:['text','tools'],verified:true},{id:'gpt-fixture',family:'GPT',capabilities:['text','tools']},{id:'gemini-fixture',family:'Gemini',capabilities:['text','tools']},{id:'image-fixture',family:'其他',capabilities:['image_generation']}];
+function fixturePng(){const zlib=require('zlib');const crc=buffer=>{let c=0xffffffff;for(const v of buffer){c^=v;for(let n=0;n<8;n++)c=(c>>>1)^((c&1)?0xedb88320:0);}return(c^0xffffffff)>>>0;};const chunk=(name,data)=>{const type=Buffer.from(name),length=Buffer.alloc(4),sum=Buffer.alloc(4);length.writeUInt32BE(data.length);sum.writeUInt32BE(crc(Buffer.concat([type,data])));return Buffer.concat([length,type,data,sum]);};const header=Buffer.alloc(13);header.writeUInt32BE(120,0);header.writeUInt32BE(80,4);header[8]=8;header[9]=2;const pixels=Buffer.alloc((120*3+1)*80);for(let y=0;y<80;y++)for(let x=0;x<120;x++){const p=y*361+1+x*3;pixels[p]=65;pixels[p+1]=110+Math.floor(x/3);pixels[p+2]=72+Math.floor(y/2);}return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),chunk('IDAT',zlib.deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);}
+(async()=>{
+  modelServer=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:fixtureModels}));});await new Promise(r=>modelServer.listen(0,'127.0.0.1',r));
+  const endpoint='http://127.0.0.1:'+modelServer.address().port+'/v1';
+  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试来源',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'claude-fixture-strong',auth:{mode:'none'},models:fixtureModels},{id:'second_fixture',label:'第二个离线来源',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'deepseek-fixture',auth:{mode:'none'},models:[{id:'deepseek-fixture',family:'DeepSeek',capabilities:['text','tools']},{id:'kimi-fixture',family:'Kimi',capabilities:['text','tools']}]},{id:'kimi_code_fixture',label:'待配置 Kimi Code',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'k3',auth:{mode:'bearer'},models:[{id:'k3',family:'Kimi',capabilities:['text','tools']}]}]}));
+  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'fixture',default_model:'claude-fixture-strong'}));
+  fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false,idle_seconds:90,daily_calls:12}));
+  server=cp.spawn(python,['-B',path.join(app,'server.py'),'--data-dir',data,'--worker',path.join(__dirname,'ui_fake_worker.py'),'--idle-seconds','0'],{windowsHide:true,env:{...process.env,MODELWORKBENCH_AGY_CLI:'0'},stdio:['ignore','ignore','pipe']});let stderr='';server.stderr.on('data',s=>stderr+=s);
+  for(let i=0;i<80;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await wait(200);}if(!session)throw Error('server not ready: '+stderr);url='http://127.0.0.1:'+session.port;
+  browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});const page=await browser.newPage({viewport:{width:1440,height:960},deviceScaleFactor:1});page.on('pageerror',e=>evidence.errors.push(e.message));page.on('dialog',d=>d.accept());page.on('request',req=>{if(!req.url().startsWith(url)&&!req.url().startsWith('blob:'+url+'/')&&!req.url().startsWith('data:'))evidence.requests.push(req.url());});
+  await page.goto(url+'/#token='+session.token);await page.locator('.project-tree-select').filter({hasText:'日常对话'}).waitFor();assert.equal(await page.locator('#modeSelect').inputValue(),'full');assert.equal(await page.locator('#selectedModelName').textContent(),'claude-fixture-strong');evidence.checks.push('default strongest configured model and full access');
+  if(timeoutOnly){
+    const configured=await api('/api/providers',{label:'等待上限合成来源',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'gpt-fixture',timeout_seconds:120,key:'fixture-timeout-not-a-real-api-key'});
+    const configuredId=configured.provider.id,keyFile=path.join(data,'credentials',configuredId+'.dpapi'),keyHash=crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex');
+    await env.menuClick(page,'#refreshApp');await page.waitForFunction(()=>state.providers.some(p=>p.label==='等待上限合成来源'));
+    const providerPosts=[];page.on('request',req=>{if(new URL(req.url()).pathname==='/api/providers'&&req.method()==='POST')providerPosts.push(req.postDataJSON());});
+    await page.locator('#configure').click();await page.locator('.provider-source-row').filter({hasText:'等待上限合成来源'}).click();
+    await page.locator('#providerAdvanced>summary').click();
+    assert.equal(await page.locator('#providerTimeoutEnabled').isChecked(),true);assert.equal(await page.locator('#providerTimeout').inputValue(),'120');assert.equal(await page.locator('#providerApiKey').inputValue(),'');
+    assert.equal(await page.locator('#providerTimeout').getAttribute('min'),'1');assert.equal(await page.locator('#providerTimeout').getAttribute('max'),'600');
+    await page.locator('#providerTimeoutEnabled').uncheck();assert.equal(await page.locator('#providerTimeout').isDisabled(),true);assert.equal(await page.locator('#providerTimeoutFields').isHidden(),true);
+    assert((await page.locator('#providerTimeoutHint').textContent()).includes('可随时点击停止'));await page.locator('#saveProvider').click();
+    await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&state.providers.find(p=>p.label==='等待上限合成来源')?.timeout_seconds===0);
+    assert.equal(providerPosts.length,1);assert.equal(providerPosts[0].timeout_seconds,0);assert.equal(providerPosts[0].key,'');
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex'),keyHash);
+    await page.locator('.provider-source-row').filter({hasText:'离线测试来源'}).first().click();await page.locator('.provider-source-row').filter({hasText:'等待上限合成来源'}).click();
+    assert.equal(await page.locator('#providerTimeoutEnabled').isChecked(),false);assert.equal(await page.locator('#providerTimeout').isDisabled(),true);
+    await page.screenshot({path:path.join(evidenceDirectory,'source-timeout-unlimited.png'),animations:'disabled'});
+    await page.locator('#providerTimeoutEnabled').check();assert.equal(await page.locator('#providerTimeout').inputValue(),'120');assert.equal(await page.locator('#providerTimeout').isDisabled(),false);
+    await page.locator('#providerTimeout').fill('600');await page.locator('#saveProvider').click();
+    await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&state.providers.find(p=>p.label==='等待上限合成来源')?.timeout_seconds===600);
+    assert.equal(providerPosts.length,2);assert.equal(providerPosts[1].timeout_seconds,600);
+    assert.equal(await page.locator('#providerTimeoutEnabled').isChecked(),true);assert.equal(await page.locator('#providerTimeout').inputValue(),'600');
+    await page.screenshot({path:path.join(evidenceDirectory,'source-timeout-limited.png'),animations:'disabled'});
+    for(const value of ['0','601','']){
+      const count=providerPosts.length;await page.locator('#providerTimeout').fill(value);await page.locator('#saveProvider').click();await page.waitForTimeout(100);
+      assert.equal(providerPosts.length,count);
+      const message=await page.evaluate(async()=>{try{await submitProvider();return '';}catch(error){return error.message;}});assert(message.includes('1 到 600'));assert.equal(providerPosts.length,count);
+    }
+    await page.locator('#providerTimeout').evaluate(input=>{input.value='not-a-number';});
+    const nonnumeric=await page.evaluate(async()=>{try{await submitProvider();return '';}catch(error){return error.message;}});assert(nonnumeric.includes('1 到 600'));assert.equal(providerPosts.length,2);
+    await page.locator('#providerTimeoutEnabled').uncheck();await page.locator('#saveProvider').click();
+    await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&state.providers.find(p=>p.label==='等待上限合成来源')?.timeout_seconds===0);
+    assert.equal(providerPosts.length,3);assert.equal(providerPosts[2].timeout_seconds,0);
+    assert.equal((await api('/api/bootstrap')).providers.find(p=>p.id===configuredId).timeout_seconds,0);
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex'),keyHash);
+    await page.locator('#addProvider').click();assert.equal(await page.locator('#providerTimeoutEnabled').isChecked(),false);assert.equal(await page.locator('#providerTimeout').isDisabled(),true);
+    await page.locator('#providerName').fill('新建不限等待合成来源');await page.locator('#providerEndpoint').fill(endpoint);await page.locator('#providerDefaultModel').fill('gpt-fixture');await page.locator('#providerApiKey').fill('fixture-new-timeout-not-a-real-api-key');
+    await page.locator('#saveProvider').click();await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&state.providers.some(p=>p.label==='新建不限等待合成来源'));
+    assert.equal(providerPosts.length,4);assert.equal(providerPosts[3].timeout_seconds,0);
+    assert.equal((await api('/api/bootstrap')).providers.find(p=>p.label==='新建不限等待合成来源').timeout_seconds,0);
+    assert.equal((await page.content()).includes('fixture-timeout-not-a-real-api-key'),false);
+    evidence.checks.push('existing positive 120 loads enabled and unchanged','unlimited 0 -> limited 600 -> unlimited 0 persists through real isolated HTTP','blank Key preserves existing encrypted fixture unchanged across all updates','new source defaults to unlimited 0; enabling shows 120 seconds','empty/non-numeric/0/601 rejected in limited mode without POST, including direct submit handler','zero and finite values retained when editing; no synthetic key in page HTML');
+    assert.deepEqual(evidence.errors,[]);assert.deepEqual(evidence.requests,[]);evidence.passed=true;return;
+  }
+  const second=path.join(data,'synthetic-project-two');fs.mkdirSync(second);await page.locator('#newProject').click();await page.locator('#projectName').fill('合成第二项目');await page.locator('#projectDirectory').fill(second);await page.locator('#createProject').click();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='合成第二项目');assert.equal(await page.locator('.project-tree-select').count(),2);evidence.checks.push('all projects listed directly; create/select project');assert.equal(await page.locator('#welcomeHint').textContent(),'在 合成第二项目 中开始新对话');assert.equal(await page.locator('#welcome').locator(':scope > *').count(),1);assert.equal(await page.locator('.welcome-cards,.welcome-symbol,[data-starter]').count(),0);assert.equal(await page.locator('body').textContent().then(t=>/让想法落地|合适的搭档|给对话一个归处/.test(t)),false);await page.screenshot({path:path.join(work,'ui-empty.png'),animations:'disabled'});evidence.checks.push('minimal project greeting only; hero graphics/cards and decorative slogans removed');await page.screenshot({path:path.join(work,'ui-projects.png'),animations:'disabled'});
+  const mockPlugins=[{id:'document',name:'文档读取',description:'读取 PDF、Word 和文本内容。',enabled:true,available:true,modes:['read','full'],tools:['read_document']},{id:'spreadsheet',name:'表格分析',description:'读取工作表、检查数据并汇总。',enabled:true,available:false,modes:['read','full'],tools:['read_spreadsheet'],status:'当前缺少可用的表格组件。'},{id:'git',name:'Git',description:'查看状态、差异和提交记录。',enabled:true,available:true,modes:['read','full'],tools:['git_status']},{id:'web',name:'网页读取',description:'读取公开网页内容。',enabled:false,available:true,modes:['read','full'],tools:['read_web']},{id:'research',name:'论文检索',description:'搜索论文及来源信息。',enabled:true,available:true,modes:['read','full'],tools:['search_papers']}];let failPluginSave=false;const pluginPosts=[];await page.route(url+'/api/plugins',async route=>{if(route.request().method()==='POST'){const body=route.request().postDataJSON();pluginPosts.push(body);if(failPluginSave){failPluginSave=false;await wait(180);await route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'合成保存失败，请重试。'})});return;}mockPlugins.find(p=>p.id===body.id).enabled=body.enabled;}await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({plugins:mockPlugins,notes:[]})});});
+  await env.menuClick(page,'#openPlugins');await page.locator('.plugin-row').first().waitFor();assert.equal(await page.locator('.plugin-row').count(),5);assert((await page.locator('#pluginsDialog').textContent()).includes('纯聊天不调用工作插件'));await page.locator('[data-plugin-id="web"] .plugin-toggle').check();await page.waitForFunction(()=>!pluginState.busy);assert.equal(await page.locator('[data-plugin-id="web"] .plugin-toggle').isChecked(),true);assert.equal(pluginPosts.at(-1).enabled,true);await page.locator('[data-plugin-id="spreadsheet"] .plugin-toggle').uncheck();await page.waitForFunction(()=>!pluginState.busy);assert.equal(await page.locator('[data-plugin-id="spreadsheet"] .plugin-toggle').isChecked(),false);assert((await page.locator('[data-plugin-id="spreadsheet"]').textContent()).includes('暂不可用'));failPluginSave=true;await page.locator('[data-plugin-id="document"] .plugin-toggle').uncheck();await page.waitForFunction(()=>!pluginState.busy&&document.querySelector('#pluginsError').textContent.includes('合成保存失败'));assert.equal(await page.locator('[data-plugin-id="document"] .plugin-toggle').isChecked(),true);await page.locator('#refreshPlugins').click();await page.waitForFunction(()=>!pluginState.busy&&document.querySelector('#pluginsError').hidden);await page.screenshot({path:path.join(work,'ui-plugins.png'),animations:'disabled'});await page.setViewportSize({width:430,height:860});await page.screenshot({path:path.join(work,'ui-plugins-narrow.png'),animations:'disabled'});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await page.setViewportSize({width:1440,height:960});await page.locator('[data-close-dialog="pluginsDialog"]').first().click();await page.unroute(url+'/api/plugins');evidence.checks.push('plugin catalog, global toggles, unavailable preference, failed-save rollback and narrow dialog via mock API');
+  if(process.env.WORKBENCH_UI_PLUGINS_INTEGRATION==='1'){const registry=await api('/api/plugins');assert(registry.plugins.length>=5);const target=registry.plugins.find(p=>p.id==='document');assert(target);await env.menuClick(page,'#openPlugins');await page.locator('[data-plugin-id="document"] .plugin-toggle').waitFor();await page.locator('[data-plugin-id="document"] .plugin-toggle').setChecked(!target.enabled);await page.waitForFunction(()=>!pluginState.busy);assert.equal((await api('/api/plugins')).plugins.find(p=>p.id==='document').enabled,!target.enabled);await page.locator('[data-plugin-id="document"] .plugin-toggle').setChecked(target.enabled);await page.waitForFunction(()=>!pluginState.busy);assert.equal((await api('/api/plugins')).plugins.find(p=>p.id==='document').enabled,target.enabled);await page.screenshot({path:path.join(work,'ui-plugins-local.png'),animations:'disabled'});await page.locator('[data-close-dialog="pluginsDialog"]').first().click();evidence.checks.push('real local plugin GET/POST integration persists and restores isolated preference');}
+  const extensionRequests=[],mockExtensions=[
+    {id:'sequential-thinking',name:'分步思考',package:'@modelcontextprotocol/server-sequential-thinking',version:'2026.10.1',description:'合成目录说明。',modes:['full'],enabled:true,installed:false,available:false,status:'not_installed'},
+    {id:'playwright',name:'浏览器操作',package:'@playwright/mcp',version:'0.0.99',description:'合成浏览器插件。',modes:['full'],enabled:true,installed:false,available:false,status:'not_installed'}
+  ];let extensionJobPolls=0;
+  await page.route(url+'/api/extensions**',async route=>{
+    const address=new URL(route.request().url()),body=route.request().method()==='POST'?route.request().postDataJSON():null;
+    extensionRequests.push({path:address.pathname,body});let response;
+    if(address.pathname.endsWith('/job')){
+      extensionJobPolls++;const plugin=mockExtensions[0];plugin.installed=true;plugin.available=true;plugin.status='ready';plugin.job={...plugin.job,status:'ready'};response={job:plugin.job};
+    }else if(body?.action==='install'){
+      const plugin=mockExtensions.find(p=>p.id===body.id);plugin.status='installing';plugin.job={job_id:'a'.repeat(32),plugin_id:plugin.id,status:'installing'};response={job:plugin.job};
+    }else if(body?.action==='enable'){
+      const plugin=mockExtensions.find(p=>p.id===body.id);plugin.enabled=body.enabled;plugin.available=plugin.installed&&plugin.enabled;plugin.status=plugin.installed?(plugin.enabled?'ready':'disabled'):'not_installed';response={plugin};
+    }else response={plugins:mockExtensions,notes:[]};
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(response)});
+  });
+  await env.menuClick(page,'#openPlugins');await page.locator('#extensionsSection>summary').click();
+  await page.locator('[data-extension-id="sequential-thinking"] .secondary-button').waitFor();
+  await page.locator('[data-extension-id="sequential-thinking"] .secondary-button').click();
+  await page.waitForFunction(()=>document.querySelector('[data-extension-id="sequential-thinking"] .extension-status').textContent==='安装中');
+  await page.screenshot({path:path.join(work,'ui-extensions-installing.png'),animations:'disabled'});
+  await page.waitForFunction(()=>document.querySelector('[data-extension-id="sequential-thinking"] .extension-status').textContent==='已就绪',{timeout:12000});
+  assert(extensionJobPolls>0);
+  await page.locator('[data-extension-id="sequential-thinking"] .extension-toggle').uncheck();
+  await page.waitForFunction(()=>!extensionState.busy&&document.querySelector('[data-extension-id="sequential-thinking"] .extension-status').textContent==='已关闭');
+  assert.equal(extensionRequests.filter(r=>r.body?.action==='enable').at(-1).body.enabled,false);
+  mockExtensions[1].status='failed';mockExtensions[1].job={status:'failed',message:'合成安装失败，尚未发布。'};
+  await page.locator('#refreshPlugins').click();
+  await page.waitForFunction(()=>document.querySelector('[data-extension-id="playwright"] .extension-status').textContent==='安装失败');
+  await page.screenshot({path:path.join(work,'ui-extensions.png'),animations:'disabled'});
+  await page.setViewportSize({width:430,height:860});
+  await page.locator('#extensionsSection').scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(work,'ui-extensions-narrow.png'),animations:'disabled'});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await page.setViewportSize({width:1440,height:960});
+
+  await page.locator('#extensionsSection>summary').click();await page.locator('[data-close-dialog="pluginsDialog"]').first().click();
+  const extensionRequestCount=extensionRequests.length;await page.waitForTimeout(5200);assert.equal(extensionRequests.length,extensionRequestCount);
+  await page.unroute(url+'/api/extensions**');
+  const actualExtensions=await api('/api/extensions');assert(Array.isArray(actualExtensions.plugins));assert(actualExtensions.plugins.some(p=>p.id==='playwright'));
+  evidence.checks.push('MCP directory actual local GET; mock install/job polling ready+failure, enable switch and polling stops on dialog close; no packages installed');
+  await page.locator('#modelPickerTrigger').click();await page.locator('#modelKindTabs .model-kind-tab').filter({hasText:/^工作台 API/}).click();await page.locator('.model-family-tab').filter({hasText:/^Gemini$/}).click();assert.equal(await page.locator('.model-option').count(),1);await page.locator('.model-family-tab').filter({hasText:/^全部$/}).click();await page.locator('#modelSearch').fill('deepseek');assert.equal(await page.locator('.model-option').count(),1);await page.locator('#modelSearch').fill('');await page.locator('#modelSourceFilter').selectOption('fixture');assert.equal(await page.locator('.model-option').count(),4);await page.locator('#refreshModelCatalog').click();await page.waitForFunction(()=>!document.querySelector('#refreshModelCatalog').disabled);assert.equal(await page.locator('.model-option').count(),4);assert.equal(await page.evaluate(()=>modelCanUse(normalizeModel({id:'claude-*'},{id:'fixture',label:'fixture'}),'full')),false);assert.equal(await page.evaluate(()=>modelCanUse(normalizeModel({id:'blocked-model',selectable:false},{id:'fixture',label:'fixture'}),'full')),false);assert.equal(await page.locator('.model-option').filter({hasText:'image-fixture'}).isDisabled(),true);await page.screenshot({path:path.join(work,'ui-models.png'),animations:'disabled'});await page.locator('[data-close-dialog="modelDialog"]').click();evidence.checks.push('model family/source/search, loopback catalog refresh, unsupported/wildcard/unselectable models disabled');
+  // These directory assertions cover the synthetic API providers; installed native CLIs have independent model catalogs.
+  await page.locator('#modelPickerTrigger').click();await page.locator('#modelKindTabs .model-kind-tab').filter({hasText:/^工作台 API/}).click();assert.equal(await page.evaluate(()=>state.modelKind),'api');await page.locator('#modelSourceFilter').selectOption('');await page.locator('.model-family-tab').filter({hasText:/^Kimi$/}).click();assert.equal(await page.locator('.model-option').count(),2);assert.deepEqual((await page.locator('.model-option-main>strong').allTextContents()).sort(),['k3','kimi-fixture']);const pending=page.locator('.model-option').filter({hasText:'待配置 Kimi Code'});assert.equal(await pending.isDisabled(),true);assert((await pending.textContent()).includes('调用待验证'));assert((await pending.textContent()).includes('未配置'));assert.equal(await page.evaluate(()=>familyOf('kimi-k3')),'Kimi');assert.equal(await page.evaluate(()=>familyOf('moonshot-v1-8k')),'Kimi');assert.equal(await page.evaluate(()=>familyOf('k3-256k')),'Kimi');await page.locator('.model-configure-source').filter({hasText:'待配置 Kimi Code'}).click();assert.equal(await page.locator('#providerName').inputValue(),'待配置 Kimi Code');assert.equal(await page.locator('#providerApiKey').getAttribute('type'),'password');assert.equal(await page.locator('#providerApiKey').inputValue(),'');assert.equal(await page.locator('#providerApiKey').evaluate(e=>e.required),true);await page.locator('[data-close-dialog="providerDialog"]').first().click();evidence.checks.push('Kimi family recognizes API and Code names; unconfigured model disabled with direct key setup entry');
+  await page.locator('#configure').click();await page.locator('#addProvider').click();const sourceCount=(await api('/api/bootstrap')).providers.length;for(const preset of [{id:'deepseek',url:'https://api.deepseek.com/v1',model:'deepseek-flash',vendor:'DeepSeek'},{id:'moonshot',url:'https://api.moonshot.cn/v1',model:'kimi-k3',vendor:'Moonshot'},{id:'kimi_code',url:'https://api.kimi.com/coding/v1',model:'k3',vendor:'Kimi Code'}]){await page.selectOption('#providerTemplate',preset.id);assert.equal(await page.locator('#providerEndpoint').inputValue(),preset.url);assert.equal(await page.locator('#providerDefaultModel').inputValue(),preset.model);assert.equal(await page.locator('#providerVendor').inputValue(),preset.vendor);assert.equal(await page.locator('#providerProtocol').inputValue(),'chat_completions');assert.equal(await page.locator('#providerApiKey').inputValue(),'');if(preset.id==='kimi_code'){assert.equal(await page.locator('#providerAuthMode').inputValue(),'kimi_cli');assert.equal(await page.locator('#providerApiKey').isDisabled(),true);await page.selectOption('#providerAuthMode','bearer');}else assert.equal(await page.locator('#providerAuthField').isVisible(),false);assert((await page.locator('#providerTemplateHint').textContent()).includes('尚未配置 · 调用未验证'));if(preset.id!=='deepseek')assert((await page.locator('#providerTemplateHint').textContent()).includes('密钥不通用'));await page.locator('#providerApiKey').fill('synthetic-template-key');}assert.equal((await api('/api/bootstrap')).providers.length,sourceCount);await page.screenshot({path:path.join(work,'ui-kimi-template.png'),animations:'disabled'});await page.selectOption('#providerAuthMode','kimi_cli');assert.equal(await page.locator('#providerApiKey').inputValue(),'');assert.equal(await page.locator('#providerApiKey').isDisabled(),true);assert.equal(await page.locator('#providerApiKey').evaluate(e=>e.required),false);assert((await page.locator('#providerTemplateHint').textContent()).includes('复用本机 Kimi CLI 登录'));await page.screenshot({path:path.join(work,'ui-kimi-cli.png'),animations:'disabled'});await page.selectOption('#providerTemplate','openrouter');assert.equal(await page.locator('#providerAuthMode').inputValue(),'bearer');assert.equal(await page.locator('#providerAuthField').isVisible(),false);assert.equal(await page.locator('#providerEndpoint').inputValue(),'https://openrouter.ai/api/v1');assert.equal(await page.locator('#providerDefaultModel').inputValue(),'');assert.equal(await page.locator('#providerApiKey').inputValue(),'');await page.selectOption('#providerTemplate','custom');await page.locator('#providerName').fill('合成密钥来源');await page.locator('#providerEndpoint').fill(endpoint);await page.locator('#providerDefaultModel').fill('gpt-fixture');await page.locator('#providerApiKey').fill('fixture-not-a-real-api-key');await page.locator('#saveProvider').click();await page.waitForFunction(()=>document.querySelector('#providerKeyState').textContent.includes('已保存'));const sources=await api('/api/bootstrap'),added=sources.providers.find(p=>p.label==='合成密钥来源');assert(added);const keyFile=path.join(data,'credentials',added.id+'.dpapi'),before=crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex');assert.equal(await page.locator('#providerApiKey').inputValue(),'');await page.locator('#providerName').fill('合成密钥来源已改名');await page.locator('#saveProvider').click();await page.waitForFunction(()=>document.querySelector('#providerList').textContent.includes('合成密钥来源已改名'));const after=crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex');assert.equal(before,after);assert.equal((await page.content()).includes('fixture-not-a-real-api-key'),false);await page.screenshot({path:path.join(work,'ui-sources.png'),animations:'disabled'});await page.locator('[data-close-dialog="providerDialog"]').first().click();evidence.checks.push('DeepSeek, Kimi API and Kimi Code templates prefill distinct defaults; templates never create providers; key isolation and blank-key preservation');
+  await page.locator('#configure').click();await page.locator('.provider-source-row').filter({hasText:'合成密钥来源已改名'}).click();await page.locator('#providerEndpoint').fill('https://api.kimi.com/coding/v1');await page.selectOption('#providerAuthMode','kimi_cli');assert.equal(await page.locator('#providerApiKey').isDisabled(),true);await page.selectOption('#providerAuthMode','bearer');assert.equal(await page.locator('#providerApiKey').evaluate(e=>e.required),false);assert.equal(await page.locator('#providerKeyState').textContent(),'已保存 · 留空保持');await page.selectOption('#providerAuthMode','kimi_cli');const authRequests=[];await page.route(url+'/api/providers',async route=>{const body=route.request().postDataJSON();authRequests.push(body);await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({provider:{id:added.id}})});});await page.locator('#saveProvider').click();await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&document.querySelector('#providerEndpoint').value.startsWith('http://127.0.0.1:'));assert.equal(authRequests.length,1);assert.equal(authRequests[0].auth.mode,'kimi_cli');assert.equal(Object.hasOwn(authRequests[0],'key'),false);assert.equal(crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex'),after);await page.locator('#providerEndpoint').fill('https://api.kimi.com/coding/v1');await page.selectOption('#providerAuthMode','kimi_cli');await page.locator('#providerEndpoint').fill('https://example.invalid/coding/v1');assert.equal(await page.locator('#providerAuthMode').inputValue(),'bearer');assert.equal(await page.locator('#providerAuthField').isVisible(),false);const blocked=await page.evaluate(async()=>{document.querySelector('#providerAuthMode').value='kimi_cli';try{await submitProvider();return '';}catch(e){return e.message;}});assert(blocked.includes('只能连接官方 Kimi Code 地址'));assert.equal(authRequests.length,1);for(const address of ['http://api.kimi.com/coding/v1','https://api.kimi.com.evil.invalid/coding/v1','https://user@api.kimi.com/coding/v1','https://api.kimi.com/coding/v1?x=1','https://api.kimi.com/coding/v1/other'])assert.equal(await page.evaluate(value=>isKimiCodeEndpoint(value),address),false);await page.unroute(url+'/api/providers');await page.locator('[data-close-dialog="providerDialog"]').first().click();evidence.checks.push('Kimi CLI auth UI uses synthetic interception: no key payload, stored key preserved, custom/ambiguous endpoints rejected');
+  await page.locator('#configure').click();
+  await page.locator('.provider-source-row').filter({hasText:'合成密钥来源已改名'}).click();
+  await page.locator('#providerAdvanced').evaluate(e=>e.open=true);
+  await page.selectOption('#providerProtocol','anthropic');
+  const profileOptions={output_config:{effort:'high'}},modelOverrides={'gpt-fixture':{max_output_tokens:4096,options:{output_config:{effort:'low'}}}};
+  await page.locator('#providerModelOptions').fill(JSON.stringify(profileOptions));
+  await page.locator('#providerModelOverrides').fill(JSON.stringify(modelOverrides));
+  await page.locator('#providerContextWindow').fill('200000');
+  await page.locator('#saveProvider').click();
+  await page.waitForFunction(()=>!document.querySelector('#saveProvider').disabled&&state.providers.some(p=>p.label==='合成密钥来源已改名'&&p.context_window_tokens===200000));
+  const savedProfile=(await api('/api/bootstrap')).providers.find(p=>p.id===added.id);
+  assert.deepEqual(savedProfile.options,profileOptions);assert.deepEqual(savedProfile.model_overrides,modelOverrides);
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(keyFile)).digest('hex'),before);
+  await page.locator('.provider-source-row').filter({hasText:'离线测试来源'}).first().click();
+  await page.locator('.provider-source-row').filter({hasText:'合成密钥来源已改名'}).click();
+  assert.deepEqual(JSON.parse(await page.locator('#providerModelOptions').inputValue()),profileOptions);
+  assert.deepEqual(JSON.parse(await page.locator('#providerModelOverrides').inputValue()),modelOverrides);
+  await page.locator('#providerModelOptions').fill('[]');
+  assert((await page.evaluate(async()=>{try{await submitProvider();return '';}catch(e){return e.message;}})).includes('JSON'));
+  await page.locator('#providerModelOptions').fill(JSON.stringify(profileOptions));
+  await page.locator('#providerModelOverrides').evaluate(e=>e.scrollIntoView({block:'center'}));
+  await page.screenshot({path:path.join(work,'ui-harness-profile.png'),animations:'disabled'});
+  await page.setViewportSize({width:430,height:860});
+  await page.locator('#providerModelOverrides').evaluate(e=>e.scrollIntoView({block:'center'}));
+  evidence.harnessLayout=await page.locator('#providerDialog').evaluate(e=>({width:e.clientWidth,scroll:e.scrollWidth,overflow:[...e.querySelectorAll('*')].filter(x=>x.getBoundingClientRect().width>0&&x.getBoundingClientRect().right>e.getBoundingClientRect().right).map(x=>({id:x.id,tag:x.tagName,cls:x.className,right:x.getBoundingClientRect().right,width:x.clientWidth,scroll:x.scrollWidth}))}));
+  await page.screenshot({path:path.join(work,'ui-harness-profile-narrow.png'),animations:'disabled'});
+  assert.equal(await page.locator('#providerDialog').evaluate(e=>e.scrollWidth>e.clientWidth+1),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await page.screenshot({path:path.join(work,'ui-harness-profile-narrow.png'),animations:'disabled'});
+  await page.setViewportSize({width:1440,height:960});
+  await page.locator('[data-close-dialog="providerDialog"]').first().click();
+  evidence.checks.push('model profiles and options real local API roundtrip; exact JSON retained; invalid arrays rejected; blank key preserved; desktop and narrow layout');
+  if(process.env.WORKBENCH_UI_HARNESS_ONLY==='1'){assert.deepEqual(evidence.errors,[]);assert.deepEqual(evidence.requests,[]);evidence.passed=true;return;}
+  const png=fixturePng(),imageFile={name:'合成图片.png',mimeType:'image/png',buffer:png},textFile={name:'合成说明.md',mimeType:'text/markdown',buffer:Buffer.from('# 合成附件\n仅用于离线测试。')};
+  await page.locator('#attachmentInput').setInputFiles([textFile,imageFile]);await page.waitForFunction(()=>composerDraft().attachments.length===2&&composerDraft().attachments.every(a=>a.status==='ready'));await page.waitForFunction(()=>document.querySelector('#attachmentChips img')?.naturalWidth>0);assert((await page.locator('#attachmentHint').textContent()).includes('尚未验证'));assert.equal(await page.locator('#sendMessage').isDisabled(),false);
+  await page.evaluate(()=>{state.catalogs.get('fixture').find(m=>m.id==='claude-fixture-strong').capabilities.push('text_only');updateComposer();});assert.equal(await page.locator('#sendMessage').isDisabled(),true);assert((await page.locator('#attachmentHint').textContent()).includes('不支持图片'));await page.evaluate(()=>{const m=state.catalogs.get('fixture').find(m=>m.id==='claude-fixture-strong');m.capabilities=m.capabilities.filter(c=>c!=='text_only');updateComposer();});
+  await page.locator('#attachmentInput').setInputFiles({name:'unsupported.exe',mimeType:'application/octet-stream',buffer:Buffer.from('fixture')});assert((await page.locator('#errorText').textContent()).includes('暂不支持'));assert.equal(await page.locator('#attachmentChips .attachment-card').count(),2);await page.locator('#dismissError').click();await page.locator('#attachmentInput').setInputFiles({name:'too-large.txt',mimeType:'text/plain',buffer:Buffer.alloc(10*1024*1024+1)});assert((await page.locator('#errorText').textContent()).includes('10 MiB'));await page.locator('#dismissError').click();
+  await page.locator('#promptInput').fill('项目附件草稿');await page.locator('.project-tree-select').filter({hasText:'日常对话'}).click();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='日常对话');assert.equal(await page.locator('#attachmentChips .attachment-card').count(),0);await page.locator('#promptInput').fill('另一个项目的草稿');await page.locator('.project-tree-select').filter({hasText:'合成第二项目'}).click();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='合成第二项目');assert.equal(await page.locator('#promptInput').inputValue(),'项目附件草稿');assert.equal(await page.locator('#attachmentChips .attachment-card').count(),2);
+  const chatsBefore=await page.evaluate(()=>state.chats.length);let createCalls=0;const countCreate=request=>{if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/chats')createCalls++;};page.on('request',countCreate);
+  await page.locator('#newChat').click();await page.waitForTimeout(150);assert.equal(await page.evaluate(()=>state.chat),null);assert.equal(createCalls,0);await page.locator('.project-tree-select').filter({hasText:'合成第二项目'}).click();await page.waitForTimeout(150);assert.equal(await page.evaluate(()=>state.chats.length),chatsBefore);page.off('request',countCreate);evidence.checks.push('new chat button opens a blank composer without creating a stored chat');await page.locator('.project-tree-select').filter({hasText:'合成第二项目'}).click();await page.waitForFunction(()=>state.chat===null);assert.equal(await page.locator('#attachmentChips .attachment-card').count(),2);
+  let releaseUpload;const uploadGate=new Promise(resolve=>releaseUpload=resolve);let uploadProject;await page.route(url+'/api/attachments?*',async route=>{const q=new URL(route.request().url()).searchParams;if(q.get('name')==='delayed.txt'){uploadProject=q.get('project_id');await uploadGate;}await route.continue();});const originalProject=await page.evaluate(()=>state.project.id);await page.locator('#attachmentInput').setInputFiles({name:'delayed.txt',mimeType:'text/plain',buffer:Buffer.from('合成延迟上传')});await page.waitForFunction(()=>composerDraft().attachments.some(a=>a.name==='delayed.txt'&&a.status==='uploading'));await page.locator('.project-tree-select').filter({hasText:'日常对话'}).click();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='日常对话');releaseUpload();await page.waitForFunction(()=>[...composerDrafts.values()].some(d=>d.attachments.some(a=>a.name==='delayed.txt'&&a.status==='ready')));assert.equal(uploadProject,originalProject);assert.equal(await page.locator('#attachmentChips .attachment-card').count(),0);assert.equal(await page.locator('#promptInput').inputValue(),'另一个项目的草稿');await page.locator('.project-tree-select').filter({hasText:'合成第二项目'}).click();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='合成第二项目');assert.equal(await page.locator('#attachmentChips .attachment-card').count(),3);await page.locator('#attachmentChips .attachment-card').filter({hasText:'delayed.txt'}).locator('.attachment-remove').click();await page.unroute(url+'/api/attachments?*');evidence.checks.push('upload completion stays with its original project draft after navigation');
+  await page.locator('#promptInput').evaluate((input,base64)=>{const bytes=Uint8Array.from(atob(base64),c=>c.charCodeAt(0)),data=new DataTransfer();data.items.add(new File([bytes],'pasted.png',{type:'image/png'}));input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));},png.toString('base64'));await page.waitForFunction(()=>composerDraft().attachments.length===3&&composerDraft().attachments.every(a=>a.status==='ready'));await page.locator('#attachmentChips .attachment-card').filter({hasText:'pasted.png'}).locator('.attachment-remove').click();
+  await page.locator('#composer').evaluate(node=>{const data=new DataTransfer();data.items.add(new File(['拖入的合成文本'],'dropped.txt',{type:'text/plain'}));node.dispatchEvent(new DragEvent('drop',{dataTransfer:data,bubbles:true,cancelable:true}));});await page.waitForFunction(()=>composerDraft().attachments.length===3&&composerDraft().attachments.every(a=>a.status==='ready'));const removedId=await page.locator('#attachmentChips .attachment-card').filter({hasText:'dropped.txt'}).getAttribute('data-attachment-id');await page.locator('#attachmentChips .attachment-card').filter({hasText:'dropped.txt'}).locator('.attachment-remove').click();assert.equal((await fetch(url+'/api/attachment?id='+removedId,{headers:{'X-Workbench-Token':session.token}})).status,200);
+  const openCalls=[];await page.route(url+'/api/open',async route=>{openCalls.push(route.request().postDataJSON());await route.fulfill({status:200,contentType:'application/json',body:'{}'});});await page.locator('#attachmentChips .attachment-card').first().locator('.attachment-open').first().click();await page.locator('#attachmentChips .attachment-card').first().locator('.attachment-open').last().click();await page.waitForTimeout(100);assert.deepEqual(openCalls.map(c=>c.action),['open','folder']);assert(openCalls.every(c=>c.attachment_id&&!c.path));await page.unroute(url+'/api/open');
+  await page.reload();await page.waitForFunction(()=>document.querySelector('#currentProjectName').textContent==='合成第二项目');assert.equal(await page.locator('#promptInput').inputValue(),'项目附件草稿');assert.equal(await page.locator('#attachmentChips .attachment-card').count(),2);await page.waitForFunction(()=>document.querySelector('#attachmentChips img')?.naturalWidth>0);await page.screenshot({path:path.join(work,'ui-attachments.png'),animations:'disabled'});evidence.checks.push('binary file picker, image preview, image capability checks, unsupported/oversize rejection, project/chat draft isolation, paste/drop, non-destructive removal, open/folder contract and draft reload');
+  const autoRequests=[],mockAuto={settings:{auto_enabled:true,semantic_enabled:true,idle_seconds:90,daily_calls:12},jobs:[{id:'auto-job-fixture',status:'complete',model:'claude-fixture-strong',created_at:'2026-10-13T08:00:00Z',note:'合成整理完成，手动条目保留。',changes:[{id:'test'}]}],calls_today:2,semantic:{available:false,reason:'合成本机索引准备中。'},running:false};
+  for(const endpoint of ['/api/memory/status','/api/memory/settings','/api/memory/run'])await page.route(url+endpoint,async route=>{
+    const pathname=new URL(route.request().url()).pathname,body=route.request().method()==='POST'?route.request().postDataJSON():null;autoRequests.push({path:pathname,body});
+    if(pathname.endsWith('/settings'))Object.assign(mockAuto.settings,body);
+    if(pathname.endsWith('/run')){mockAuto.queued=true;await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({status:'queued'})});return;}
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(mockAuto)});
+  });
+  await env.menuClick(page,'#openMemories');await page.waitForFunction(()=>autoMemoryState.data?.calls_today===2);
+  await page.locator('#autoMemorySection>summary').click();assert((await page.locator('#autoMemorySection').textContent()).includes('消耗其 API 额度'));
+  await page.locator('#autoMemoryEnabled').uncheck();await page.waitForFunction(()=>!autoMemoryState.busy&&!autoMemoryState.data.settings.auto_enabled);
+  assert.equal(await page.locator('#runAutoMemory').isDisabled(),false);
+  await page.locator('#semanticMemoryEnabled').uncheck();await page.waitForFunction(()=>!autoMemoryState.busy&&!autoMemoryState.data.settings.semantic_enabled);
+  await page.locator('#autoMemoryDailyLimit').fill('5');await page.locator('#autoMemoryDailyLimit').press('Tab');
+  await page.waitForFunction(()=>!autoMemoryState.busy&&autoMemoryState.data.settings.daily_calls===5);
+  await page.locator('#runAutoMemory').click();await page.waitForFunction(()=>!autoMemoryState.busy&&autoMemoryState.data.queued);
+  assert.equal(await page.locator('#runAutoMemory').isDisabled(),true);
+  assert.equal(autoRequests.filter(r=>r.path==='/api/memory/run').length,1);
+  await page.locator('#autoMemoryJobs>summary').click();assert((await page.locator('#autoMemoryJobList').textContent()).includes('合成整理完成'));
+  await page.screenshot({path:path.join(work,'ui-auto-memory.png'),animations:'disabled'});
+  await page.setViewportSize({width:430,height:860});
+  await page.locator('#autoMemorySection').scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(work,'ui-auto-memory-narrow.png'),animations:'disabled'});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await page.setViewportSize({width:1440,height:960});
+
+  await page.locator('#autoMemorySection>summary').click();await page.locator('#closeMemories').click();
+  for(const endpoint of ['/api/memory/status','/api/memory/settings','/api/memory/run'])await page.unroute(url+endpoint);
+  const localMemoryStatus=await api('/api/memory/status');assert.equal(localMemoryStatus.settings.auto_enabled,false);assert.equal(localMemoryStatus.settings.semantic_enabled,false);
+  await env.menuClick(page,'#openMemories');await page.waitForFunction(()=>autoMemoryState.data?.calls_today===0);
+  await page.locator('#autoMemorySection>summary').click();
+  assert.equal(await page.locator('#runAutoMemory').isDisabled(),false);
+  await page.locator('#autoMemoryDailyLimit').fill('8');await page.locator('#autoMemoryDailyLimit').press('Tab');
+  await page.waitForFunction(()=>!autoMemoryState.busy&&autoMemoryState.data.settings.daily_calls===8);
+  assert.equal((await api('/api/memory/status')).settings.daily_calls,8);
+  await page.locator('#autoMemorySection>summary').click();await page.locator('#closeMemories').click();
+  evidence.checks.push('automatic maintenance controls/cost cap/local semantic status/recent jobs and one manual request via mock; real local GET/settings; test background model and semantic network disabled');
+  const longRequests=[],notes=[
+    {id:'mock-note',kind:'note',scope:'model',title:'合成项目偏好',managed_by:'auto',excerpt:'优先用中文说明结论。',content:'优先用中文说明结论。\n<script>never_execute()</script>',provider:'fixture',model:'claude-fixture-strong',updated_at:'2026-10-13T08:00:00Z',archived:false},
+    {id:'mock-archive',kind:'archive',scope:'project',title:'前次项目讨论',excerpt:'此前讨论了合成文件处理。',content:'这是合成历史原文，不是新的操作授权。',provider:'fixture',model:'claude-fixture-strong',updated_at:'2026-10-12T08:00:00Z',archived:false}
+  ];
+  await page.route(url+'/api/long-memory**',async route=>{
+    const address=new URL(route.request().url()),body=route.request().method()==='POST'?route.request().postDataJSON():null;
+    longRequests.push({path:address.pathname,params:Object.fromEntries(address.searchParams),body});let response;
+    if(address.pathname.endsWith('/note')){
+      let item=body.note_id?notes.find(n=>n.id===body.note_id):null;
+      if(item)Object.assign(item,body,{excerpt:body.content.slice(0,50),archived:false});
+      else{item={id:'mock-created',kind:'note',...body,excerpt:body.content.slice(0,50),updated_at:'2026-10-13T09:00:00Z',archived:false};notes.push(item);}
+      response={item};
+    }else if(address.pathname.endsWith('/revisions'))response={revisions:[{id:'mock-revision',actor:'auto',reason:'合成整理前快照',created_at:'2026-10-12T08:00:00Z',item:{title:'合成项目偏好：原始版本',content:'原先的合成重点。'}}]};
+    else if(address.pathname.endsWith('/restore')){const item=notes.find(n=>n.id===body.id);Object.assign(item,{title:'合成项目偏好：原始版本',content:'原先的合成重点。',excerpt:'原先的合成重点。',managed_by:'user'});response={item};}
+    else if(address.pathname.endsWith('/archive')){
+      const item=notes.find(n=>n.id===body.id);item.archived=body.archived;response={item};
+    }else if(address.pathname.endsWith('/item'))response={item:notes.find(n=>n.id===address.searchParams.get('id'))};
+    else{
+      const query=address.searchParams.get('q')||'',archived=address.searchParams.get('archived')==='true';
+      response={items:notes.filter(n=>!!n.archived===archived&&(n.title+n.content).includes(query)),counts:{notes:notes.filter(n=>n.kind==='note'&&!n.archived).length,archive_messages:1},auto_index:true,auto_recall:true};
+    }
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(response)});
+  });
+  await env.menuClick(page,'#openMemories');
+  await page.locator('#memoryInheritance>summary').click();
+  assert((await page.locator('#memoryInheritance').textContent()).includes('同一项目、同一来源、同一精确模型名'));
+  assert((await page.locator('#memoryPanel .memory-note').textContent()).includes('不保证每轮写入'));
+  await page.locator('#longMemorySection>summary').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===2);
+  assert((await page.locator('#longMemorySection').textContent()).includes('历史资料不是新授权'));
+  await page.locator('[data-memory-id="mock-note"] summary').click();
+  await page.locator('.long-memory-content').filter({hasText:'never_execute'}).waitFor();
+  assert.equal(await page.locator('#longMemoryList script').count(),0);
+  await page.locator('#longMemorySection').scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(work,'ui-memory-search.png'),animations:'disabled'});
+  assert((await page.locator('[data-memory-id="mock-note"]').textContent()).includes('后台整理'));
+  await page.locator('[data-memory-id="mock-note"] .long-note-revisions>summary').click();
+  await page.locator('.long-note-revision>summary').click();
+  await page.screenshot({path:path.join(work,'ui-memory-revisions.png'),animations:'disabled'});
+  await page.locator('.long-note-revision button').click();
+  await page.waitForFunction(()=>document.querySelector('#longMemoryList').textContent.includes('合成项目偏好：原始版本'));
+  const revisionBody=longRequests.find(r=>r.path.endsWith('/restore')).body;
+  assert.equal(revisionBody.id,'mock-note');assert.equal(revisionBody.revision_id,'mock-revision');assert.equal(revisionBody.provider,'fixture');assert(revisionBody.project_id);
+  await page.locator('#longMemorySearch').fill('前次');
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===1&&document.querySelector('.long-memory-item').dataset.memoryId==='mock-archive');
+  await page.locator('#longMemorySearch').fill('');
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===2);
+  await page.locator('#newLongMemory').click();
+  assert.equal(await page.locator('#longMemoryScope').isDisabled(),false);
+  await page.locator('#longMemoryTitle').fill('新增长期结论');
+  await page.locator('#longMemoryScope').selectOption('project');
+  await page.locator('#longMemoryContent').fill('合成项目的长期说明。');
+  await page.locator('#saveLongMemory').click();
+  await page.waitForFunction(()=>!document.querySelector('#longMemoryNoteDialog').open&&document.querySelectorAll('.long-memory-item').length===3);
+  const savedNote=longRequests.find(r=>r.path.endsWith('/note')).body;
+  assert.equal(savedNote.scope,'project');assert.equal(savedNote.provider,'fixture');assert.equal(savedNote.model,'claude-fixture-strong');assert(savedNote.project_id);
+  await page.locator('[data-memory-id="mock-created"] summary').click();
+  await page.locator('[data-memory-id="mock-created"] .long-memory-actions button').filter({hasText:'编辑'}).click();
+  assert.equal(await page.locator('#longMemoryScope').isDisabled(),true);
+  assert.equal(await page.locator('#longMemoryScope').inputValue(),'project');
+  await page.locator('#longMemoryTitle').fill('已编辑的长期结论');
+  await page.locator('#longMemoryContent').fill('编辑后的合成长期说明。');
+  await page.locator('#saveLongMemory').click();
+  await page.waitForFunction(()=>!document.querySelector('#longMemoryNoteDialog').open&&document.querySelector('#longMemoryList').textContent.includes('已编辑的长期结论'));
+  const editBody=longRequests.filter(r=>r.path.endsWith('/note')).at(-1).body;
+  assert.equal(editBody.note_id,'mock-created');assert.equal(editBody.scope,'project');assert.equal(notes.length,3);
+  await page.locator('[data-memory-id="mock-created"] summary').click();
+  await page.locator('[data-memory-id="mock-created"] .long-memory-actions button').filter({hasText:'归档'}).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===2);
+  await page.locator('#longMemoryArchived').check();
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===1&&document.querySelector('.long-memory-item').dataset.memoryId==='mock-created');
+  await page.locator('[data-memory-id="mock-created"] summary').click();
+  await page.locator('[data-memory-id="mock-created"] .long-memory-actions button').filter({hasText:'恢复'}).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===0);
+  assert.equal(longRequests.filter(r=>r.path.endsWith('/archive')).at(-1).body.archived,false);
+  await page.locator('#longMemoryArchived').uncheck();
+  await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===3);
+  await page.locator('#memoryInheritance>summary').click();
+  await page.locator('#longMemorySection>summary').click();
+  await page.locator('#closeMemories').click();
+  await page.unroute(url+'/api/long-memory**');
+  evidence.checks.push('memory inheritance, scoped search, escaped content, add/edit fixed scope, archive filter and restore, auto label and scoped revision restore via mock API');
+  if(process.env.WORKBENCH_UI_MEMORY_INTEGRATION==='1'){
+    await env.menuClick(page,'#openMemories');
+    await page.locator('#longMemorySection>summary').click();
+    await page.locator('#newLongMemory').click();
+    await page.locator('#longMemoryTitle').fill('真实本机接口的合成长期条目');
+    await page.locator('#longMemoryScope').selectOption('model');
+    await page.locator('#longMemoryContent').fill('这条内容仅用于隔离数据目录中的界面联调。');
+    await page.locator('#saveLongMemory').click();
+    await page.waitForFunction(()=>!document.querySelector('#longMemoryNoteDialog').open&&document.querySelector('#longMemoryList').textContent.includes('真实本机接口的合成长期条目'));
+    await page.locator('#longMemorySearch').fill('真实本机接口');
+    await page.locator('#longMemorySearch').press('Enter');
+    await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===1);
+    await page.locator('.long-memory-item summary').click();
+    await page.locator('.long-memory-content').filter({hasText:'隔离数据目录'}).waitFor();
+    const savedId=await page.locator('.long-memory-item').getAttribute('data-memory-id'),context=await page.evaluate(()=>longMemoryContext());
+    const privateOther=await api('/api/long-memory?'+new URLSearchParams({...context,model:'gpt-fixture',q:'真实本机接口'}));
+    assert.equal(privateOther.items.filter(n=>n.id===savedId).length,0);
+    await page.locator('.long-memory-actions button').filter({hasText:'编辑'}).click();
+    assert.equal(await page.locator('#longMemoryScope').isDisabled(),true);
+    await page.locator('#longMemoryTitle').fill('真实本机接口：已编辑长期条目');
+    await page.locator('#longMemoryContent').fill('已修改：内容仅用于隔离数据目录中的界面联调。');
+    await page.screenshot({path:path.join(work,'ui-memory-edit.png'),animations:'disabled'});
+    await page.locator('#saveLongMemory').click();
+    await page.waitForFunction(()=>!document.querySelector('#longMemoryNoteDialog').open&&document.querySelector('#longMemoryList').textContent.includes('已编辑长期条目'));
+    const edited=await api('/api/long-memory/item?'+new URLSearchParams({...context,id:savedId}));
+    assert.equal(edited.item.title,'真实本机接口：已编辑长期条目');assert(edited.item.content.startsWith('已修改：'));
+    await page.locator('.long-memory-item summary').click();
+    await page.locator('.long-memory-content').filter({hasText:'已修改'}).waitFor();
+    await page.locator('#longMemorySection').scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(work,'ui-memory-local.png'),animations:'disabled'});
+    await page.locator('.long-memory-actions button').filter({hasText:'归档'}).click();
+    await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===0);
+    await page.locator('#longMemoryArchived').check();
+    await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===1);
+    assert.equal(await page.locator('.long-memory-item').getAttribute('data-memory-id'),savedId);
+    await page.locator('.long-memory-item summary').click();
+    await page.locator('.long-memory-actions button').filter({hasText:'恢复'}).waitFor();
+    await page.screenshot({path:path.join(work,'ui-memory-archived.png'),animations:'disabled'});
+    await page.setViewportSize({width:430,height:860});
+    await page.locator('#longMemorySection').scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(work,'ui-memory-narrow.png'),animations:'disabled'});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:1440,height:960});
+    await page.locator('.long-memory-actions button').filter({hasText:'恢复'}).click();
+    await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===0);
+    await page.locator('#longMemoryArchived').uncheck();
+    await page.waitForFunction(()=>document.querySelectorAll('.long-memory-item').length===1);
+    assert.equal((await api('/api/long-memory/item?'+new URLSearchParams({...context,id:savedId}))).item.archived,false);
+    await page.locator('.long-memory-item>summary').click();
+    await page.locator('.long-note-revisions>summary').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.long-note-revision').length>=2);
+    const firstNoteRevision=page.locator('.long-note-revision').filter({hasText:'这条内容仅用于隔离数据目录中的界面联调。'}).first();
+    await firstNoteRevision.locator(':scope>summary').click();
+    await firstNoteRevision.scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(work,'ui-memory-revisions-local.png'),animations:'disabled'});
+    await firstNoteRevision.locator('button').click();
+    await page.waitForFunction(()=>document.querySelector('#longMemoryList').textContent.includes('真实本机接口的合成长期条目'));
+    const restoredRevision=await api('/api/long-memory/item?'+new URLSearchParams({...context,id:savedId}));
+    assert.equal(restoredRevision.item.content,'这条内容仅用于隔离数据目录中的界面联调。');assert.equal(restoredRevision.item.managed_by,'user');
+    await page.locator('#longMemorySearch').fill('');
+    await page.locator('#longMemorySection>summary').click();
+    await page.locator('#closeMemories').click();
+    evidence.checks.push('real local long-memory add/edit persists same id and scope; model isolation; archived search and restore via UI; narrow memory controls; actual revision list and restore persisted via UI');
+  }
+  await env.menuClick(page,'#openMemories');await page.locator('#memoryEditor').fill('用户原先保存的重点。');await page.locator('#saveMemory').click();await page.waitForFunction(()=>document.querySelector('#memorySaveState').textContent==='已保存');await page.locator('#shareMemory').click();await page.locator('[data-memory-tab="project"]').click();await page.waitForFunction(()=>document.querySelector('#memoryEditor').value.includes('用户原先'));await page.locator('[data-memory-tab="model"]').click();await page.locator('#closeMemories').click();
+  await page.locator('#promptInput').fill('');assert.equal(await page.locator('#sendMessage').isDisabled(),false);await page.locator('#sendMessage').click();await page.waitForFunction(()=>document.querySelector('#messageList').textContent.includes('这是离线界面测试结果')&&document.querySelector('#stopRun').hidden,{timeout:15000});assert.equal(await page.locator('#messageList script').count(),0);assert.equal(await page.locator('.tool-count').first().textContent(),'1 条');await page.locator('.tool-details summary').first().click();await page.locator('.tool-entry>summary').first().click();await page.locator('.tool-result').filter({hasText:'OFFLINE_TOOL_RESULT'}).waitFor();assert((await page.locator('.tool-result').first().textContent()).includes('exitcode'));assert.equal(await page.locator('.tool-entry').count(),1);evidence.checks.push('running/result merged by call_id; actual exitcode and output visible');assert.equal(await page.locator('.message-attachments .attachment-card').count(),2);assert.equal(await page.locator('#attachmentChips .attachment-card').count(),0);evidence.checks.push('send uses fake worker; markdown safe; shared-memory race fixed; attachment-only send and metadata persisted in history');await page.screenshot({path:path.join(work,'ui-chat.png'),animations:'disabled'});
+  await env.menuClick(page,'#openMemories');await page.waitForFunction(()=>document.querySelector('#memoryEditor').value.includes('模型自动记忆'));await page.locator('#memoryHistory>summary').click();await page.waitForFunction(()=>document.querySelectorAll('.memory-revision').length>=3);const old=page.locator('.memory-revision').filter({hasText:'用户原先保存的重点。'}).first();await old.locator('summary').click();await old.locator('button').click();await page.waitForFunction(()=>document.querySelector('#memoryEditor').value==='用户原先保存的重点。');await page.setViewportSize({width:1280,height:800});await page.screenshot({path:path.join(work,'ui-memory.png'),animations:'disabled'});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await page.locator('#closeMemories').click();evidence.checks.push('model auto-memory event; revision history visible; restore prior revision');
+  await page.reload();await page.waitForFunction(()=>document.querySelector('#messageList').textContent.includes('这是离线界面测试结果'));assert.equal(await page.locator('.tool-count').first().textContent(),'1 条');await page.locator('.tool-details summary').first().click();await page.locator('.tool-entry>summary').first().click();await page.locator('.tool-result').filter({hasText:'OFFLINE_TOOL_RESULT'}).waitFor();assert.equal(await page.locator('.message-attachments .attachment-card').count(),2);evidence.checks.push('history, attachment metadata and merged tool results restored after reload');await page.locator('#promptInput').fill('测试追问');await page.locator('#sendMessage').click();await page.locator('.ask-card').waitFor();assert((await page.locator('.ask-question').first().textContent()).includes('选哪个方案'));assert.equal(await page.locator('#steerRun').textContent(),'回答');await page.locator('.ask-options button').filter({hasText:'方案乙'}).click();await page.locator('.ask-card').waitFor({state:'detached'});await page.waitForFunction(()=>document.querySelector('#steerRun').textContent==='补充');await page.locator('#promptInput').fill('顺便检查第二章');assert.equal(await page.locator('#steerRun').isDisabled(),false);await page.locator('#promptInput').press('Enter');await page.waitForFunction(()=>document.querySelector('#messageList').textContent.includes('离线追问结果：方案乙 / 顺便检查第二章'),{timeout:15000});await page.waitForFunction(()=>document.querySelector('#steerRun').hidden,{timeout:15000});assert.equal(await page.locator('#promptInput').inputValue(),'');evidence.checks.push('ask_user card answered by option, mid-run follow-up sent with Enter, steer button lifecycle');await page.reload();await page.waitForFunction(()=>document.querySelector('#messageList').textContent.includes('离线追问结果：方案乙 / 顺便检查第二章'));{const turn=page.locator('.progress-notes').last();await turn.waitFor();assert.equal(await page.locator('.tool-details').last().evaluate(d=>d.open),false);assert.deepEqual(await turn.locator('.interaction-note').allInnerTexts().then(t=>t.map(s=>s.replace(/\s+/g,' ').trim())),['模型提问 选哪个方案？ 你的回答 方案乙','你的补充 · 已送达 顺便检查第二章']);}evidence.checks.push('saved question, answer and follow-up visible in history without expanding tool calls');await page.locator('#promptInput').fill('测试停止');await page.locator('#sendMessage').click();await page.locator('#stopRun').waitFor({state:'visible'});await page.locator('#attachmentInput').setInputFiles({name:'下一条消息.txt',mimeType:'text/plain',buffer:Buffer.from('停止后仍保留的合成附件')});await page.waitForFunction(()=>composerDraft().attachments.length===1&&composerDraft().attachments[0].status==='ready');await wait(300);await page.locator('#stopRun').click();await page.waitForFunction(()=>document.querySelector('#messageList').textContent.includes('已停止生成')&&document.querySelector('#stopRun').hidden,{timeout:15000});assert.equal(await page.locator('#attachmentChips .attachment-card').count(),1);await page.reload();await page.waitForFunction(()=>composerDraft().attachments.length===1);assert((await page.locator('#attachmentChips').textContent()).includes('下一条消息.txt'));evidence.checks.push('stop cancels isolated worker; next-message attachment draft and history survive reload');
+  await page.setViewportSize({width:430,height:860});await page.locator('#toggleSidebar').click();await page.screenshot({path:path.join(work,'ui-narrow.png'),animations:'disabled'});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);evidence.checks.push('430px sidebar and responsive layout without horizontal overflow');assert.deepEqual(evidence.errors,[]);assert.deepEqual(evidence.requests,[]);evidence.passed=true;
+})().catch(e=>{evidence.failure=e.stack;process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(session)try{await api('/api/shutdown',{});}catch{}await wait(400);if(server&&server.exitCode===null)server.kill();if(modelServer)modelServer.close();fs.writeFileSync(receiptPath,JSON.stringify(evidence,null,2));console.log(JSON.stringify(evidence));});

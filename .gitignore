@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+local_settings.json
+desktop/bin/
+desktop/vendor/
+desktop/dependency-manifest.json
+vendor/office/
+vendor/terminal/
+vendor/semantic/
+work/
+dist/

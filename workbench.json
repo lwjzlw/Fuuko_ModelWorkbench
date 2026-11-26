@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "model",
+  "name": "模型工作台",
+  "version": "0.6.45",
+  "requires": {"host_api": 1},
+  "description": "多模型对话与自主任务：API 来源和本机 CLI（Claude Code、Codex、agy、Kimi），记忆、工作地图与运行记录。",
+  "category": "AI",
+  "order": 10,
+  "accent": "#444444",
+  "icon": "workbench.ico",
+  "capabilities": {
+    "model_config": "providers.json",
+    "tool_cli": "mw.py"
+  },
+  "launch": {
+    "command": ["{pythonw}", "Launch.pyw", "--serve", "--runtime-file", "{data_dir}/runtime.json"],
+    "cwd": "."
+  },
+  "url": {"runtime": "{data_dir}/runtime.json"},
+  "health": {"type": "runtime", "path": "{data_dir}/runtime.json"},
+  "open": ["tab", "window"],
+  "stop": {"type": "wbkit", "allow_force": false}
+}

@@ -1,0 +1,15 @@
+{
+  "data_dir": "",
+  "node_dir": "",
+  "tool_services_dir": "",
+  "backup_dir": "",
+  "music21_python": "",
+  "twelvetake_python": "",
+  "kimi_cli_backend": "native",
+  "kimi_cli_path": "",
+  "kimi_cli_home": "",
+  "android_sdk": "",
+  "android_jdk": "",
+  "android_avd_home": "",
+  "remote_ssh_host": ""
+}

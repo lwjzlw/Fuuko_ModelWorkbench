@@ -1,0 +1,1 @@
+"""Stable, application-independent contracts."""
