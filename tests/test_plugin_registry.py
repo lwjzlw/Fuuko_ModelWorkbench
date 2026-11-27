@@ -37,7 +37,7 @@ class RegistryTests(unittest.TestCase):
             'run_id':'synthetic','project_id':project['id'],'provider':'fixture','model':'fixture-model','messages':[]})
     def test_catalog_has_fixed_plugins_and_no_module_loading_input(self):
         catalog=work_plugins.catalog(self.data)
-        expected={'document','spreadsheet','git','web','research','deepseek_web','session','preview','vision','skills','dsh','office','office_write','composition','composition_write','composition_live'}
+        expected={'document','spreadsheet','git','web','research','bilibili','deepseek_web','session','preview','vision','skills','dsh','office','office_write','composition','composition_write','composition_live'}
         expected |= set(work_plugins.OPTIONAL_PACK_INFO)
         self.assertEqual({row['id'] for row in catalog['plugins']}, expected)
         self.assertTrue(all(row['enabled'] for row in catalog['plugins']))

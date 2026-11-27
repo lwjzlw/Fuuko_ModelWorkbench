@@ -1474,8 +1474,8 @@ function renderPlugins(){
 function acceptPlugins(data){if(!Array.isArray(data.plugins))throw new Error('插件状态返回无效，请刷新重试。');pluginState.plugins=data.plugins;pluginState.notes=Array.isArray(data.notes)?data.notes:[];}
 async function loadPlugins(){if(pluginState.busy)return;pluginState.busy=true;pluginState.error='';renderPlugins();try{acceptPlugins(await api('/api/plugins'));}catch(error){pluginState.error=error.message||'插件状态读取失败。';}finally{pluginState.busy=false;renderPlugins();}}
 async function setPluginEnabled(id,enabled){if(pluginState.busy)return;pluginState.busy=true;pluginState.pending={id,enabled};pluginState.error='';renderPlugins();try{acceptPlugins(await api('/api/plugins',{id,enabled}));}catch(error){pluginState.error=error.message||'插件设置未保存，请重试。';}finally{pluginState.busy=false;pluginState.pending=null;renderPlugins();}}
-function openPlugins(){renderPlugins();$('pluginsDialog').showModal();loadPlugins();loadExtensions();loadToolServices();}
-$('openPlugins').addEventListener('click',openPlugins);$('refreshPlugins').addEventListener('click',()=>{loadPlugins();loadExtensions();loadToolServices();});
+function openPlugins(){renderPlugins();$('pluginsDialog').showModal();loadPlugins();loadExtensions();loadToolServices();loadBilibiliAuth();}
+$('openPlugins').addEventListener('click',openPlugins);$('refreshPlugins').addEventListener('click',()=>{loadPlugins();loadExtensions();loadToolServices();loadBilibiliAuth();});
 
 const longMemoryState={version:0,noteVersion:0,noteContext:null,noteItem:null,searchTimer:null};
 function longMemoryContext(){return {project_id:state.project?.id||'',provider:state.provider,model:state.model};}
@@ -1583,6 +1583,32 @@ $('saveToolService').addEventListener('click',async()=>{
   catch(error){$('toolServiceStatus').textContent=error.message||'工具服务未保存';}
   finally{button.disabled=false;}
 });
+
+// Bilibili login stays in the local settings UI, outside model tool results.
+const bilibiliLoginState={session:null,timer:null,generation:0,busy:false};
+function showBilibiliStatus(value){$('bilibiliAuthStatus').textContent=value?.status||'登录状态暂不可用';}
+function setBilibiliBusy(busy){bilibiliLoginState.busy=busy;for(const id of ['bilibiliLogin','bilibiliCheck','bilibiliLogout'])$(id).disabled=busy;}
+function clearBilibiliQr(){clearTimeout(bilibiliLoginState.timer);bilibiliLoginState.timer=null;$('bilibiliQrPanel').hidden=true;$('bilibiliQrImage').removeAttribute('src');$('bilibiliCancel').hidden=true;}
+async function loadBilibiliAuth(){if(bilibiliLoginState.session||bilibiliLoginState.busy)return;try{showBilibiliStatus(await api('/api/bilibili-auth'));}catch(error){showBilibiliStatus({status:error.message});}}
+async function cancelBilibiliLogin(){const session=bilibiliLoginState.session;bilibiliLoginState.session=null;bilibiliLoginState.generation++;clearBilibiliQr();setBilibiliBusy(false);if(session){try{showBilibiliStatus(await api('/api/bilibili-auth',{action:'cancel',session_id:session}));}catch(error){showBilibiliStatus({status:error.message});}}}
+async function pollBilibiliLogin(generation){
+  const session=bilibiliLoginState.session;if(!session||generation!==bilibiliLoginState.generation)return;
+  try{const result=await api('/api/bilibili-auth',{action:'poll',session_id:session});if(generation!==bilibiliLoginState.generation)return;showBilibiliStatus(result);
+    if(result.state==='complete'||result.state==='expired'){bilibiliLoginState.session=null;clearBilibiliQr();setBilibiliBusy(false);return;}
+    bilibiliLoginState.timer=setTimeout(()=>pollBilibiliLogin(generation),2500);
+  }catch(error){if(generation!==bilibiliLoginState.generation)return;showBilibiliStatus({status:error.message});bilibiliLoginState.session=null;clearBilibiliQr();setBilibiliBusy(false);try{await api('/api/bilibili-auth',{action:'cancel',session_id:session});}catch{}}
+}
+$('bilibiliLogin').addEventListener('click',async()=>{
+  if(bilibiliLoginState.busy)return;const generation=++bilibiliLoginState.generation;setBilibiliBusy(true);showBilibiliStatus({status:'正在生成二维码…'});
+  try{const result=await api('/api/bilibili-auth',{action:'start'});
+    if(generation!==bilibiliLoginState.generation||!$('pluginsDialog').open){await api('/api/bilibili-auth',{action:'cancel',session_id:result.session_id});return;}
+    if(!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(result.qr_image||'')||!/^[a-f0-9]{32}$/.test(result.session_id||''))throw new Error('二维码响应无效。');
+    bilibiliLoginState.session=result.session_id;$('bilibiliQrImage').src=result.qr_image;$('bilibiliQrPanel').hidden=false;$('bilibiliCancel').hidden=false;showBilibiliStatus(result);bilibiliLoginState.timer=setTimeout(()=>pollBilibiliLogin(generation),2500);
+  }catch(error){if(generation===bilibiliLoginState.generation){showBilibiliStatus({status:error.message});setBilibiliBusy(false);}}
+});
+$('bilibiliCancel').addEventListener('click',cancelBilibiliLogin);
+for(const [id,action] of [['bilibiliCheck','check'],['bilibiliLogout','logout']])$(id).addEventListener('click',async()=>{if(bilibiliLoginState.busy)return;setBilibiliBusy(true);try{showBilibiliStatus(await api('/api/bilibili-auth',{action}));}catch(error){showBilibiliStatus({status:error.message});}finally{setBilibiliBusy(false);}});
+$('pluginsDialog').addEventListener('close',cancelBilibiliLogin);
 
 // CHAT_LINKS_START — 对话关联与跨会话接续（契约：/api/chat/links|link|unlink|continue）。
 const CHAT_CONTINUE_PROMPT='继续上一个对话的工作';

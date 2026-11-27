@@ -427,6 +427,9 @@ def tokenize(query):
     """[(term, weight)]: ASCII words, whole CJK runs and CJK bigrams minus stopwords."""
     text = str(query or '').casefold()[:200]
     terms = {}
+    # Keep mixed short names intact: B站 would otherwise lose both characters.
+    for word in re.findall(r'[a-z0-9]+[\u3400-\u9fff]+', text):
+        terms[word] = 3
     for word in _WORD.findall(text):
         word = word.strip('.-+')
         if len(word) >= 2 or word.isdigit():

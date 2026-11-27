@@ -26,7 +26,7 @@ import foreground
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.6.46'
+VERSION = '0.6.49'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
@@ -2324,6 +2324,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route.path == '/api/tool-services':
                 from ai_platform.tools.services import ToolServiceStore
                 data = ToolServiceStore(local_settings.tool_services_dir(self.app.data_dir)).public_status()
+            elif route.path == '/api/bilibili-auth':
+                import bilibili_auth
+                data = bilibili_auth.public_status(self.app.data_dir)
             elif route.path == '/api/quota':
                 # Cached last results only; probing upstream happens on an explicit refresh.
                 import quota
@@ -2492,6 +2495,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/tool-services':
                 from ai_platform.tools.services import ToolServiceStore
                 data = ToolServiceStore(local_settings.tool_services_dir(self.app.data_dir)).update(body)
+            elif path == '/api/bilibili-auth':
+                import bilibili_auth
+                data = bilibili_auth.action(self.app.data_dir, body)
             elif path == '/api/quota' and body.get('action') == 'collapse':
                 # Page preference only: a folded card is skipped by "refresh all" and shows no errors.
                 import quota

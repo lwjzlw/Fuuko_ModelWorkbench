@@ -172,10 +172,17 @@ def _render(inputs, graph, what, *, extra=()):
     """Run ffmpeg once into a PNG (JPEG if the PNG is too large); return (bytes, mime)."""
     ffmpeg = _tool()
     scratch = Path(tempfile.mkdtemp(prefix='mwb-vision-'))
+    # All public vision inputs are local files. Do not let a downloaded
+    # container/playlist trigger an implicit network fetch inside FFmpeg.
+    local_inputs = []
+    for argument in inputs:
+        if argument == '-i':
+            local_inputs.extend(['-protocol_whitelist', 'file,pipe'])
+        local_inputs.append(argument)
     try:
         for suffix, codec, mime in (('png', [], 'image/png'), ('jpg', ['-q:v', '3'], 'image/jpeg')):
             output = scratch / ('out.' + suffix)
-            command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-y', *inputs]
+            command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-y', *local_inputs]
             if graph:
                 command += ['-filter_complex', graph] if ';' in graph or graph.startswith('[') else ['-vf', graph]
             command += [*extra, '-frames:v', '1', *codec, str(output)]
@@ -213,7 +220,7 @@ def _probe(path):
     done = _run([ffprobe, '-v', 'error', '-of', 'json', '-show_entries',
                  'format=duration,format_name,bit_rate:stream=index,codec_type,codec_name,width,height,'
                  'r_frame_rate,avg_frame_rate,sample_rate,channels,channel_layout,duration,nb_frames',
-                 str(path)], '读取媒体信息')
+                 '-protocol_whitelist', 'file,pipe', str(path)], '读取媒体信息')
     if done.returncode != 0:
         raise ValueError('无法识别的媒体文件' + _err(done))
     try:

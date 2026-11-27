@@ -168,7 +168,7 @@ class SkillLibraryTests(_Fixture):
         with patch.object(skill_library.SkillLibrary, '_scan_root', side_effect=AssertionError('full scan')):
             self.assertIn('web-preview-loop', native.toolbox.directory())
         self.assertEqual({Path(path).parent.name for path in native._skill_library._parsed},
-                         {'code-change-and-test', 'frontend-design', 'web-preview-loop'})
+                         {'code-change-and-test', 'frontend-design', 'web-preview-loop', 'bilibili-video-reading', 'web-video-creation'})
 
     def test_builtin_packs_have_required_sections(self):
         rows = {row['id']: row for row in self.call(self.tools('read'), 'skill_list')['skills']}

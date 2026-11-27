@@ -17,6 +17,8 @@
 
 ### 前端（`static\vendor\` 与 `mobile_remote\web\vendor\`）
 
+B 站扫码使用 `qrcode==8.2`（BSD），纯 Python 组件位于 `vendor/bilibili/qrcode`，许可证原文位于 `vendor/bilibili/qrcode-8.2.dist-info/LICENSE`。只用于本机二维码矩阵生成；无需 Pillow，不调用第三方二维码服务。
+
 | 组件 | 许可 | 许可原文 |
 |---|---|---|
 | KaTeX（含字体） | MIT | `static\vendor\katex\LICENSE` |
@@ -39,3 +41,4 @@
 - **内置终端依赖（`vendor\terminal\`）**：通过 `python start.py --install-deps` 安装 `pywinpty==3.1.2`（MIT；内含 winpty、OpenConsole/ConPTY（Microsoft，MIT）及若干 MIT/Apache-2.0 Rust crate）。
 - **语义检索依赖（`vendor\semantic\`）**：运行 `python src/memory/setup_semantic_memory.py` 安装 `onnxruntime`、`tokenizers`、`numpy` 并下载 `paraphrase-multilingual-MiniLM-L12-v2`（Apache-2.0）。
 - **其他外部工具**：各家 CLI、REAPER、TwelveTake、music21 均需自行安装，并遵守其各自许可。
+- **网页视频运行时**：`scripts/setup_web_video.py` 可在工具服务目录隔离安装固定 `hyperframes@0.9.102`（HyperFrames 代码为 Apache-2.0），运行时及其 npm 依赖不随工作台源码打包。所带 GSAP 使用自己的 [标准许可](https://gsap.com/standard-license)，字体及其他依赖也各有条款；不能以 HyperFrames 的许可替代。工作台的 `web-video-creation` 为原创适配技能，复用已收录的 Anthropic `frontend-design`。

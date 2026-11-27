@@ -171,11 +171,14 @@
 .process-copy{font-size:12px;color:color-mix(in srgb,var(--fg) 45%,var(--bg))}
 .process-copy:hover{color:var(--accent)}
 @media(max-width:760px){.process-details{margin-left:0}}
-.tool-service-settings{display:grid;gap:12px;margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.tool-service-settings,.bilibili-auth-settings{display:grid;gap:12px;margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:8px;min-width:0}
 .tool-service-settings>label{display:block}
 .tool-service-settings #toolServiceKey{display:block;width:100%;box-sizing:border-box;margin-top:6px}
-.tool-service-settings>p{margin:0}
+.tool-service-settings>p,.bilibili-auth-settings>p{margin:0}
 .tool-service-settings>button{justify-self:start}
+.bilibili-auth-settings .dialog-footer{margin-top:0;justify-content:flex-start;flex-wrap:wrap}
+#bilibiliQrPanel{text-align:center}
+#bilibiliQrImage{max-width:100%;height:auto;image-rendering:pixelated;background:#fff}
 
 /* Conversation rail: one tick per user turn, right edge of the message area. */
 .messages-wrap{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
