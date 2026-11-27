@@ -3,7 +3,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const BASE = new URL('./', location.href);
-  const WEB_VERSION = '1.9.0';
+  const WEB_VERSION = '1.9.1';
   let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
   const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
   const PREFIX = 'mw-remote-v1:';
