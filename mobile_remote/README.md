@@ -2,7 +2,7 @@
 
 让手机通过你自己的 HTTPS 服务器查看和操作电脑上的模型工作台：选项目与模型、新建会话、看消息、继续对话、回答提问、运行中补充（可带图）、停止任务、查看文件、查额度。会话仍由电脑上的工作台保存，手机不保存模型密钥。
 
-这一份是发布版：域名、应用 ID、服务器别名都是占位符，用之前先运行 `configure_remote.py` 换成你自己的（见下文）。AI 操作细节见 `skills/workbench-setup/references/mobile-remote.md`。
+这一份随源码提供的是可自建部署的占位模板：域名、应用 ID 和服务器别名均为占位符，部署前先运行 `configure_remote.py` 替换为你的配置（见下文）。如需让 AI 协助搭建或调试，可参考 [`../skills/workbench-setup/references/mobile-remote.md`](../skills/workbench-setup/references/mobile-remote.md)，Android 外壳构建见 [`android/README.md`](android/README.md)。
 
 ## 结构
 

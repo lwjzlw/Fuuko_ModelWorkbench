@@ -1,33 +1,75 @@
 # mw：模型工作台命令行
 
-`mw` 是工作台的终端入口。Claude Code、Codex 或用户都可以用它把任务交给工作台里配置好的模型，对话会出现在侧栏。原生 API 任务沿用工作台的工具、规则和记忆。选外部 CLI 时由该 CLI 管理原生工具和会话，MW 提供项目、访问模式、共享工具及按需选取的笔记。
+`mw` 是模型工作台的命令行客户端，既可以由你自己直接用来做交互式终端对话、收发任务和查看记录，也可以由 Claude Code、Codex 等 AI 助手在任务里通过它调用工作台内置工具或切换模型。通过 `mw` 发起的对话同样会保留在工作台界面的侧栏中。
 
-- 入口：`<程序目录>\mw.cmd`，或 `python <程序目录>\mw.py`。
-- 会话命令经本地后台 HTTP API 运行。`mw tool` 在调用方进程中执行，与工作台使用同一套工具箱、参数校验及插件开关。
-- 需要后台的命令会在后台未运行时无窗口启动，空闲约 3 分钟后自动退出。`--no-start` 可关闭自动启动。
-- 若尚未把工作台目录加入当前用户的 `PATH`，可用 `python <程序目录>\start.py --install-cli` 注册（新开终端生效），或直接运行 `python <程序目录>\mw.py`。
-- 帮助：`mw help` 列出全部命令，`mw help <命令>` 显示某个命令的用法。被程序调用时（标准输入或输出不是终端）直接运行 `mw` 也只显示帮助。某个命令缺参数时（比如 `mw send` 没写消息），会把这个命令的完整帮助输出到 stdout，原因写到 stderr，退出码 2。
-- 后台为代码更新重启时，等待中的 `mw send`/`watch`/交互会话会自动重连新后台（最多等 90 秒），运行中的任务由新后台接着执行，输出不重复。
+- **入口**：工作台根目录下的 `mw.cmd`（或 `python "<程序目录>\mw.py"`）。还没有把工作台加入 `PATH` 时，可以用 `python "<程序目录>\start.py" --install-cli` 注册到当前用户环境变量（新开终端生效）。
+- **后台自动连接**：会话相关命令通过本机后台 HTTP API 通信；后台未运行时会自动在无窗口状态下启动（空闲约 3 分钟后自动退出），传 `--no-start` 可禁止自动启动。后台在代码更新重启期间，等待中的 `mw send`、`mw watch` 与交互会话会自动重连（最多等待 90 秒）并去重续接运行输出。
+- **工具独立执行**：`mw tool` 系列命令直接在当前终端进程里运行，与工作台界面共用同一套工具定义、参数校验和插件开关，不创建新对话，也不额外消耗工作台模型配额（工具自身的联网/第三方服务按对应说明计费）。
+- **帮助信息**：运行 `mw help` 查看命令总表，`mw help <命令>` 查看单个命令用法；当某条命令缺少必需参数（如 `mw send` 没写消息内容）时，会将该命令帮助写到 stdout，原因写到 stderr，并以退出码 `2` 结束。
 
-## 交互式会话（0.6.46）
+## 交互式会话
 
-在终端里直接运行 `mw`（或 `mw chat`）进入连续对话：提示符后输入消息，模型的工具调用、过程说明和答复实时显示，每轮结束给出用时和模型。`-p` 指定项目（默认按当前目录匹配），`--provider`/`-m` 选模型，`--mode` 选任务模式，`-c <对话ID>` 或 `-C` 接着已有对话。
+在终端直接运行 `mw`（或 `mw chat`）进入连续对话，实时显示过程说明、工具调用与最终答复，每轮结束打印耗时与模型名称：
+
+```powershell
+mw                                  # 按当前目录匹配项目并开始交互
+mw -p 我的项目 --provider claude_cli # 指定项目与来源
+mw -C                               # 接着当前项目最近的一条对话继续
+```
+
+交互模式常用参数：`-p` 指定项目（默认匹配当前工作目录），`--provider` / `-m` 指定来源与模型，`--mode` 选任务模式（`full` / `read` / `chat`），`-c <对话ID>` 或 `-C` 接着已有对话。
+
+常用会话内 `/` 命令：
 
 | 命令 | 作用 |
 |---|---|
-| `/new` | 开始新对话（标题取自第一条消息） |
-| `/chats [N]` · `/resume 编号\|ID` | 列出最近对话、接着其中一个 |
+| `/new` | 开启一条新对话（自动用首条消息生成标题） |
+| `/chats [N]` · `/resume 编号\|ID` | 列出最近对话并切回继续 |
 | `/show [N]` | 显示当前对话最后 N 条消息 |
 | `/project` · `/model` · `/models` · `/mode` · `/effort` | 查看或切换项目、模型、模式、推理强度 |
-| `/title 新标题` | 改当前对话标题 |
-| `/cli /命令` | 在 CLI 来源的对话里执行它自己的 `/` 命令（未知的 `/` 命令在 CLI 对话里也会转交） |
-| `/status` · `/clear` · `/exit` | 后台状态、清屏、退出 |
+| `/title 新标题` | 修改当前对话标题 |
+| `/cli /命令` | 向当前 CLI 来源的对话转发 CLI 原生 `/` 命令 |
+| `/status` · `/clear` · `/exit` | 查看后台状态、清屏、退出会话 |
 
-行尾加 `\` 续行，或单独一行 `"""` 开始和结束多行输入；以 `//` 开头可发送以 `/` 开头的消息。模型提问时直接在终端回答。Ctrl+C 停止本轮（再按一次不等待停止完成），在提示符处连按两次 Ctrl+C 或 Ctrl+D 退出。
+输入行尾加 `\` 可继续换行，或单独一行写 `"""` 开始和结束多行内容；要发送以 `/` 开头的普通文本，在前面多加一个 `/`（如 `//todo`）。模型提问时直接在终端输入编号或回答；`Ctrl+C` 停止当前轮次（再按一次直接退出等待），提示符处连续两次 `Ctrl+C` 或按 `Ctrl+D` 退出。
 
-## 从其他 CLI 直接调用工具
+## 常用单次命令
 
-在任务目录内，PowerShell、cmd 和 Git Bash 均可用 `mw tool`。工作台托管任务沿用其项目、数据目录及模式。独立终端默认使用当前目录及 full 工具集，要限制为项目内只读可传 `--mode read`。工具在调用方自身的系统权限下运行。调用不创建聊天，也不消耗工作台模型配额；联网工具自身的计费仍以对应工具说明为准。
+```powershell
+mw status                         # 后台运行状态、版本、当前任务、代码是否需重开生效
+mw models [--provider ID] [--refresh]  # 查看可用来源与模型（* 表示默认，专用模型标为对话不可选）
+mw projects                       # 列出项目 ID、名称与目录
+mw chats [-p 项目]                 # 列出对话（默认按当前目录匹配项目）
+mw show <chat_id> [-n 4] [--tools]
+
+mw send "检查这个仓库的测试为什么失败"                     # 新建对话（默认 full 模式）
+mw send -m <模型ID> --provider <来源ID> --mode read "总结 README"
+mw send -C "接着刚才的做"                                # 发往当前项目最近的对话
+mw send -c <chat_id> -f prompt.txt                       # 从 UTF-8 文件读取提示词（中文长文本推荐）
+Get-Content p.txt -Encoding UTF8 | mw send -             # 加 - 从标准输入读取（PowerShell 5.1 管道注意编码）
+mw send --json --timeout 600 "…"                         # 供脚本或 AI 调用的 JSON Lines 模式
+
+mw send -d "…"                    # 仅发起任务，立即输出 run_id
+mw watch <run_id> -c <chat_id>    # 持续跟踪到当前任务结束
+mw input <run_id> "回答或补充"     # 回答模型提问，或在运行中追加指示
+mw input <run_id> --send-now "立即调整的内容"             # 提前/立即送出补充（需对应 CLI 支持）
+mw input <run_id> --send-now --input-id <补充ID>          # 将已排队的补充立刻送出
+mw cancel <run_id>                # 停止运行中的任务
+mw command -c <chat_id> /help     # 查看或执行该对话对应 CLI 的斜杠命令
+mw api GET "/api/quota"           # 直接调用本机后台 HTTP 接口（禁止 /api/shutdown）
+```
+
+项目参数 `-p` 支持填项目 ID、名称或路径；未指定时，会自动匹配路径包含当前工作目录且最深的项目，否则归入「日常对话」。新对话若只指定 `--provider`，会优先选择该来源仍可用的默认模型或首个对话可用模型。
+
+## 模型提问与运行中补充
+
+- **交互运行**：stdin 为终端且未传 `--json` 时，模型发起 `ask_user` 提问后会直接在命令行提示你输入选择或文本。
+- **非交互 / 脚本运行**：默认遇到提问会输出 `{"type":"waiting","run_id","chat_id","question","options",...}` 并以退出码 `3` 返回（任务仍在后台等待）；调用方用 `mw input <run_id> "回答"` 回复后，再运行 `mw watch <run_id> -c <chat_id> --json` 接着等待。若希望不退出而是等待别处（如桌面界面）回答，传 `--on-ask wait`。
+- **运行中补充说明**：`mw input <run_id> "内容"` 默认交给目标 CLI 按其能力排队或即时调整；支持即时送达的来源还可配合 `--send-now` 使用。提交回执仅表示消息已入队，CLI 确认接收后会返回 `input_ack` 事件（`mw watch` 默认显示补充、问答与确认状态）。
+
+## 在终端调用工作台工具
+
+在项目目录下执行 `mw tool`，可以直接调用工作台的专用工具（如文档/表格分页读取、搜索、Git 等）。默认使用当前目录和 `full` 工具集，传 `--mode read` 可限为项目内只读，均以调用方自身的用户权限运行。
 
 ```powershell
 mw tool search 表格 --json
@@ -37,84 +79,41 @@ mw tool call git_status --json
 '{"path":"data.xlsx","row_start":1,"row_count":20}' | mw tool call table_read --input - --json
 ```
 
-`--input 文件` 读取 UTF-8 JSON 参数，适合 Windows PowerShell 5.1 的中文输入。`--json` 对每次工具操作向 stdout 写一个 JSON 对象。成功调用含 `pack`、`tool` 和 `result`；工具拒绝调用时返回非零退出码。写入受项目规则约束的目录时，按 `rules_unseen` 提示读完对应版本，使用 `--seen-rule 路径 SHA256` 将已读版本传给下一次调用。独立命令没有正在运行的工作台聊天身份；会话元数据沿用其任务内入口。
+在 Windows PowerShell 5.1 中传入中文参数时，建议使用 `--input <UTF-8 JSON 文件>` 以避免命令行或管道编码损失。若目标项目规则目录提示尚有未读规则（`rules_unseen`），按提示阅读对应规则文件后通过 `--seen-rule <路径> <SHA256>` 传入下一次调用即可。
 
-## 在 CLI 聊天里使用 MW 的笔记
+## 在 CLI 聊天里管理 MW 笔记
 
-已有 CLI 聊天可直接执行以下命令。搜索结果包含笔记 ID 和版本，以实际返回值替换示例占位符。
+对已有的外部 CLI 对话，可以直接从终端操作 MW 笔记（详见 [`CLI_GUIDE.md`](CLI_GUIDE.md)）：
 
 ```powershell
-mw command -c <聊天ID> /mw-remember "交付格式 | 报告的第一行写结论。"
+mw command -c <聊天ID> /mw-remember "交付格式 | 报告第一行先写结论。"
 mw command -c <聊天ID> /mw-notes "交付格式"
-mw command -c <聊天ID> /mw-use <笔记ID>@<版本> "按这个格式概括测试结果"
+mw command -c <聊天ID> /mw-use <笔记ID>@<版本> "按这个格式整理输出"
 ```
 
-保存和搜索均在本机完成。手动保存的笔记属于当前项目、来源和精确模型，搜索也可以找到对它可见的共享笔记。只有第三条会启动模型并把选定版本的全文交给该 CLI。笔记进入其原生会话后，后续续接仍可能读到它。桌面聊天框和 CLI 设置的命令页支持同一语法，每条命令单行输入。
+前两条完全在本机执行、不启动模型；只有 `/mw-use` 会把选定版本的笔记全文与任务一起交给该 CLI。
 
-## 输出约定（给 agent 用）
+## 给脚本与 AI 助手的输出约定
 
-| 位置 | 内容 |
+| 流 | 内容 |
 |---|---|
-| stdout | 最终答复；加 `--json` 时是 JSON Lines：先逐行输出事件，最后一行是 `{"type":"final", "status", "run_id", "chat_id", "content", "exit_code"}` |
-| stderr | 人读的进度（工具调用、状态、过程文字）；用 `--json` 或 `-q` 时为空 |
+| `stdout` | 最终答复文本；加 `--json` 后输出 JSON Lines，末尾一行为 `{"type":"final", "status", "run_id", "chat_id", "content", "exit_code"}` |
+| `stderr` | 面向人类阅读的进度与过程信息；启用 `--json` 或 `-q` 时保持静默 |
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 完成 |
-| 1 | 本轮失败或接口报错（`--json` 时输出 `{"type":"error", ...}`） |
-| 2 | 用法错误或缺参数（同时输出该命令的帮助） |
-| 3 | 模型调用了 ask_user，正在等回答（非交互时） |
-| 4 | 后台不可用 |
-| 124 | 到了 `--timeout`；任务还在后台继续跑 |
-| 130 | 已停止 / 被 Ctrl+C 中断 |
+| `0` | 执行成功 |
+| `1` | 任务失败或接口返回错误（`--json` 时含 `{"type":"error", ...}`） |
+| `2` | 用法错误或参数缺失 |
+| `3` | 模型发起提问，正在等待回答（非交互模式下） |
+| `4` | 后台服务不可用 |
+| `124` | 达到 `--timeout` 上限（任务仍在后台继续运行） |
+| `130` | 任务已停止或被 `Ctrl+C` 中断 |
 
-在 Windows PowerShell 5.1 里用 `2>&1` 时，原生命令写到 stderr 的内容会变成错误记录。agent 调用时建议一律加 `--json`。
+在 Windows PowerShell 5.1 中使用 `2>&1` 合并输出流时，写往 stderr 的内容会被当作错误记录；自动化脚本建议直接加上 `--json` 并只解析 stdout。
 
-## 常用命令
+## 使用注意
 
-```powershell
-mw status                         # 后台是否运行、版本、是否有任务、代码是否过期
-mw models                         # 来源和模型，* 为默认
-mw projects                       # 项目 ID、名称、路径
-mw chats [-p 项目]                 # 对话列表；默认按当前目录匹配项目
-mw show <chat_id> [-n 4] [--tools]
-
-mw send "检查这个仓库的测试为什么失败"                     # 新建对话，默认 full 模式
-mw send -m deepseek-flash --provider deepseek --mode read "总结 README"
-mw send -C "接着刚才的做"                                # 发到当前项目最近的对话
-mw send -c <chat_id> -f prompt.txt                       # 从 UTF-8 文件读消息
-Get-Content p.txt | mw send -                            # 写 - 才从标准输入读（PS 5.1 管道可能丢中文，优先 -f）；不写消息则显示帮助
-mw send --json --timeout 600 "…"                         # agent 推荐写法
-
-mw send -d "…"                    # 只启动，立即输出 run_id
-mw watch <run_id> -c <chat_id>    # 接着看，直到结束
-mw input <run_id> "回答或补充"     # 回答 ask_user，或在运行中补充指示
-mw cancel <run_id>
-mw command -c <chat_id> /help     # 列出此聊天的 CLI 命令
-mw command -c <chat_id> /skill <技能名> <要求>
-mw api GET "/api/quota"           # 直接调后台接口（不允许 /api/shutdown）
-```
-
-项目（`-p`）可以写 ID、名称或路径。不写时，取路径包含当前目录的项目里路径最长的那个；都不包含就用「日常对话」项目。来源和模型：命令行指定的优先，其次是对话原来用的，最后是工作台默认模型。新对话只指定 `--provider` 时优先选该来源目录里仍可用的默认模型，再选可用于对话的首项。用 `mw models --provider 来源ID` 查看目录，加 `--refresh` 可重读上游；图片、视频等专用条目标为「对话不可选」。
-
-## 模型提问（ask_user）
-
-- 在终端里交互运行时（stdin 是终端，且没加 `--json`），直接在终端提示你回答，可以输入选项编号。
-- 非交互运行时（agent 调用），输出 `{"type":"waiting","run_id","chat_id","question","options",...}`，以退出码 3 结束。任务仍在后台等待，调用方用 `mw input <run_id> "回答"` 回复，再用 `mw watch <run_id> -c <chat_id> --json` 接着看。
-- `--on-ask wait` 表示不退出，一直等别处（比如界面或另一条 `mw input`）回答。
-
-## 注意
-
-- 任务在后台执行；`run_id` 只在后台本次运行期间有效。后台重启后用 `mw show <chat_id>` 看已保存的内容。
-- 同一对话同一时间只能有一个任务在跑，全局同时运行的任务数也有上限，超出时 `send` 会报错（退出码 1）。
-- 默认模式和界面一样是 full：被调用的模型对项目目录有完全访问权限。只想问答或只读时，加 `--mode chat` 或 `--mode read`。
-- 在工作台里的模型也可以调用 `mw`，这相当于跨模型委派，但这样跑出来的结果不经过 delegate_task 的预算和验收流程。
-
-
-## 运行中补充与 Send now（0.6.43）
-
-`mw input <run_id> "补充内容"` 提交普通补充；agy 在当前原生轮次结束后处理。`mw input <run_id> --send-now "立即调整的内容"` 在 agy 当前任务内发送，不终止正在执行的工具。已经排队的补充可用 `mw input <run_id> --send-now --input-id <补充ID>` 提前发送（一起送出当前等待的补充）。不支持该能力的来源明确报错。
-
-提交回执只说明已入队或正在发送；`input_ack` 才表示 CLI 已确认。`mw watch` 会区分补充、回答及确认，JSON 默认也包含确认事件。提问显示问题与选项，回答留在历史；尚未送达的补充会标明；当前打开的聊天会退回输入框，已切走的聊天可从历史中的未送达回执取回。CLI 公开过程按段保存，可在工作台的「工作过程」中查看；没有原生公开输出的部分不会补造，也不会读取私有推理字段。
-
-agy 使用本机 ACP 接口；有 `project/settings/disable_slash_commands` 专用覆盖时保留原 print 路径和设置，该配置下暂不开放补充/Send now。Kimi 普通补充继续等待当前原生轮次结束，Codex 保持原生 steering，Claude Code 沿用其输入协议。
+- 同一条对话同一时间只能运行一个任务，同时运行的全局任务数也有上限。
+- 命令行发起任务默认使用与桌面一致的 `full` 模式（对所选项目有完全访问权限）；仅提问或只读检查请显式加 `--mode chat` 或 `--mode read`。
+- `run_id` 仅代表该任务在当前后台生命周期内的运行引用；后台重启完成任务移交或结束后，可用 `mw show <chat_id>` 查看已持久化的会话记录。

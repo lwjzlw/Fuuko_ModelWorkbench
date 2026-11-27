@@ -2,7 +2,7 @@
 
 独立的 Android APP（WebView 外壳），需要 Android 8.0 及以上和系统 WebView。它只打开你的服务器上的 `https://<你的域名>/mw/`，第一次在「连接」里填写手机遥控自己的连接口令；会话与执行都在电脑上的工作台里。
 
-发布版里应用 ID 是占位的 `com.example.mwremote`、域名是 `remote.example.invalid`：先运行 `python mobile_remote/configure_remote.py …` 换成你自己的（见上一级 README）。
+仓库中默认的应用 ID 为占位值 `com.example.mwremote`、域名为 `remote.example.invalid`；构建前请先运行 `python mobile_remote/configure_remote.py …` 替换为你的配置（详见[上一级说明](../README.md)）。
 
 ## 构建
 

@@ -24,7 +24,7 @@
 
 ### 改编代码与样本
 
-- `repeat_call_reminder.py`、`todo_list.py` 改编自 DeepSeek DSH（MIT），出处与许可见 `docs\third_party\dsh-guidance`。
+- `src\agent\repeat_call_reminder.py`、`src\agent\todo_list.py` 改编自 DeepSeek DSH（MIT），出处与许可见 `docs\third_party\dsh-guidance`。
 - `skills\dsh-office-*` 与 `docs\third_party\dsh-office` 来自 DeepSeek DSH（MIT）。
 - `skills\frontend-design` 来自 anthropics/skills（Apache-2.0，未修改），许可和来源见该目录的 `LICENSE.txt`、`SOURCE.md`。
 - `dsh_bridge\fixtures` 是固定版本的兼容性样本，其中的上游代码和社区插件样本各自保留许可原文（MIT）。

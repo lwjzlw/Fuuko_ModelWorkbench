@@ -38,6 +38,16 @@ by 风子 (Fuuko)
 
 AI 助手会先只读检查现状，不把密钥写进命令行或配置文件，在放宽权限或部署外部服务前也会先征求你的同意。
 
+## 更多说明
+
+- [接入与使用外部 CLI（Claude Code / Codex / agy / Kimi / DSH）](docs/CLI_GUIDE.md)
+- [`mw` 命令行与交互式对话](docs/MW_CLI.md)
+- [工作地图、工作项与会话整理](docs/ORGANIZATION.md)
+- [作曲与 REAPER 实时编辑（可选）](docs/COMPOSITION.md)
+- [DSH 插件兼容说明（实验性）](docs/DSH_COMPATIBILITY.md)
+- [手机遥控自建部署（可选）](mobile_remote/README.md)
+- [桌面窗口程序](desktop/README.md) · [隔离依赖说明](vendor/README.md)
+
 ## 许可
 
 代码用 [MIT](LICENSE) 协议开源，第三方组件与许可说明见 [NOTICE.md](NOTICE.md)。
