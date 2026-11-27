@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 import dsh_compat  # noqa: E402
 

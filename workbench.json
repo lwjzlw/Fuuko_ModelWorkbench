@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "model",
   "name": "模型工作台",
-  "version": "0.6.45",
+  "version": "0.6.46",
   "requires": {"host_api": 1},
   "description": "多模型对话与自主任务：API 来源和本机 CLI（Claude Code、Codex、agy、Kimi），记忆、工作地图与运行记录。",
   "category": "AI",

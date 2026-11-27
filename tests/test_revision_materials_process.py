@@ -8,12 +8,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import server
 from dev_copy import DevCopies
 
 SCRIPT = r'''import sys,json
 from pathlib import Path
 sys.path.insert(0,ROOT_PATH)
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from delegation_client import call
 from native_tools import NativeTools
 import local_settings

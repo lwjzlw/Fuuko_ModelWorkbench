@@ -10,6 +10,7 @@ with record.open('a', encoding='utf-8') as handle:
                              'effort': request.get('effort', '')}, ensure_ascii=False) + '\n')
 if request.get('effort'):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import mw_paths  # noqa: E402,F401  (module folders under src/)
     import reasoning_effort
     reasoning_effort.record(request['data_dir'], request['provider'], request['model'], request['effort'],
                             {'ok': True, 'usage': {}}, origin='actual_use')

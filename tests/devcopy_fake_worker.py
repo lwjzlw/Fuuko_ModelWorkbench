@@ -9,6 +9,7 @@ import sys
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from native_tools import NativeTools  # noqa: E402
 
 _OUTPUT_LOCK = threading.Lock()

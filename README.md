@@ -11,17 +11,17 @@ by 风子 (Fuuko)
 - **统一调度多个来源**：接任意 Anthropic / OpenAI Chat Completions / Responses 接口，也直接接入本机已登录的各家 CLI，或让 CLI 复用工作台里登记的 API 来源。
 - **带工具在项目里干活**：按项目区分工作目录与只读/问答/完全访问模式，内置文件、PowerShell、Git、网页抓取、文档表格、MCP 扩展等工具。
 - **长期记忆与工作地图**：跨会话记住常驻重点和可检索经验，用按工作内容生长的工作地图把对话、结果和下一步串起来。
-- **可选扩展**：支持接入[风子工作台](https://github.com/lwjzlw/Fuuko_Workbench)作为标签页，支持手机遥控、命令行 `mw`、语义记忆检索和作曲/REAPER 插件。
+- **可选扩展**：支持接入[风子工作台](https://github.com/lwjzlw/Fuuko_Workbench)作为标签页，支持手机遥控、交互式命令行 `mw`、语义记忆检索和作曲/REAPER 插件。
 
 ## 开始使用
 
 环境要求：Windows 10/11 x64、Python 3.11 以上（推荐 3.14 x64），系统自带的 WebView2 Runtime 与 .NET Framework 4.8（Windows 11 默认自带）。
 
-1. 克隆或下载仓库后，在根目录运行：
+1. 从 [GitHub Releases](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases) 下载打包好的压缩包并解压，双击 `desktop\bin\ModelWorkbench.exe` 即可打开；如果直接克隆源码仓库，在根目录运行：
    ```powershell
    python start.py
    ```
-   也可以直接双击 `start.cmd`。源码首次启动会自动编译桌面窗口程序，编译完成后直接打开界面；如果使用已打包好的发行压缩包，也可直接双击 `desktop\bin\ModelWorkbench.exe`。
+   也可以直接双击 `start.cmd`。源码首次启动会自动编译桌面窗口程序，编译完成后直接打开界面。
 2. 打开后在界面里添加一个模型来源（填入 API 地址、模型和密钥），或直接选用电脑里已经登录的 CLI。
 3. 新建一个项目并指向你要工作的目录，就可以开始对话。
 

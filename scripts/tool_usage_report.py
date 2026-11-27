@@ -25,6 +25,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+    import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 CODE = re.compile(r'^[a-z][a-z0-9_]{0,39}$')   # only fixed identifiers, never free text
 

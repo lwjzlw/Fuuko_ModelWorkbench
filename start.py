@@ -52,6 +52,8 @@ def _ensure_root_on_path(root: Path):
     text = str(root)
     if text not in sys.path:
         sys.path.insert(0, text)
+    if (root / 'mw_paths.py').is_file():
+        import mw_paths  # noqa: F401  (module folders under src/, since 0.6.46)
 
 
 def _csc_path() -> Path:
@@ -67,7 +69,7 @@ def _missing_desktop(root: Path) -> list[str]:
 def _office_installed(root: Path) -> bool:
     office_dir = root / 'vendor' / 'office'
     return (
-        (root / 'office_ops.py').is_file()
+        ((root / 'src' / 'plugins' / 'office_ops.py').is_file() or (root / 'office_ops.py').is_file())
         and (office_dir / 'docx').is_dir()
         and (office_dir / 'pptx').is_dir()
         and (office_dir / 'lxml').is_dir()

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 from context_checkpoint import build_checkpoint
 from context_state import unsigned_thinking_allowed, validate_trace

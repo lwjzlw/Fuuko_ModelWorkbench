@@ -199,3 +199,14 @@
   margin: 0 0 4px;
   color: var(--ink);
 }
+
+/* ```svg 代码块：与电脑端同一渲染核心净化重建的矢量图，宽度随消息，最高 520px。 */
+.svg-block .code-header { gap: 10px; }
+.svg-caption { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.svg-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.svg-figure {
+  display: flex; justify-content: center; align-items: center; padding: 12px; overflow: auto; max-height: 548px;
+  background: color-mix(in srgb, var(--ink) 2%, var(--bg));
+}
+.svg-figure > svg { display: block; width: 100%; height: auto; max-width: 100%; max-height: 520px; }
+.svg-figure > svg[width][height] { width: auto; }

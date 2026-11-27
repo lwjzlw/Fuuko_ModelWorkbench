@@ -217,6 +217,7 @@ class Observation:
 def run_mw(workspace, provider, model, data_dir, timeout, *, prompt=None, event_listener=None):
     """Reuse only an already running host; do not call director.connect()."""
     sys.path.insert(0, str(ROOT))
+    import mw_paths  # noqa: E402,F401  (module folders under src/)
     import director
     client = director._session_client(data_dir)
     observation = Observation('mw')

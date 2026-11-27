@@ -1,9 +1,10 @@
-// Desktop renderer core SHA256: f1617d32e21fd2e577696481c20505c21775bf805815079ed952a17dae780288
+// Desktop renderer core SHA256: a621c6c8c4393387012b2b6124079b88efde595539ac89aa5f1d015bcb176346
 (() => {
 'use strict';
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n;};
 const button=(label,unused,action)=>{const b=el('button','',label);b.type='button';b.addEventListener('click',action);return b;};
 const guarded=async fn=>{try{await fn();}catch{/* Manual selection remains available. */}};
+const toast=text=>{const n=document.getElementById('toast');if(!n)return;n.textContent=String(text);n.hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>{n.hidden=true;},2500);};
 async function copyText(text){try{await navigator.clipboard.writeText(String(text));}catch{const t=el('textarea','',String(text));document.body.append(t);t.select();document.execCommand('copy');t.remove();}}
 function fileReference(label,path){const n=el('code','file-reference',label);n.title=path;n.append(el('span','file-path',label===path?'':' ('+path+')'));return n;}
 const FILE_EXTENSIONS=new Set('md txt log py pyw pyi js mjs cjs ts tsx jsx json jsonl html htm css scss yaml yml toml ini cfg conf cs csproj sln ps1 psm1 bat cmd sh csv tsv xlsx xls docx doc pptx pdf png jpg jpeg gif webp svg ico xml sql java go rs c cpp h hpp lock env.example'.split(' '));
@@ -72,7 +73,131 @@ function mdTabs(line){return line.replace(/^[ \t]+/,m=>{let n=0;for(const ch of 
 function mdIndent(line){return /^ */.exec(line)[0].length;}
 function mdItem(line){const m=MD_ITEM.exec(line);return m&&!MD_HR.test(line)?m:null;}
 function mdStarts(lines,i){const line=lines[i],item=mdItem(line);return MD_FENCE.test(line)||MD_MATH_OPEN.test(line)||MD_HEADING.test(line)||MD_HR.test(line)||MD_QUOTE.test(line)||!!(item&&item[4]?.trim())||(line.includes('|')&&!!tableAlign(lines[i+1]));}
-function mdCode(target,codeText,language){const wrapper=el('div','code-block'),header=el('div','code-header'),pre=el('pre'),c=el('code','',codeText);header.append(el('span','',String(language||'').slice(0,30)||'代码'),button('复制','copy',()=>guarded(()=>copyText(codeText))));pre.append(c);wrapper.append(header,pre);target.append(wrapper);}
+function mdCode(target,codeText,language){
+  const lang=String(language||'').slice(0,30);
+  if(lang.toLowerCase()==='svg'){let figure=null;try{figure=svgFigure(codeText);}catch{}if(figure){target.append(figure);return;}}
+  const wrapper=el('div','code-block'),header=el('div','code-header'),pre=el('pre'),c=el('code','',codeText);header.append(el('span','',lang||'代码'),button('复制','copy',()=>guarded(()=>copyText(codeText))));pre.append(c);wrapper.append(header,pre);target.append(wrapper);
+}
+// ```svg fences render as vector figures. DOMParser only builds an inert XML document; the live node is
+// rebuilt child by child from the whitelists below, so scripts, foreignObject/iframe/<style>/<image>,
+// event handlers, outside hrefs and url(...) references never reach the page (nothing runs or loads).
+const SVG_NS='http://www.w3.org/2000/svg',SVG_XLINK_NS='http://www.w3.org/1999/xlink';
+// Limits: source 256 000 chars, 4 000 elements, depth 64, viewBox sides <= 100 000, 520px display height.
+const SVG_MAX_SOURCE=256000,SVG_MAX_NODES=4000,SVG_MAX_DEPTH=64,SVG_MAX_VIEW=100000,SVG_MAX_ATTR=100000,SVG_MAX_HEIGHT=520;
+const SVG_TAG_NAMES=['svg','g','defs','symbol','use','a','title','desc','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','textPath','linearGradient','radialGradient','stop','clipPath','mask','pattern','marker'];
+const SVG_TAGS=new Map(SVG_TAG_NAMES.map(name=>[name.toLowerCase(),name]));
+const SVG_ATTR_NAMES=['d','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry','width','height','points','viewBox','preserveAspectRatio','transform','pathLength','fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dasharray','stroke-dashoffset','stroke-opacity','opacity','color','display','visibility','vector-effect','shape-rendering','paint-order','clip-path','clip-rule','clipPathUnits','mask','maskUnits','maskContentUnits','font-family','font-size','font-weight','font-style','font-variant','font-stretch','font-size-adjust','letter-spacing','word-spacing','text-anchor','dominant-baseline','alignment-baseline','baseline-shift','text-decoration','text-rendering','dx','dy','rotate','textLength','lengthAdjust','startOffset','method','spacing','marker-start','marker-mid','marker-end','markerWidth','markerHeight','markerUnits','refX','refY','orient','gradientUnits','gradientTransform','spreadMethod','fx','fy','fr','offset','stop-color','stop-opacity','patternUnits','patternContentUnits','patternTransform','id','href','xlink:href','style'];
+const SVG_ATTRS=new Map(SVG_ATTR_NAMES.map(name=>[name.toLowerCase(),name]));
+const SVG_STYLE_PROPS=new Set(['fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dasharray','stroke-dashoffset','stroke-opacity','opacity','color','display','visibility','vector-effect','shape-rendering','paint-order','clip-path','clip-rule','mask','font','font-family','font-size','font-weight','font-style','font-variant','letter-spacing','word-spacing','text-anchor','dominant-baseline','alignment-baseline','baseline-shift','text-decoration','text-rendering','transform','transform-origin','stop-color','stop-opacity','marker-start','marker-mid','marker-end']);
+const SVG_URL_REF=/url\(\s*(['"]?)([^'")]*?)\1\s*\)/gi,SVG_BAD_VALUE=/javascript:|vbscript:|data:|https?:|expression\s*\(|@import|behavior:|-moz-binding/i;
+let svgSerial=0;
+function svgId(value){const id=String(value??'').trim();return /^[A-Za-z_][A-Za-z0-9_.:-]{0,100}$/.test(id)?id:'';}
+function svgNumber(value){return String(Number(Number(value).toPrecision(12)));}
+function svgLength(value){const m=/^\s*(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(?:px)?\s*$/i.exec(String(value??''));const n=m?Number(m[1]):0;return Number.isFinite(n)&&n>0&&n<=SVG_MAX_VIEW?n:0;}
+function svgRefs(value,prefix){
+  if(value.length>SVG_MAX_ATTR||/url\s*\(/i.test(value.replace(SVG_URL_REF,'')))return null;
+  let bad=false;
+  const out=value.replace(SVG_URL_REF,(all,quote,ref)=>{const ref2=ref.trim(),id=ref2.startsWith('#')?svgId(ref2.slice(1)):'';if(!id){bad=true;return all;}return 'url('+quote+'#'+prefix+id+quote+')';});
+  return bad?null:out;
+}
+function svgAttrValue(value,prefix){
+  const raw=String(value??'');
+  if(raw.length>SVG_MAX_ATTR)return null;
+  const compact=raw.replace(/[\x00-\x20\x7f]+/g,'');
+  if(SVG_BAD_VALUE.test(compact)||compact.includes('//'))return null;
+  return svgRefs(raw,prefix);
+}
+function svgStyle(out,raw,prefix){
+  for(const part of String(raw??'').split(';')){
+    const at=part.indexOf(':');if(at<1)continue;
+    const prop=part.slice(0,at).trim().toLowerCase(),value=part.slice(at+1).trim();
+    if(!SVG_STYLE_PROPS.has(prop)||!value||value.length>500||/[\\<>@]/.test(value))continue;
+    const compact=value.replace(/[\x00-\x20\x7f]+/g,'');
+    if(SVG_BAD_VALUE.test(compact)||compact.includes('//'))continue;
+    const leftover=value.replace(SVG_URL_REF,'');let bad=false;
+    const clean=value.replace(SVG_URL_REF,(all,quote,ref)=>{const ref2=ref.trim(),id=ref2.startsWith('#')?svgId(ref2.slice(1)):'';if(!id){bad=true;return all;}return 'url('+quote+'#'+prefix+id+quote+')';});
+    if(bad||/url\s*\(/i.test(leftover))continue;
+    try{out.style.setProperty(prop,clean);}catch{}
+  }
+}
+function svgClone(node,prefix,budget,depth,isRoot){
+  if(node.nodeType===3||node.nodeType===4){const text=node.nodeValue||'';return text?document.createTextNode(text):null;}
+  if(node.nodeType!==1)return null;
+  if(depth>SVG_MAX_DEPTH)throw new Error('SVG too deep');
+  if(++budget.nodes>SVG_MAX_NODES)throw new Error('SVG too many nodes');
+  const tag=SVG_TAGS.get(String(node.localName||'').toLowerCase());if(!tag)return null;
+  const out=document.createElementNS(SVG_NS,tag);
+  for(const attr of [...node.attributes]){
+    const name=String(attr.name||'').toLowerCase();
+    if(name.startsWith('on'))continue;
+    if(name==='id'){const id=svgId(attr.value);if(id)out.setAttribute('id',prefix+id);continue;}
+    if(name==='href'||name==='xlink:href'){const m=/^#([A-Za-z_][A-Za-z0-9_.:-]{0,100})$/.exec(String(attr.value||'').trim());if(m){const href='#'+prefix+m[1];out.setAttribute('href',href);out.setAttributeNS(SVG_XLINK_NS,'xlink:href',href);}continue;}
+    if(name==='style'){svgStyle(out,attr.value,prefix);continue;}
+    const canonical=SVG_ATTRS.get(name);if(!canonical)continue;
+    if(name==='viewbox'){const view=isRoot?null:svgViewBoxValue(attr.value);if(view)out.setAttribute(canonical,view);continue;}
+    if(isRoot&&(name==='width'||name==='height'))continue;
+    const value=svgAttrValue(attr.value,prefix);if(value!==null)out.setAttribute(canonical,value);
+  }
+  for(const child of [...node.childNodes]){const clean=svgClone(child,prefix,budget,depth+1,false);if(clean)out.append(clean);}
+  return out;
+}
+function svgViewBoxValue(raw){
+  const text=String(raw??'').trim();if(!text)return null;
+  const nums=text.split(/[\s,]+/).filter(Boolean).map(Number);
+  if(nums.length!==4||nums.some(n=>!Number.isFinite(n)||Math.abs(n)>SVG_MAX_VIEW)||nums[2]<=0||nums[3]<=0)return null;
+  return nums.map(svgNumber).join(' ');
+}
+function svgRootView(root){
+  const view=svgViewBoxValue(root.getAttribute('viewBox')||root.getAttribute('viewbox'));
+  if(view)return view;
+  const w=svgLength(root.getAttribute('width')),h=svgLength(root.getAttribute('height'));
+  return w&&h?'0 0 '+svgNumber(w)+' '+svgNumber(h):null;
+}
+function svgParse(text){
+  if(typeof DOMParser!=='function')return null;
+  const source=String(text??'');
+  if(!source.trim()||source.length>SVG_MAX_SOURCE||/<!DOCTYPE|<!ENTITY|<\?xml-stylesheet/i.test(source))return null;
+  let doc;try{doc=new DOMParser().parseFromString(source,'image/svg+xml');}catch{return null;}
+  const root=doc&&doc.documentElement;
+  if(!root||String(root.localName||'').toLowerCase()!=='svg')return null;
+  if(doc.querySelector&&doc.querySelector('parsererror'))return null;
+  const rootW=svgLength(root.getAttribute('width')),rootH=svgLength(root.getAttribute('height')),view=svgRootView(root);if(!view)return null;
+  const prefix='mwsvg'+(++svgSerial)+'-',budget={nodes:0};
+  let svg;try{svg=svgClone(root,prefix,budget,0,true);}catch{return null;}
+  if(!svg)return null;
+  svg.setAttribute('viewBox',view);svg.setAttribute('focusable','false');
+  // Explicit pixel sizes keep icons small; viewBox-only drawings still use the full message width.
+  if(rootW&&rootH){svg.setAttribute('width',svgNumber(rootW));svg.setAttribute('height',svgNumber(rootH));}
+  return {svg,prefix};
+}
+function svgTitle(svg){const title=[...svg.children].find(node=>node.localName==='title');return title?(title.textContent||'').trim():'';}
+function svgSource(parsed){
+  if(typeof XMLSerializer!=='function')return '';
+  let source='';try{source=new XMLSerializer().serializeToString(parsed.svg);}catch{return '';}
+  return parsed.prefix?source.split(parsed.prefix).join(''):source;
+}
+function svgFileName(title){
+  let base=String(title||'').replace(/[\\/:*?"<>|\u0000-\u001f]+/g,' ').replace(/\s+/g,'-').replace(/^[.\-\s]+|[.\-\s]+$/g,'').slice(0,60).replace(/[.\-\s]+$/,'');
+  if(!base||/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(base))base='vector';
+  return /\.svg$/i.test(base)?base:base+'.svg';
+}
+function svgDownload(parsed,title){
+  const source=svgSource(parsed);if(!source)throw new Error('无法生成 SVG 文件。');
+  const name=svgFileName(title),blob=new Blob(['<?xml version="1.0" encoding="UTF-8"?>\n'+source],{type:'image/svg+xml;charset=utf-8'}),url=URL.createObjectURL(blob),a=el('a');
+  a.href=url;a.download=name;a.hidden=true;document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),2000);toast('已下载 '+name);
+}
+function svgFigure(codeText){
+  const parsed=svgParse(codeText);if(!parsed)return null;
+  const title=svgTitle(parsed.svg),wrapper=el('div','code-block svg-block'),header=el('div','code-header'),actions=el('div','svg-actions'),figure=el('div','svg-figure');
+  header.append(el('span','svg-caption',title?'矢量图 · '+title:'矢量图'),actions);
+  figure.setAttribute('role','img');figure.setAttribute('aria-label','矢量图'+(title?'：'+title:''));
+  figure.style.maxHeight=(SVG_MAX_HEIGHT+28)+'px';
+  figure.append(parsed.svg);
+  actions.append(button('复制 SVG','copy',()=>guarded(()=>{const source=svgSource(parsed);if(!source)throw new Error('无法生成 SVG 源码。');return copyText(source);})),button('下载','file',()=>guarded(()=>svgDownload(parsed,title))));
+  wrapper.append(header,figure);
+  return wrapper;
+}
 // LaTeX math via vendored KaTeX (static/vendor/katex). Untrusted input: trust off, size/expansion capped; parse errors
 // show the source text. KaTeX's own setAttribute('style') on SVG is blocked by CSP, so widths are re-applied via CSSOM.
 const MD_MATH_OPEN=/^ {0,3}(\$\$|\\\[|\\begin\{[a-zA-Z]+\*?\})/,MD_MATH_OPTIONS={throwOnError:true,strict:'ignore',trust:false,maxSize:40,maxExpand:500,output:'htmlAndMathml'};

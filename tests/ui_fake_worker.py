@@ -5,6 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from store import Store
 
 request = json.load(sys.stdin)
@@ -80,6 +81,22 @@ elif prompt == '测试过程':
     emit(type='text', text='\n\n' + second, segment={'seq': 2, 'step': 2, 'final': False, 'sep': True, 'saved': saved['saved']})
     time.sleep(.3)
     emit(type='result', text='过程段测试最终答复。', usage={})
+elif isinstance(prompt, str) and prompt.startswith('测试工作树'):
+    # The run writes the chat's work-node plan the way session_organize does (tests/work_map_sync_ui.test.cjs):
+    # 计划 = reported mid-run as a tool event (native toolbox_call envelope), then keeps running;
+    # 收尾 / 后台 = no event seen, the change only shows once the run ends.
+    store = Store(request['data_dir'])
+    done = {'测试工作树计划': 3, '测试工作树收尾': 1, '测试工作树后台': 2}.get(prompt, 0)
+    total = 3 if prompt == '测试工作树计划' else 4
+    steps = [{'title': '步骤' + str(i + 1), 'status': 'done' if i < done else 'pending'} for i in range(total)]
+    if prompt != '测试工作树计划':
+        time.sleep(2.5 if prompt == '测试工作树后台' else 1.5)
+    store.work_graph.set_plan_for_chat(request['project_id'], request['chat_id'], steps)
+    if prompt == '测试工作树计划':
+        emit(type='tool', name='toolbox_call', arguments={'tool': 'session_organize', 'arguments': {'plan': steps}},
+             call_id='fixture-plan', status='complete', result={'ok': True, 'result': {'changed': ['work_plan']}})
+        time.sleep(3)
+    emit(type='result', text='工作树测试：计划 ' + str(done) + '/' + str(total) + '。', usage={})
 else:
     print(json.dumps({'type': 'status', 'text': '正在运行离线界面测试'}, ensure_ascii=False), flush=True)
     print(json.dumps({'type': 'tool', 'name': 'read_file', 'arguments': {'path': 'synthetic.txt'}, 'call_id': 'fixture-tool-1', 'status': 'running'}, ensure_ascii=False), flush=True)

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import providers
 import runtime_compaction as compact
 import transport
@@ -238,7 +239,7 @@ class RuntimeCompactionTests(unittest.TestCase):
                        'model': 'exact-fixture', 'source_fingerprint': source_fingerprint('fixture', 'exact-fixture'),
                        'model_input': json.dumps({'sources': [{'source_id': 'synthetic', 'text': 'Synthetic public data only.'}]})}
             child_file = fixture.root / 'owned-summary-child.txt'
-            script = ('import json,sys\nfrom pathlib import Path\nimport runtime_compaction as c\n'
+            script = ('import json,sys\nfrom pathlib import Path\nimport mw_paths\nimport runtime_compaction as c\n'
                       'launch=c.subprocess.Popen\n'
                       'def owned(*a,**k):\n'
                       ' p=launch(*a,**k)\n'

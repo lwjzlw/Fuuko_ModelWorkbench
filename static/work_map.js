@@ -9,7 +9,11 @@
 (() => {
 const SVG='http://www.w3.org/2000/svg';
 const LEVELS=[['far',0],['mid',0.55],['near',1.0]];
-const K_MIN=0.15,K_MAX=2.4,CARD_W=300;
+const K_MIN=0.15,K_MAX=8,CARD_W=300;
+// Past this zoom, names, dots and cards keep their on-screen size and only the spacing grows (CSS --s), so zooming
+// into a crowded area separates the names instead of enlarging everything evenly.
+const LABEL_CAP=1.25;
+const capScale=()=>Math.min(1,LABEL_CAP/M.cam.k);
 // Ring geometry (world px): first ring, step between rings, and the minimum arc between neighbours on a ring.
 // Fractal layout (world px): leaf circle, the fan a non-root node's children may use, packing slack,
 // and the shortest branch per depth (root→area is longest so the first split reads clearly).
@@ -28,24 +32,32 @@ const tool=(label,glyph,fn,title)=>{const b=button(label,glyph,fn,'icon-button s
 const maxButton=tool('','window',()=>maximize(!M.maximized),'放大到整个右侧区域');
 const more=el('select','text-input work-more');more.setAttribute('aria-label','更多操作');
 const tabButton=tool('','open',()=>openMapWindow(),'在新标签页单独打开工作地图');
-head.append(heading,filter,tool('','plus',()=>guarded(addNode),'新建工作'),tool('','refresh',()=>guarded(load),'刷新'),tabButton,maxButton,more,tool('','close',()=>M.standalone?window.close():toggle(false),'关闭'));
+head.append(heading,filter,tool('','plus',()=>guarded(()=>addNode(selectedWorkId())),'新建工作（选中节点时默认放在它下面）'),tool('','refresh',()=>guarded(load),'刷新'),tabButton,maxButton,more,tool('','close',()=>M.standalone?window.close():toggle(false),'关闭'));
 // The desktop shell opens local URLs in another workbench window; a browser opens a new tab. The token travels
 // in the fragment only (never sent to the server) and the new page removes it from its address bar at once.
 function openMapWindow(){window.open(mapWindowUrl(),'_blank','noopener');}
 const viewport=el('div','map-viewport');viewport.tabIndex=0;viewport.setAttribute('role','application');
-viewport.setAttribute('aria-label','工作地图：中心是全部工作，向四周生长；颜色点表示状态。拖动空白处平移，滚轮或双指缩放，放大显示名称和进度，点节点查看详情；拖动节点可换位置，拖到另一个节点上就移到它下面');
+viewport.setAttribute('aria-label','工作地图：中心是全部工作，向四周生长；颜色点表示状态。拖动空白处平移，滚轮或双指缩放，放大显示名称和进度，点节点查看详情；拖动节点可换位置，拖到另一个节点上就移到它下面；选中节点后按 Insert 或 N 添加子项，Delete 删除（可撤销）');
 const grid=el('div','map-grid'),world=el('div','map-world'),edgeLayer=document.createElementNS(SVG,'svg');edgeLayer.classList.add('map-edges');
 world.append(edgeLayer);viewport.append(grid,world);
 const inbox=el('section','map-inbox'),zoomBar=el('div','map-zoom'),zoomLabel=el('span','map-zoom-label','');
 zoomBar.append(tool('','',()=>zoomBy(1/1.25),'缩小'),zoomLabel,tool('','',()=>zoomBy(1.25),'放大'),button('适应',null,()=>fit(true),'caption-button'));
 zoomBar.children[0].textContent='−';zoomBar.children[2].textContent='+';
+// One click after changing how nodes hang together: drop hand-placed positions and lay the tree out again.
+const tidyButton=button('整理',null,()=>guarded(tidy),'caption-button map-tidy');
+tidyButton.title='重新整理：清除拖动过的位置，按现在的上下级关系重新排布，并适应视图';
+zoomBar.append(tidyButton);
 const empty=el('div','map-empty');empty.hidden=true;
 // Colour key for the dots (same order of urgency as the inbox).
 const legend=el('div','map-legend');legend.setAttribute('aria-label','状态颜色');
 for(const [cls,text] of [['at-you','等你处理'],['at-review','待验收'],['st-blocked','阻塞'],['st-active','进行中'],['st-open','未开始'],['st-done','已完成']]){
   const item=el('span','map-legend-item '+cls);item.append(el('i'),document.createTextNode(text));legend.append(item);}
 const dropHint=el('div','map-drop-hint');dropHint.hidden=true;dropHint.setAttribute('aria-hidden','true');
-const stage=el('div','map-stage');stage.append(viewport,inbox,zoomBar,legend,empty,dropHint);
+// Connect mode banner (pick a new parent on the map) and the undo bar after deleting.
+const modeBar=el('div','map-mode-bar');modeBar.hidden=true;modeBar.setAttribute('role','status');
+const undoBar=el('div','map-undo');undoBar.hidden=true;undoBar.setAttribute('role','status');
+const band=document.createElementNS(SVG,'path');band.classList.add('map-band');
+const stage=el('div','map-stage');stage.append(viewport,inbox,zoomBar,legend,empty,dropHint,modeBar,undoBar);
 panel.append(head,stage);document.body.append(panel);
 
 const trigger=document.getElementById('openOrganization');
@@ -62,12 +74,14 @@ function fillFilter(){const want=[['','全部项目'],...(state.allProjects||[])
 filter.addEventListener('change',()=>{M.filter=filter.value;guarded(load);});
 function fillMore(){const opts=[['','⋯'],['import-status','从当前项目的 status/work_items.json 导入'],['legacy-editor','旧版工作项编辑器']];
   if(M.data?.legacy)opts.splice(1,0,['import-legacy',`导入旧工作项（${M.data.legacy.workstreams} 条线、${M.data.legacy.items} 个目标）`]);
-  const pinned=(M.data?.nodes||[]).filter(n=>n.pin).length;if(pinned)opts.push(['unpin-all',`拖动过的 ${pinned} 个节点恢复自动位置`]);
+  opts.push(['removed','最近删除的工作…']);
+  const pinned=(M.data?.nodes||[]).filter(n=>n.pin).length;
+  tidyButton.title='重新整理：'+(pinned?'清除拖动过的 '+pinned+' 个位置，':'')+'按现在的上下级关系重新排布，并适应视图';
   const sig=opts.map(o=>o[0]).join('|');if(more._sig!==sig){more._sig=sig;more.replaceChildren(...opts.map(([v,t])=>{const o=el('option','',t);o.value=v;return o;}));}more.value='';}
 more.addEventListener('change',()=>{const v=more.value;more.value='';
   if(v==='legacy-editor')globalThis.MWOrganization?.openOverview();
   else if(v==='import-legacy')act(()=>api('/api/work-graph/import',{}),'已导入');
-  else if(v==='unpin-all')act(()=>api('/api/work-graph/unpin',{}),'已恢复自动布局');
+  else if(v==='removed')guarded(showRemoved);
   else if(v==='import-status'){if(!state.project)return toast('先打开一个项目。');act(()=>api('/api/work-graph/import-status',{project_id:state.project.id}),'已导入');}});
 
 async function load(){
@@ -85,6 +99,8 @@ async function load(){
 }
 function subtreeDone(id){const kids=M.children.get(id)||[];return kids.length>0&&kids.every(k=>k.state==='done'&&(!M.children.has(k.id)||subtreeDone(k.id)));}
 function pathOf(id){const parts=[];let n=M.byId?.get(id);while(n){parts.unshift(n.title);n=M.byId.get(n.parent_id);}return parts;}
+function selectedWorkId(){return M.selected.startsWith('n:')?M.selected.slice(2):'';}
+function countBelow(id){let total=0;const walk=key=>{for(const c of M.children?.get(key)||[]){total++;walk(c.id);}};walk(id);return total;}
 function nodeOptions(exclude=''){const out=[];const walk=(key,depth)=>{for(const n of M.children?.get(key)||[]){if(n.id===exclude)continue;out.push([n.id,'　'.repeat(depth)+n.title]);walk(n.id,depth+1);}};walk('',0);return out;}
 
 // ---------------------------------------------------------------- "等你处理" overlay
@@ -213,38 +229,170 @@ function cardFor(n){
   actions.append(w.state!=='done'?button('验收通过',null,e=>{e.stopPropagation();act(()=>api('/api/work-node/accept',{id:w.id,revision:w.revision}),'已标记为完成');},'secondary-button')
     :button('重新打开',null,e=>{e.stopPropagation();act(()=>api('/api/work-node/reopen',{id:w.id,revision:w.revision}),'已重新打开');},'secondary-button'));
   if(n.children.length){const folded=M.collapsed.has(n.id);actions.append(button(folded?'展开 '+c.total+' 项':'收起下级',null,e=>{e.stopPropagation();if(folded)M.collapsed.delete(n.id);else M.collapsed.add(n.id);render({anchor:n.id});},'secondary-button'));}
-  actions.append(nodeMenu(w));card.append(actions);
+  card.append(actions);
+  // Editing the tree: add below, connect to another parent, delete (undoable); the rest stays in 更多….
+  const edit=el('div','map-actions map-edit');
+  edit.append(button('＋ 子项',null,e=>{e.stopPropagation();guarded(()=>addNode(w.id));},'secondary-button'),
+    button('连接到…',null,e=>{e.stopPropagation();startConnect(w);},'secondary-button'),
+    button('删除',null,e=>{e.stopPropagation();guarded(()=>removeNode(w));},'secondary-button map-danger'),nodeMenu(w));
+  card.append(edit);
   return card;
 }
 function nodeMenu(w){
   const select=el('select','text-input work-move');select.setAttribute('aria-label','更多操作：'+w.title);select.addEventListener('pointerdown',e=>e.stopPropagation());
-  for(const [v,t] of [['','更多…'],['child','添加子项'],['chat','在新会话中继续这项工作'],['rename','改名'],['note','备注'],['move','移动到…'],['merge','合并到…'],...(w.pin?[['unpin','恢复自动位置']]:[]),['archive','归档']]){const o=el('option','',t);o.value=v;select.append(o);}
+  for(const [v,t] of [['','更多…'],['edit','改名和备注…'],['chat','在新会话中继续这项工作'],['merge','合并到…'],...(w.pin?[['unpin','恢复自动位置']]:[])]){const o=el('option','',t);o.value=v;select.append(o);}
   select.addEventListener('change',()=>{const v=select.value;select.value='';if(!v)return;
-    if(v==='child')return guarded(()=>addNode(w.id));
     if(v==='unpin')return act(()=>api('/api/work-node/pin',{id:w.id,clear:true}),'已恢复自动位置');
     if(v==='chat')return guarded(()=>startChat(w));
-    if(v==='rename'){const t=(prompt('新名称',w.title)||'').trim();if(t&&t!==w.title)act(()=>api('/api/work-node/update',{id:w.id,revision:w.revision,title:t}),'已改名');return;}
-    if(v==='note'){const t=prompt('备注（可留空）',w.note||'');if(t!==null)act(()=>api('/api/work-node/update',{id:w.id,revision:w.revision,note:t.trim()}),'已保存备注');return;}
-    if(v==='archive'){if(confirm('归档「'+w.title+'」？它的下级和记录仍保留，可在数据里恢复。'))act(()=>api('/api/work-node/update',{id:w.id,revision:w.revision,archived:true}),'已归档');return;}
-    const choices=nodeOptions(w.id);if(v==='move')choices.unshift(['','（放到最上层）']);
-    pickNode(v==='move'?'移动「'+w.title+'」到':'把「'+w.title+'」合并到',choices).then(target=>{if(target===null)return;
-      if(v==='move')act(()=>api('/api/work-node/move',{id:w.id,revision:w.revision,parent_id:target||null}),'已移动');
-      else if(target)act(()=>api('/api/work-node/merge',{id:w.id,revision:w.revision,into:target}),'已合并');});});
+    if(v==='edit')return guarded(()=>editNode(w));
+    pickNode('把「'+w.title+'」合并到',nodeOptions(w.id),'合并后它的下级、记录和会话都归到目标下面，它自己不再单独显示。')
+      .then(target=>{if(target)act(async()=>{await api('/api/work-node/merge',{id:w.id,revision:w.revision,into:target});suggestTidy();},'已合并');});});
   return select;
 }
 // Small searchable picker (instead of a numbered prompt): resolves to a node id, '' (top level) or null (cancelled).
-function pickNode(title,choices){return new Promise(resolve=>{
+function pickNode(title,choices,hint=''){return new Promise(resolve=>{
   const dialog=el('dialog','app-dialog compact map-picker'),search=el('input','text-input'),list=el('div','map-picker-list');let done=false;
-  search.type='search';search.placeholder='筛选';search.setAttribute('aria-label','筛选工作');
+  search.type='search';search.placeholder='筛选（名称或路径）';search.setAttribute('aria-label','筛选工作');
   const finish=value=>{if(done)return;done=true;dialog.close();dialog.remove();resolve(value);};
-  const paint=()=>{const q=search.value.trim().toLowerCase();list.replaceChildren(...choices.filter(([,t])=>!q||t.toLowerCase().includes(q)).slice(0,80).map(([v,t])=>button(t,null,()=>finish(v),'map-picker-item')));};
-  dialog.append(el('h2','',title),search,list,button('取消',null,()=>finish(null),'secondary-button'));dialog.addEventListener('cancel',e=>{e.preventDefault();finish(null);});
+  const paint=()=>{const q=search.value.trim().toLowerCase();
+    const rows=choices.filter(([v,t])=>!q||t.toLowerCase().includes(q)||(v&&pathOf(v).join(' / ').toLowerCase().includes(q))).slice(0,120);
+    list.replaceChildren(...rows.map(([v,t])=>{const b=button('',null,()=>finish(v),'map-picker-item');b.append(el('span','',q?t.trim():t));
+      const where=q&&v?pathOf(v).slice(0,-1).join(' / '):'';if(where)b.append(el('small','map-picker-path',where));return b;}));
+    if(!rows.length)list.append(el('p','map-hint','没有匹配的工作。'));};
+  const items=()=>[...list.querySelectorAll('.map-picker-item')];
+  dialog.addEventListener('keydown',e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;const all=items();if(!all.length)return;e.preventDefault();
+    const i=all.indexOf(document.activeElement);all[e.key==='ArrowDown'?Math.min(all.length-1,i+1):Math.max(0,i-1)].focus();});
+  search.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();items()[0]?.click();}});
+  dialog.append(el('h2','',title),...(hint?[el('p','field-hint',hint)]:[]),search,list,button('取消',null,()=>finish(null),'secondary-button'));
+  dialog.addEventListener('cancel',e=>{e.preventDefault();finish(null);});
   search.addEventListener('input',paint);paint();document.body.append(dialog);dialog.showModal();search.focus();});}
+// Add / edit work in a small form (name, where it goes, optional note) instead of a bare prompt. A failed save
+// (e.g. the name is taken at that place) keeps the form open with the reason.
+function nodeForm({heading,submit,title='',note='',parentId=null,hint='',save}){return new Promise(resolve=>{
+  const dialog=el('dialog','app-dialog compact map-form'),form=el('form'),head=el('div','dialog-heading'),error=el('p','map-form-error');
+  const name=el('input','text-input'),memo=el('textarea','text-input map-form-note'),ok=el('button','primary-button',submit),cancel=el('button','secondary-button','取消');
+  let parent=parentId,done=false;
+  name.id='mapFormName';name.value=title;name.required=true;name.maxLength=200;name.autocomplete='off';memo.id='mapFormNote';memo.value=note;memo.rows=3;
+  ok.type='submit';cancel.type='button';error.hidden=true;head.append(el('h2','',heading));form.append(head);
+  const label=(text,target)=>{const l=el('label','field-label',text);l.htmlFor=target.id;return l;};
+  form.append(label('名称',name),name);
+  if(parentId!==null){const where=el('button','secondary-button map-form-where');where.type='button';
+    const paint=()=>{where.textContent=parent?pathOf(parent).join(' / '):'全部工作（最上层）';};paint();
+    where.addEventListener('click',()=>pickNode('放在哪项工作下面',[['','全部工作（最上层）'],...nodeOptions()]).then(v=>{if(v!==null){parent=v;paint();}name.focus();}));
+    form.append(el('span','field-label','放在'),where);}
+  form.append(label('备注（可留空）',memo),memo);
+  if(hint)form.append(el('p','field-hint',hint));
+  const footer=el('div','dialog-footer');footer.append(cancel,ok);form.append(error,footer);dialog.append(form);
+  const finish=value=>{if(done)return;done=true;dialog.close();dialog.remove();resolve(value);};
+  cancel.addEventListener('click',()=>finish(null));dialog.addEventListener('cancel',e=>{e.preventDefault();if(!ok.disabled)finish(null);});
+  memo.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();form.requestSubmit();}});
+  form.addEventListener('submit',async e=>{e.preventDefault();const t=name.value.trim();if(!t){name.focus();return;}
+    ok.disabled=cancel.disabled=true;error.hidden=true;
+    try{finish(await save({title:t,note:memo.value.trim(),parent}));}
+    catch(err){error.textContent=String(err?.message||err||'没有保存成功');error.hidden=false;ok.disabled=cancel.disabled=false;name.focus();}});
+  document.body.append(dialog);dialog.showModal();name.focus();name.select();});}
 async function addNode(parentId=''){
-  const where=parentId?'「'+pathOf(parentId).join(' / ')+'」下的新子项':'新的工作（可用“/”一次建多层，如：工作台/界面/按钮整理）';
-  const title=(prompt(where)||'').trim();if(!title)return;
-  const data=parentId?await api('/api/work-node',{parent_id:parentId,title}):await api('/api/work-node',{path:title});
-  toast('已添加');M.collapsed.delete('n:'+parentId);await load();focusNode('n:'+data.node.id);
+  const node=await nodeForm({heading:'新建工作',submit:'添加',parentId:parentId||'',
+    hint:'放在最上层时，名称里可用“/”一次建多层，如：工作台/界面/按钮整理。选中节点后按 Insert 或 N 也能添加。',
+    save:async({title,note,parent})=>{
+      const data=parent?await api('/api/work-node',{parent_id:parent,title}):await api('/api/work-node',{path:title});
+      // The same name at the same place is the existing node: go there, never overwrite its note.
+      const existed=Boolean(M.byId?.has(data.node.id));
+      if(note&&!existed)await api('/api/work-node/update',{id:data.node.id,revision:data.node.revision,note});
+      return {...data.node,existed};}});
+  if(!node)return;
+  toast(node.existed?'「'+node.title+'」已经有了，已定位到它':'已添加「'+node.title+'」');
+  if(node.parent_id)M.collapsed.delete('n:'+node.parent_id);await load();focusNode('n:'+node.id);
+}
+async function editNode(w){
+  const node=await nodeForm({heading:'改名和备注',submit:'保存',title:w.title,note:w.note||'',
+    save:async({title,note})=>{const body={id:w.id,revision:w.revision};if(title!==w.title)body.title=title;if(note!==(w.note||''))body.note=note;
+      return Object.keys(body).length>2?(await api('/api/work-node/update',body)).node:null;}});
+  if(node){toast('已保存');await load();}
+}
+// Delete with an undo bar instead of a confirmation. A node with children asks once: take everything below it along
+// (nothing is left behind as loose fragments), or delete only this one and move its children up a level.
+// 最近删除的工作… (header ⋯) brings older deletions back; records and chats are never deleted.
+async function removeNode(w){
+  const direct=(M.children?.get(w.id)||[]).length,below=countBelow(w.id);
+  let keep=false;
+  if(direct){const choice=await removeChoice(w,below);if(choice===null)return;keep=choice==='lift';}
+  const data=await api('/api/work-node/remove',{id:w.id,revision:w.revision,keep_children:keep});
+  if(M.selected==='n:'+w.id)M.selected='';
+  if(keep)suggestTidy();
+  await load();
+  const what=keep?'已删除「'+w.title+'」，它的 '+direct+' 个下级已上移一层':'已删除「'+w.title+'」'+(below?'和它下面的 '+below+' 项':'');
+  showUndo(what,async()=>{
+    await api('/api/work-node/restore',{id:w.id,revision:data.node.revision,children:data.moved_children||[]});
+    await load();focusNode('n:'+w.id);toast('已恢复「'+w.title+'」');});
+}
+function removeChoice(w,below){return new Promise(resolve=>{
+  const dialog=el('dialog','app-dialog compact map-remove');let done=false;
+  const finish=value=>{if(done)return;done=true;dialog.close();dialog.remove();resolve(value);};
+  const all=button('连同下级一起删除（'+(below+1)+' 项）',null,()=>finish('all'),'primary-button map-remove-all');
+  const lift=button('只删这一项，下级上移一层',null,()=>finish('lift'),'secondary-button');
+  dialog.append(el('h2','','删除「'+w.title+'」'),el('p','field-hint','它下面还有 '+below+' 项。删除后可以撤销，也能在“最近删除的工作”里恢复；记录和会话都不会删除。'),
+    all,lift,button('取消',null,()=>finish(null),'secondary-button'));
+  dialog.addEventListener('cancel',e=>{e.preventDefault();finish(null);});document.body.append(dialog);dialog.showModal();all.focus();});}
+function showUndo(text,undo){
+  clearTimeout(showUndo.timer);
+  undoBar.replaceChildren(el('span','',text),button('撤销',null,()=>{undoBar.hidden=true;clearTimeout(showUndo.timer);guarded(undo);},'caption-button'));
+  undoBar.hidden=false;showUndo.timer=setTimeout(()=>{undoBar.hidden=true;},10000);
+}
+async function showRemoved(){
+  const {nodes}=await api('/api/work-graph/removed');
+  const dialog=el('dialog','app-dialog compact map-picker'),list=el('div','map-picker-list');
+  const close=()=>{dialog.close();dialog.remove();};
+  if(!nodes.length)list.append(el('p','map-hint','最近没有删除的工作。'));
+  for(const n of nodes){const row=el('div','map-removed-row'),info=el('div','map-removed-info');
+    info.append(el('strong','',n.title),el('small','map-picker-path',[n.path.slice(0,-1).join(' / ')||'最上层',n.descendants?'下面 '+n.descendants+' 项':'',ago(n.removed_at)].filter(Boolean).join(' · ')));
+    row.append(info,button('恢复',null,()=>guarded(async()=>{await api('/api/work-node/restore',{id:n.id,revision:n.revision});close();undoBar.hidden=true;toast('已恢复「'+n.title+'」');await load();focusNode('n:'+n.id);}),'secondary-button'));
+    list.append(row);}
+  dialog.append(el('h2','','最近删除的工作'),el('p','field-hint','删除只是收起：下级、记录和会话都还在，恢复后回到原来的位置。'),list,button('关闭',null,close,'secondary-button'));
+  dialog.addEventListener('cancel',e=>{e.preventDefault();close();});document.body.append(dialog);dialog.showModal();
+}
+async function tidy(){
+  tidyButton.classList.remove('suggest');cancelConnect();
+  if((M.data?.nodes||[]).some(n=>n.pin))await api('/api/work-graph/unpin',{});
+  M.selected='';await load();requestAnimationFrame(()=>fit(true));toast('已重新整理');
+}
+function suggestTidy(){tidyButton.classList.add('suggest');}
+// Connect: give a node a new parent by clicking the parent on the map (a line follows the pointer; the centre is the
+// top level), or pick it from the list. Esc or a click on empty space cancels.
+function startConnect(w){
+  cancelConnect();const key='n:'+w.id;
+  M.connect={id:w.id,key,skip:new Set([key,...[...descendantsOf(w.id)].map(id=>'n:'+id)]),target:''};
+  M.selected='';render({anchor:key});viewport.classList.add('connecting');
+  modeBar.replaceChildren(el('span','','给「'+w.title+'」选新的上级：点击地图上的目标节点（中心 = 最上层）'),
+    button('从列表选择…',null,()=>connectFromList(),'caption-button'),button('取消',null,()=>cancelConnect(),'caption-button'));
+  modeBar.hidden=false;edgeLayer.append(band);band.setAttribute('d','');viewport.focus({preventScroll:true});
+}
+function descendantsOf(id){const out=new Set();const walk=key=>{for(const c of M.children?.get(key)||[]){out.add(c.id);walk(c.id);}};walk(id);return out;}
+function cancelConnect(){
+  const c=M.connect;if(!c)return;M.connect=null;M.nodes.get(c.key)?.classList.remove('connecting');
+  if(c.target)M.nodes.get(c.target)?.classList.remove('drop-target');viewport.classList.remove('connecting');modeBar.hidden=true;band.remove();
+}
+function connectHover(e){
+  const c=M.connect;if(!c||!M.layout)return;const target=dropTarget({subtree:[...c.skip]},e);
+  if(target!==c.target){if(c.target)M.nodes.get(c.target)?.classList.remove('drop-target');c.target=target;if(target)M.nodes.get(target)?.classList.add('drop-target');}
+  const from=M.pos.get(c.key);if(!from)return;const r=viewport.getBoundingClientRect();
+  const to=target?M.pos.get(target):{x:(e.clientX-r.left-M.cam.x)/M.cam.k,y:(e.clientY-r.top-M.cam.y)/M.cam.k};
+  band.setAttribute('d',`M${from.x} ${from.y}L${to.x} ${to.y}`);
+}
+async function finishConnect(target){
+  const c=M.connect;if(!c)return;
+  if(target&&c.skip.has(target)){toast('不能连接到它自己或它下面的节点');return;}
+  if(!target||target==='unfiled'){cancelConnect();return;}
+  cancelConnect();const w=M.byId.get(c.id);if(!w)return;
+  const current=w.parent_id&&M.byId.has(w.parent_id)?'n:'+w.parent_id:'root';
+  if(target===current){toast('它已经在「'+titleOf(target)+'」下面');return;}
+  await act(async()=>{await api('/api/work-node/move',{id:w.id,revision:w.revision,parent_id:target==='root'?null:target.slice(2)});suggestTidy();},'已连接到「'+titleOf(target)+'」下面');
+}
+async function connectFromList(){
+  const c=M.connect;if(!c)return;cancelConnect();const w=M.byId.get(c.id);if(!w)return;
+  const target=await pickNode('把「'+w.title+'」连接到',[['','全部工作（最上层）'],...nodeOptions(w.id)]);if(target===null)return;
+  if((w.parent_id&&M.byId.has(w.parent_id)?w.parent_id:'')===target){toast('它已经在那里');return;}
+  await act(async()=>{await api('/api/work-node/move',{id:w.id,revision:w.revision,parent_id:target||null});suggestTidy();},'已连接到「'+(target?titleOf('n:'+target):'最上层')+'」下面');
 }
 async function startChat(w){
   if(M.standalone)return startChatInWindow(w);
@@ -335,17 +483,17 @@ function segmentDistance(a,b){
   return Math.min(d(A,b),d(B,b),d(C,a),d(D,a));
 }
 function labelSegment(n,t,label){
-  const L=label.offsetWidth,H=label.offsetHeight;if(!L||!H)return null;
-  if(label.classList.contains('pill')){const y=t.y+t.r+5+H/2;return {x1:t.x-L/2,y1:y,x2:t.x+L/2,y2:y,h:H};}
-  const ux=Math.cos(n.angle),uy=Math.sin(n.angle),start=t.r+6;
+  const s=capScale(),L=label.offsetWidth*s,H=label.offsetHeight*s;if(!L||!H)return null;
+  if(label.classList.contains('pill')){const y=t.y+(t.r+5)*s+H/2;return {x1:t.x-L/2,y1:y,x2:t.x+L/2,y2:y,h:H};}
+  const ux=Math.cos(n.angle),uy=Math.sin(n.angle),start=(t.r+6)*s;
   if(label.classList.contains('ray'))return {x1:t.x+ux*start,y1:t.y+uy*start,x2:t.x+ux*(start+L),y2:t.y+uy*(start+L),h:H};
   // Inward: along the incoming branch, lifted half a line above it in the text's reading frame.
-  const phi=n.side==='left'?n.angle+Math.PI:n.angle,upx=Math.sin(phi),upy=-Math.cos(phi),lift=H/2+1;
+  const phi=n.side==='left'?n.angle+Math.PI:n.angle,upx=Math.sin(phi),upy=-Math.cos(phi),lift=H/2+s;
   return {x1:t.x-ux*start+upx*lift,y1:t.y-uy*start+upy*lift,x2:t.x-ux*(start+L)+upx*lift,y2:t.y-uy*(start+L)+upy*lift,h:H};
 }
 function cullLabels(){
   if(!M.layout)return;
-  const placed=[],dots=[...M.layout.targets].map(([id,t])=>({id,x:t.x,y:t.y,r:t.r}));
+  const s=capScale(),placed=[],dots=[...M.layout.targets].map(([id,t])=>({id,x:t.x,y:t.y,r:t.r*s}));
   for(const n of [...M.layout.visible].sort((a,b)=>labelPriority(a)-labelPriority(b))){
     const node=M.nodes.get(n.id),label=node?.querySelector('.map-label');if(!label)continue;
     const seg=n.id===M.selected?null:labelSegment(n,M.layout.targets.get(n.id),label);
@@ -365,6 +513,7 @@ function render({fitAfter=false,anchor=''}={}){
   const keep=new Set(visible.map(n=>n.id));
   for(const [id,node] of M.nodes)if(!keep.has(id)){M.nodes.delete(id);M.pos.delete(id);node.classList.add('leaving');setTimeout(()=>node.remove(),220);}
   for(const n of visible)nodeEl(n);
+  if(M.connect)M.nodes.get(M.connect.key)?.classList.add('connecting');
   // Keep the anchor (the node being looked at, else the root) where it is: shift the whole layout, not the camera.
   const pin=[anchor,'root'].find(id=>id&&M.pos.get(id)&&visible.some(v=>v.id===id));
   if(pin){const was=M.pos.get(pin),now=visible.find(v=>v.id===pin),dx=was.x-now.x,dy=was.y-now.y;for(const v of visible){v.x+=dx;v.y+=dy;}}
@@ -412,7 +561,12 @@ function drawEdges(targets){
 }
 
 // ---------------------------------------------------------------- camera: pan, zoom at a point, semantic level
+// While the camera moves the world is one composited layer (smooth); once it rests the layer is dropped so the
+// browser repaints names and lines at the current zoom: sharp at any scale instead of a stretched bitmap.
+let settleTimer=0;
+function markMoving(){world.classList.add('moving');clearTimeout(settleTimer);settleTimer=setTimeout(()=>world.classList.remove('moving'),160);}
 function applyCamera(){
+  markMoving();
   const {x,y,k}=M.cam;world.style.transform=`translate(${x}px,${y}px) scale(${k})`;
   // Far away the dots and area names are counter-scaled (CSS reads --k) so the whole map stays legible.
   world.style.setProperty('--k',String(k));
@@ -478,12 +632,13 @@ function activate(id){
 let drag=null;
 viewport.addEventListener('pointerdown',e=>{if(e.button!==0||e.target.closest('button,select,input,textarea,a'))return;cancelAnimationFrame(M.camAnim);
   const node=e.target.closest('.map-node'),card=Boolean(e.target.closest('.map-card'));
-  drag={x:e.clientX,y:e.clientY,cx:M.cam.x,cy:M.cam.y,moved:false,node,card,grab:node&&!card&&node.dataset.id.startsWith('n:')?node.dataset.id:''};viewport.setPointerCapture(e.pointerId);});
-viewport.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<4)return;
+  drag={x:e.clientX,y:e.clientY,cx:M.cam.x,cy:M.cam.y,moved:false,node,card,grab:node&&!card&&!M.connect&&node.dataset.id.startsWith('n:')?node.dataset.id:''};viewport.setPointerCapture(e.pointerId);});
+viewport.addEventListener('pointermove',e=>{if(M.connect&&!drag?.moved)connectHover(e);if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<4)return;
   if(!drag.moved){drag.moved=true;if(drag.grab)startNodeDrag(drag);if(!drag.subtree)viewport.classList.add('panning');}
   if(drag.subtree)return moveNodeDrag(drag,e);
   M.cam.x=drag.cx+dx;M.cam.y=drag.cy+dy;applyCamera();});
-viewport.addEventListener('pointerup',e=>{if(!drag)return;const d=drag;drag=null;viewport.classList.remove('panning');if(d.subtree)return endNodeDrag(d);if(d.moved||d.card)return;if(d.node)activate(d.node.dataset.id);else deselect();});
+viewport.addEventListener('pointerup',e=>{if(!drag)return;const d=drag;drag=null;viewport.classList.remove('panning');if(d.subtree)return endNodeDrag(d);if(d.moved||d.card)return;
+  if(M.connect)return void guarded(()=>finishConnect(d.node?.dataset.id||M.connect.target||''));if(d.node)activate(d.node.dataset.id);else deselect();});
 viewport.addEventListener('pointercancel',()=>{if(drag?.subtree)cancelNodeDrag(drag);drag=null;viewport.classList.remove('panning');});
 function subtreeOf(id){const n=M.layout?.visible.find(v=>v.id===id),out=[];const walk=x=>{out.push(x.id);for(const c of kids(x))walk(c);};if(n)walk(n);return out;}
 function titleOf(id){return id==='root'?'全部工作（最上层）':M.byId?.get(id.slice(2))?.title||'';}
@@ -495,7 +650,8 @@ function startNodeDrag(d){
 // The nearest other dot under the pointer (screen distance), never the dragged subtree itself.
 function dropTarget(d,e){
   const r=viewport.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top,skip=new Set(d.subtree);let best='',dist=Infinity;
-  for(const [id,t] of M.layout.targets){if(skip.has(id)||id==='unfiled')continue;const s=screenOf(M.pos.get(id)||t),reach=Math.max(16,t.r*Math.max(M.cam.k,0.55)+10),dd=Math.hypot(s.x-px,s.y-py);if(dd<reach&&dd<dist){dist=dd;best=id;}}
+  const k=Math.min(Math.max(M.cam.k,0.55),LABEL_CAP);
+  for(const [id,t] of M.layout.targets){if(skip.has(id)||id==='unfiled')continue;const s=screenOf(M.pos.get(id)||t),reach=Math.max(16,t.r*k+10),dd=Math.hypot(s.x-px,s.y-py);if(dd<reach&&dd<dist){dist=dd;best=id;}}
   return best;
 }
 function moveNodeDrag(d,e){
@@ -511,11 +667,11 @@ function finishNodeDrag(d){for(const id of d.subtree)M.nodes.get(id)?.classList.
 function cancelNodeDrag(d){finishNodeDrag(d);render({anchor:'root'});}
 function endNodeDrag(d){
   finishNodeDrag(d);const w=M.byId?.get(d.grab.slice(2));if(!w)return render({anchor:'root'});
-  if(d.target&&d.target!==d.parent)return act(()=>api('/api/work-node/move',{id:w.id,revision:w.revision,parent_id:d.target==='root'?null:d.target.slice(2)}),'已移到「'+titleOf(d.target)+'」下面');
+  if(d.target&&d.target!==d.parent)return act(async()=>{await api('/api/work-node/move',{id:w.id,revision:w.revision,parent_id:d.target==='root'?null:d.target.slice(2)});suggestTidy();},'已移到「'+titleOf(d.target)+'」下面');
   if(d.target)return render({anchor:'root'});// dropped back on its own parent: nothing changes
   const me=M.pos.get(d.grab),par=M.pos.get(d.parent)||{x:0,y:0},previous=w.pin||null;
   w.pin={dx:Math.round((me.x-par.x)*10)/10,dy:Math.round((me.y-par.y)*10)/10};render({anchor:'root'});
-  guarded(async()=>{try{await api('/api/work-node/pin',{id:w.id,...w.pin});fillMore();}catch(error){w.pin=previous;render({anchor:'root'});throw error;}});
+  guarded(async()=>{try{await api('/api/work-node/pin',{id:w.id,...w.pin});fillMore();suggestTidy();}catch(error){w.pin=previous;render({anchor:'root'});throw error;}});
 }
 viewport.addEventListener('dblclick',e=>{if(!e.target.closest('.map-node'))fit(true);});
 // Vertical wheel zooms; horizontal swipes pan (never page navigation or sideways scrolling of the panel).
@@ -523,8 +679,11 @@ viewport.addEventListener('wheel',e=>{const card=e.target.closest('.map-card');i
   e.preventDefault();cancelAnimationFrame(M.camAnim);const r=viewport.getBoundingClientRect();
   if(Math.abs(e.deltaX)>Math.abs(e.deltaY)&&!e.ctrlKey){M.cam.x-=e.deltaX;applyCamera();return;}
   const f=Math.exp(-e.deltaY*(e.ctrlKey?0.01:0.0016));zoomAt(e.clientX-r.left,e.clientY-r.top,M.cam.k*f);},{passive:false});
-viewport.addEventListener('keydown',e=>{if(e.target!==viewport)return;const step=60;const map={ArrowLeft:[step,0],ArrowRight:[-step,0],ArrowUp:[0,step],ArrowDown:[0,-step]};
+viewport.addEventListener('keydown',e=>{if(e.target!==viewport&&!e.target.classList?.contains('map-node'))return;const step=60;const map={ArrowLeft:[step,0],ArrowRight:[-step,0],ArrowUp:[0,step],ArrowDown:[0,-step]};
   if(map[e.key]){e.preventDefault();M.cam.x+=map[e.key][0];M.cam.y+=map[e.key][1];applyCamera();}else if(e.key==='+'||e.key==='='){e.preventDefault();zoomBy(1.25);}else if(e.key==='-'){e.preventDefault();zoomBy(0.8);}else if(e.key==='0'){e.preventDefault();fit(true);}
+  else if(e.key==='Escape'&&M.connect){e.preventDefault();cancelConnect();}
+  else if((e.key==='Insert'||e.key==='n'||e.key==='N')&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();guarded(()=>addNode(selectedWorkId()));}
+  else if(e.key==='Delete'&&selectedWorkId()){e.preventDefault();const w=M.byId?.get(selectedWorkId());if(w)guarded(()=>removeNode(w));}
   else if(e.key==='Escape'&&drag?.subtree){e.preventDefault();cancelNodeDrag(drag);drag=null;}
   else if(e.key==='Escape'&&M.selected){e.preventDefault();deselect();}});
 viewport.dataset.level=M.level;applyCamera();

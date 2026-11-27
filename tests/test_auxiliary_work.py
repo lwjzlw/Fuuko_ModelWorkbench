@@ -10,6 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import server  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -42,15 +43,21 @@ class AuxiliaryStoreTests(unittest.TestCase):
         self.store.update_project(aux['id'], archived=True)
         self.assertEqual(self.store.auxiliary_project(self.main['id'], '来源对比')['archived'], False)
 
-    def test_recent_list_leaves_auxiliary_chats_to_their_group_but_search_finds_them(self):
+    def test_auxiliary_chats_stay_out_of_recent_search_and_work_items(self):
+        # Like a sub-agent's chats: not in the recent list, not in its search, no work item of their own.
         aux = self.store.auxiliary_project(self.main['id'], '来源对比')
         kept = self.chat(self.main, '正常工作')
         filed = self.chat(aux, '分组对比测试')
         ids = [c['id'] for c in self.store.recent_chats(limit=10)['chats']]
         self.assertIn(kept['id'], ids)
         self.assertNotIn(filed['id'], ids)
-        found = [c['id'] for c in self.store.recent_chats(limit=10, query='分组对比')['chats']]
-        self.assertEqual(found, [filed['id']])
+        self.assertEqual(self.store.recent_chats(limit=10, query='分组对比')['chats'], [])
+        self.store.add_message(kept['id'], 'user', '正常工作的第一条消息', accept_lifecycle=True)
+        self.store.add_message(filed['id'], 'user', '对比测试的第一条消息', accept_lifecycle=True)
+        with self.store._connection() as db:
+            linked = {row[0] for row in db.execute('SELECT chat_id FROM organization_chats')}
+        self.assertIn(kept['id'], linked)
+        self.assertNotIn(filed['id'], linked)
 
     def test_move_within_the_family_only_and_keep_history(self):
         aux = self.store.auxiliary_project(self.main['id'], '来源对比')

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import ai_platform_bridge as bridge
 import worker_guard
 
@@ -38,7 +39,8 @@ class PlatformLoadingTests(unittest.TestCase):
             target = self.vendor / path.relative_to(source)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(path.read_bytes())
-        shutil.copy2(APP / 'ai_platform_bridge.py', self.app / 'ai_platform_bridge.py')
+        (self.app / 'src' / 'app').mkdir(parents=True)
+        shutil.copy2(mw_paths.module_file('ai_platform_bridge'), self.app / 'src' / 'app' / 'ai_platform_bridge.py')
         self.manifest = self.vendor / 'manifest.json'
         self.contract = self.vendor / 'src/ai_platform/contracts/tools.py'
 
@@ -97,7 +99,7 @@ class PlatformLoadingTests(unittest.TestCase):
         result = self.subprocess_check('''
 import sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[1] + '/src/app')
 import ai_platform_bridge
 before = list(sys.path)
 p = ai_platform_bridge.load_platform()
@@ -114,7 +116,7 @@ print('VENDOR_OK')
     def test_preloaded_unknown_package_is_rejected(self):
         result = self.subprocess_check('''
 import sys, types
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[1] + '/src/app')
 import ai_platform_bridge
 sys.modules['ai_platform'] = types.ModuleType('ai_platform')
 try:
@@ -131,7 +133,7 @@ else:
         result = self.subprocess_check('''
 import sys, os, py_compile
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[1] + '/src/app')
 import ai_platform_bridge as b
 source = Path(sys.argv[1]) / 'vendor/ai_platform/src/ai_platform/tools/files.py'
 original = source.read_bytes()
@@ -155,7 +157,7 @@ print('VERIFIED_BYTES_OK')
         result = self.subprocess_check('''
 import sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[1] + '/src/app')
 import ai_platform_bridge as b
 original = b._checked_sources
 def replaced(*args, **kwargs):
@@ -211,11 +213,12 @@ print('CAPTURED_BYTES_OK')
         release = load_module('_b1_release_test', APP / 'release/make_release.py')
         target = Path(self.temp.name) / 'release'
         release.stage_platform(target)
-        shutil.copy2(APP / 'ai_platform_bridge.py', target / 'ai_platform_bridge.py')
+        (target / 'src' / 'app').mkdir(parents=True)
+        shutil.copy2(mw_paths.module_file('ai_platform_bridge'), target / 'src' / 'app' / 'ai_platform_bridge.py')
         self.assertEqual(len(bridge.platform_snapshot(target)), len(bridge.APPROVED_MODULES) + 1 + len(json.loads(self.manifest.read_text())['assets']))
         self.assertEqual(release.scan(target), [])
         result = subprocess.run([sys.executable, '-I', '-B', '-c',
-            'import sys; sys.path.insert(0,sys.argv[1]); import ai_platform_bridge as b; b.load_platform(); '
+            'import sys; sys.path.insert(0,sys.argv[1]+"/src/app"); import ai_platform_bridge as b; b.load_platform(); '
             'from ai_platform.tools.files import FileTools; print("RELEASE_OK")', str(target)],
             capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -7,6 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from context_checkpoint import _completed_receipts, build_checkpoint
 from runtime_compaction import material_for, validate_summary
 from todo_list import TodoList, record_todo_receipt

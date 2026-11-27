@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from cli_process import ProcessRecorder
 from store import Store
 import session_lifecycle

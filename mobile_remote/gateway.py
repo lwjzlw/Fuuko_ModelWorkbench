@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw
 
 VERSION = '1.6.0'
@@ -33,7 +34,7 @@ QUOTA_PARALLEL = 6
 GET_ROUTES = {
     '/api/bootstrap': set(), '/api/ping': set(),
     '/api/chats': {'project_id', 'archived'},
-    '/api/chats/recent': {'limit', 'offset', 'q', 'archived'},
+    '/api/chats/recent': {'limit', 'offset', 'q', 'archived', 'project_id'},
     '/api/chat': {'id'}, '/api/runs/active': set(),
     '/api/run': {'id', 'after'}, '/api/models': {'provider'},
     '/api/quota': set(), '/api/remote/status': set(),

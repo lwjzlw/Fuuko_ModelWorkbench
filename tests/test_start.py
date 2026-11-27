@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import start  # noqa: E402
 
 
@@ -81,8 +82,8 @@ class StartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='mwb-start-empty-') as tmp:
             root = Path(tmp) / 'mw'
             root.mkdir()
-            (root / 'local_settings.py').write_text((ROOT / 'local_settings.py').read_text(encoding='utf-8'), encoding='utf-8')
-            (root / 'ai_platform_bridge.py').write_text((ROOT / 'ai_platform_bridge.py').read_text(encoding='utf-8'), encoding='utf-8')
+            (root / 'local_settings.py').write_text((mw_paths.module_file('local_settings')).read_text(encoding='utf-8'), encoding='utf-8')
+            (root / 'ai_platform_bridge.py').write_text((mw_paths.module_file('ai_platform_bridge')).read_text(encoding='utf-8'), encoding='utf-8')
             (root / 'mw.py').write_text((ROOT / 'mw.py').read_text(encoding='utf-8'), encoding='utf-8')
             # Copy verified ai_platform snapshot so platform check succeeds in isolated root.
             import ai_platform_bridge

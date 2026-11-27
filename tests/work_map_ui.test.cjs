@@ -1,5 +1,6 @@
 // Real browser + server check of the content-based work map: chip, cross-project node, inbox (you / review / file),
-// filing an unfiled record, adding a child, moving with the picker, project filter, starting a chat from a node,
+// filing an unfiled record, adding a child (form), connecting (list and on the map), deleting with undo and restoring,
+// one-click tidy, deep zoom with screen-size names, project filter, starting a chat from a node,
 // no sideways scrolling in the left inbox column, node reuse, narrow layout. Synthetic seeded data only.
 const env=require('./browser_env.cjs'),{chromium}=env.loadPlaywright();
 const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process'),assert=require('assert');
@@ -43,16 +44,25 @@ async function main(){
   await page.locator('.map-inbox-row.file select.work-move').selectOption(seed.nodes['桌宠/人格设定']);
   await page.waitForFunction(()=>!document.querySelector('.map-inbox-row.file'));
   let graph=await api('/api/work-graph');assert.equal(graph.unfiled_total,0);
-  // Add a child under 工作台 from its own menu (zoomed in so the card shows its actions; the name prompt is answered).
+  // Add a child under 工作台 from the card's own button: a form (name, place, note), not a browser prompt.
   await page.evaluate(id=>MWWorkMap.focus(id),seed.nodes['工作台']);await page.locator(`#workPanel .map-node.selected[data-id="n:${seed.nodes['工作台']}"]`).waitFor();await delay(500);
-  answers.push('拖拽排序');await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['工作台']}"] select[aria-label^="更多操作"]`).selectOption('child');
-  await page.waitForFunction(()=>[...(MWWorkMap.state.byId?.values()||[])].some(n=>n.title==='拖拽排序'));
+  await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['工作台']}"] .map-card`).getByRole('button',{name:'＋ 子项'}).click();
+  await page.locator('dialog.map-form').waitFor();
+  assert.equal((await page.locator('dialog.map-form .map-form-where').innerText()).trim(),'工作台','the form starts under the selected node');
+  await page.locator('#mapFormName').fill('名'.repeat(120));await page.locator('dialog.map-form').getByRole('button',{name:'添加'}).click();
+  await page.locator('dialog.map-form .map-form-error:not([hidden])').waitFor();// rejected name: the form stays open with the reason
+  await page.locator('#mapFormName').fill('拖拽排序');await page.locator('#mapFormNote').fill('试一下拖拽');
+  await page.locator('dialog.map-form').getByRole('button',{name:'添加'}).click();
+  await page.waitForFunction(()=>!document.querySelector('dialog.map-form')&&[...(MWWorkMap.state.byId?.values()||[])].some(n=>n.title==='拖拽排序'));
   const added={node:{id:await page.evaluate(()=>[...MWWorkMap.state.byId.values()].find(n=>n.title==='拖拽排序').id)}};
-  assert.equal((await api('/api/work-node?id='+added.node.id)).node.path.join('/'),'工作台/拖拽排序');
-  // Move it to the top level with the searchable picker.
+  const created=(await api('/api/work-node?id='+added.node.id)).node;
+  assert.equal(created.path.join('/'),'工作台/拖拽排序');assert.equal(created.note,'试一下拖拽');
+  // Connect it to the top level: 连接到… → 从列表选择… (searchable picker).
   await page.locator(`#workPanel .map-node.selected[data-id="n:${added.node.id}"]`).waitFor();await delay(500);
-  await page.locator(`#workPanel .map-node[data-id="n:${added.node.id}"] select[aria-label^="更多操作"]`).selectOption('move');
-  await page.locator('.map-picker').waitFor();await page.locator('.map-picker-item',{hasText:'（放到最上层）'}).click();
+  await page.locator(`#workPanel .map-node[data-id="n:${added.node.id}"] .map-card`).getByRole('button',{name:'连接到…'}).click();
+  await page.locator('.map-mode-bar:not([hidden])').waitFor();assert(await page.locator('.map-viewport.connecting').count(),'connect mode marks the map');
+  await page.locator('.map-mode-bar').getByRole('button',{name:'从列表选择…'}).click();
+  await page.locator('.map-picker').waitFor();await page.locator('.map-picker-item',{hasText:'全部工作（最上层）'}).click();
   await page.waitForFunction(async id=>{const r=await fetch('/api/work-node?id='+id,{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});const j=await r.json();return j.node&&j.node.parent_id===null;},added.node.id);
   // Accept the reviewed node from the inbox.
   await page.locator('.map-inbox-row.review').getByRole('button',{name:'验收通过'}).click();
@@ -89,6 +99,54 @@ async function main(){
   await dragTo(dragId,await centerOf(pet));
   await page.waitForFunction(async([id,parent])=>{const r=await fetch('/api/work-node?id='+id,{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});const j=await r.json();return j.node&&j.node.parent_id===parent;},[added.node.id,pet.slice(2)]);
   assert.equal(await pinOf(added.node.id),null,'moving under another node clears the pinned position');
+  assert(await page.locator('.map-tidy.suggest').count(),'after changing the structure the tidy button suggests itself');
+  // Connect by clicking on the map: the line follows the pointer, a click on the centre makes it top level again.
+  await page.evaluate(()=>{MWWorkMap.deselect();MWWorkMap.fit();});await delay(600);
+  await page.evaluate(id=>MWWorkMap.focus(id),added.node.id);await page.locator(`#workPanel .map-node.selected[data-id="${dragId}"]`).waitFor();await delay(500);
+  await page.locator(`#workPanel .map-node[data-id="${dragId}"] .map-card`).getByRole('button',{name:'连接到…'}).click();
+  await page.evaluate(()=>MWWorkMap.fit());await delay(500);// connect mode survives moving the camera
+  const rootAt=await centerOf('root');await page.mouse.move(rootAt.x+30,rootAt.y+30);await page.mouse.move(rootAt.x,rootAt.y,{steps:4});
+  assert((await page.locator('#workPanel .map-band').getAttribute('d')||'').startsWith('M'),'a line follows the pointer');
+  await page.mouse.click(rootAt.x,rootAt.y);
+  await page.waitForFunction(async id=>{const r=await fetch('/api/work-node?id='+id,{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});const j=await r.json();return j.node&&j.node.parent_id===null;},added.node.id);
+  assert(await page.locator('.map-mode-bar[hidden]').count(),'connect mode ends after connecting');
+  // Delete without a confirmation dialog, then undo; delete again and bring it back from 最近删除的工作….
+  await delay(500);await page.evaluate(id=>MWWorkMap.focus(id),added.node.id);await page.locator(`#workPanel .map-node.selected[data-id="${dragId}"]`).waitFor();await delay(500);
+  await page.locator(`#workPanel .map-node[data-id="${dragId}"] .map-card`).getByRole('button',{name:'删除'}).click();
+  await page.locator('.map-undo:not([hidden])').waitFor();await page.waitForFunction(id=>!MWWorkMap.state.byId.has(id),added.node.id);
+  await page.locator('.map-undo').getByRole('button',{name:'撤销'}).click();
+  await page.waitForFunction(id=>MWWorkMap.state.byId.has(id),added.node.id);
+  await page.locator(`#workPanel .map-node.selected:not(.leaving)[data-id="${dragId}"]`).waitFor();await delay(400);
+  await page.keyboard.press('Delete');await page.waitForFunction(id=>!MWWorkMap.state.byId.has(id),added.node.id);
+  await page.locator('#workPanel select.work-more').selectOption('removed');await page.locator('.map-removed-row',{hasText:'拖拽排序'}).waitFor();
+  await page.locator('.map-removed-row',{hasText:'拖拽排序'}).getByRole('button',{name:'恢复'}).click();
+  await page.waitForFunction(id=>MWWorkMap.state.byId.has(id),added.node.id);
+  // Tidy: hand-placed positions are cleared and the whole tree is laid out again.
+  await page.evaluate(()=>{MWWorkMap.deselect();MWWorkMap.fit();});await delay(600);
+  const spot=await page.evaluate(id=>{const M=MWWorkMap.state,r=document.querySelector('#workPanel .map-viewport').getBoundingClientRect(),me=M.pos.get(id);
+    const scr=p=>({x:p.x*M.cam.k+M.cam.x+r.left,y:p.y*M.cam.k+M.cam.y+r.top}),from=scr(me),dots=[...M.pos].filter(([k])=>k!==id).map(([,p])=>scr(p));
+    for(const radius of [90,130,170])for(let i=0;i<16;i++){const a=i*Math.PI/8,x=from.x+radius*Math.cos(a),y=from.y+radius*Math.sin(a);
+      if(x<r.left+40||x>r.right-40||y<r.top+40||y>r.bottom-40)continue;if(dots.every(d=>Math.hypot(d.x-x,d.y-y)>60))return {x,y};}return null;},dragId);
+  await dragTo(dragId,spot);await page.waitForFunction(async id=>{const r=await fetch('/api/work-graph',{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});return Boolean((await r.json()).nodes.find(n=>n.id===id)?.pin);},added.node.id);
+  await page.locator('.map-zoom').getByRole('button',{name:'整理'}).click();
+  await page.waitForFunction(async()=>{const r=await fetch('/api/work-graph',{headers:{'X-Workbench-Token':sessionStorage.getItem('workbench-token')}});return (await r.json()).nodes.every(n=>!n.pin);});
+  assert.equal(await page.locator('.map-tidy.suggest').count(),0,'tidying clears the suggestion');
+  // Keyboard: N opens the add form (Esc closes it).
+  await page.locator('#workPanel .map-viewport').focus();await page.keyboard.press('n');await page.locator('dialog.map-form').waitFor();
+  await page.keyboard.press('Escape');await page.waitForFunction(()=>!document.querySelector('dialog.map-form'));
+  // Deep zoom: up to 800%; names keep their on-screen size (only the spacing grows) and, once the camera rests,
+  // the world is no longer a composited bitmap layer (text is repainted sharp at the current scale).
+  await delay(400);
+  const fontAt=async k=>{await page.evaluate(k=>MWWorkMap.zoom(k),k);await delay(450);return page.evaluate(()=>{
+    const label=document.querySelector('#workPanel .map-node.root .map-label');// a pill: not rotated, so its box height is its line height
+    const world=document.querySelector('#workPanel .map-world');
+    return {k:MWWorkMap.state.cam.k,h:label?label.getBoundingClientRect().height:0,willChange:getComputedStyle(world).willChange,moving:world.classList.contains('moving')};});};
+  const z2=await fontAt(2),z6=await fontAt(6),z9=await fontAt(9);
+  assert.equal(z9.k,8,'zoom stops at 800%');
+  assert(z2.h>0&&Math.abs(z6.h-z2.h)<2,'names keep their screen size when zooming in: '+JSON.stringify([z2,z6]));
+  assert(!z6.moving&&z6.willChange==='auto','at rest the world is repainted, not a stretched layer: '+JSON.stringify(z6));
+  await page.screenshot({path:path.join(output,'map-zoomed.png')});
+  await page.evaluate(()=>MWWorkMap.fit());await delay(400);
   // Start a new chat from a node: chat created in the open project, linked to the node, composer prefilled.
   await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['桌宠/人格设定']}"]`).click();await delay(700);
   await page.locator(`#workPanel .map-node[data-id="n:${seed.nodes['桌宠/人格设定']}"] select[aria-label^="更多操作"]`).selectOption('chat');
@@ -114,6 +172,24 @@ async function main(){
   await newChatPage.waitForFunction(()=>document.querySelector('#promptInput')?.value.startsWith('继续推进「工作台 / 界面 / 工作地图」'));
   const newChatId=await newChatPage.evaluate(()=>state.chat.id);assert.equal((await api('/api/work-node/for-chat?chat_id='+newChatId)).node.id,mapNode);
   await newChatPage.close();await mapPage.screenshot({path:path.join(output,'map-tab.png')});await mapPage.close();
+  // Deleting a node with children asks once: everything below it goes too, or only this one (children move up a level).
+  const petId=pet.slice(2),persona=seed.nodes['桌宠/人格设定'];
+  const parentOf=id=>page.evaluate(id=>MWWorkMap.state.byId.get(id)?.parent_id,id);
+  await page.evaluate(()=>MWWorkMap.open());await page.evaluate(id=>MWWorkMap.focus(id),petId);
+  await page.locator(`#workPanel .map-node.selected:not(.leaving)[data-id="${pet}"]`).waitFor();await delay(500);
+  await page.locator(`#workPanel .map-node[data-id="${pet}"] .map-card`).getByRole('button',{name:'删除'}).click();
+  await page.locator('dialog.map-remove').waitFor();await page.locator('dialog.map-remove').getByRole('button',{name:'只删这一项，下级上移一层'}).click();
+  await page.waitForFunction(([pet,persona])=>!MWWorkMap.state.byId.has(pet)&&MWWorkMap.state.byId.get(persona)?.parent_id===null,[petId,persona]);
+  await page.locator('.map-undo').getByRole('button',{name:'撤销'}).click();
+  await page.waitForFunction(([pet,persona])=>MWWorkMap.state.byId.get(persona)?.parent_id===pet,[petId,persona]);
+  await page.evaluate(id=>MWWorkMap.focus(id),petId);await page.locator(`#workPanel .map-node.selected:not(.leaving)[data-id="${pet}"]`).waitFor();await delay(500);
+  await page.keyboard.press('Delete');await page.locator('dialog.map-remove').waitFor();
+  await page.locator('dialog.map-remove').getByRole('button',{name:/连同下级一起删除/}).click();
+  await page.waitForFunction(([pet,persona])=>!MWWorkMap.state.byId.has(pet)&&!MWWorkMap.state.byId.has(persona),[petId,persona]);
+  assert.equal(await page.evaluate(()=>[...MWWorkMap.state.byId.values()].filter(n=>n.title==='人格设定').length),0,'no loose fragments after deleting with the subtree');
+  await page.locator('.map-undo').getByRole('button',{name:'撤销'}).click();
+  await page.waitForFunction(([pet,persona])=>MWWorkMap.state.byId.get(persona)?.parent_id===pet,[petId,persona]);
+  assert.equal(await parentOf(persona),petId);
   // Narrow window: full-width panel, no horizontal overflow.
   await page.evaluate(()=>MWWorkMap.open());await page.setViewportSize({width:390,height:820});await delay(400);
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));

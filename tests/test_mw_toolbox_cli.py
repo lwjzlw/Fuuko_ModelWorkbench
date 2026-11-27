@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw_toolbox
 
 
@@ -80,7 +81,7 @@ class StandaloneToolboxTests(unittest.TestCase):
     def test_hosted_modes_bind_workspace_and_restrict_reads_including_parameter_files(self):
         request = {'data_dir': str(self.data), 'workspace': str(self.workspace), 'mode': 'full'}
         context = mw_toolbox.context_value(request, {'full_mode':'plan'})
-        denied = self.invoke('describe','wechat_export',context=context,success=False)
+        denied = self.invoke('describe','web_read',context=context,success=False)
         self.assertEqual(denied['code'], 'toolbox_unknown')
         self.invoke('list','--mode','full',context=context,success=False)
         self.invoke('list','--workspace',str(self.root),context=context,success=False)

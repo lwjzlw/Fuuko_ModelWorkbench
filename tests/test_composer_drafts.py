@@ -10,6 +10,7 @@ import unittest
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 sys.path.insert(0, str(APP / 'vendor'))
 import server
 from store import Store

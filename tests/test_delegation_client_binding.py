@@ -10,6 +10,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import delegation_client as client
 from native_tools import ToolError
 

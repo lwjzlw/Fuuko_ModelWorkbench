@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import native_tools
 import server
 import work_plugins
@@ -23,7 +24,7 @@ from store import Store
 
 class RegistryTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='registry-synthetic-',dir=ROOT/'work')
+        self.temp=tempfile.TemporaryDirectory(prefix='registry-synthetic-')
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.data=self.root/'data';self.data.mkdir()
         self.project=self.root/'project';self.project.mkdir()
@@ -36,7 +37,9 @@ class RegistryTests(unittest.TestCase):
             'run_id':'synthetic','project_id':project['id'],'provider':'fixture','model':'fixture-model','messages':[]})
     def test_catalog_has_fixed_plugins_and_no_module_loading_input(self):
         catalog=work_plugins.catalog(self.data)
-        self.assertEqual({row['id'] for row in catalog['plugins']},{'document','spreadsheet','git','web','research','deepseek_web','session','preview','vision','skills','dsh','office','office_write','composition','composition_write','composition_live','wechat'})
+        expected={'document','spreadsheet','git','web','research','deepseek_web','session','preview','vision','skills','dsh','office','office_write','composition','composition_write','composition_live'}
+        expected |= set(work_plugins.OPTIONAL_PACK_INFO)
+        self.assertEqual({row['id'] for row in catalog['plugins']}, expected)
         self.assertTrue(all(row['enabled'] for row in catalog['plugins']))
         self.assertTrue(all('module' not in row for row in catalog['plugins']))
         for identity in ('../plugin','os','__import__'):
@@ -121,7 +124,7 @@ class RegistryTests(unittest.TestCase):
 
 class RegistryHTTPTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='registry-http-',dir=ROOT/'work')
+        self.temp=tempfile.TemporaryDirectory(prefix='registry-http-')
         self.root=Path(self.temp.name)
         self.app=server.Workbench(self.root/'data')
         self.httpd=ThreadingHTTPServer(('127.0.0.1',0),server.Handler)

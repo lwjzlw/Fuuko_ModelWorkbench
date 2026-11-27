@@ -16,6 +16,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from activity_metrics import clean_event as clean_activity, summarize as activity_summary
 from request_timeline import clean_event as clean_request
 from request_performance import NUMERIC_FIELDS

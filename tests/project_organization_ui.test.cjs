@@ -17,32 +17,33 @@ async function main(){
   browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:960}});page.on('pageerror',e=>errors.push(e.message));
   await page.goto(base+'/#token='+session.token);await page.locator('.project-tree-select').filter({hasText:'主项目'}).waitFor();
-  assert.equal(await page.locator('.auxiliary-project').count(),0,'auxiliary branches start folded');
-  assert.equal(await page.locator('.auxiliary-toggle').count(),0,'collapsed owner hides the auxiliary entry');
+  // 辅助工作 stay out of the sidebar like a sub-agent's chats: no group under the owner, nothing in search.
+  assert.equal(await page.locator('.auxiliary-project,.auxiliary-toggle,.auxiliary-group').count(),0,'no 辅助工作 in the tree');
   await page.locator('.project-tree-select').filter({hasText:'主项目'}).click();await page.waitForFunction(id=>state.project?.id===id&&state.projectChats.has(id),main.id);
-  await page.locator('.auxiliary-toggle').click();assert.equal(await page.locator('.auxiliary-project').count(),1);
-  assert((await page.locator('.auxiliary-path').innerText()).includes('review-20261103'));
-  await page.locator('.auxiliary-project .project-tree-select').click();await page.locator('.project-branch .chat-name').filter({hasText:'保留的评审对话'}).waitFor();
-  await page.locator('.project-branch .chat-name').filter({hasText:'保留的评审对话'}).click();await page.waitForFunction(()=>document.querySelector('#chatTitle').textContent==='保留的评审对话');assert.equal(await page.locator('#chatTitle').innerText(),'保留的评审对话');
-  await page.locator('.auxiliary-toggle').click();assert.equal(await page.locator('.auxiliary-project').count(),0,'selected child group can still fold');
-  await page.screenshot({path:path.join(output,'projects-grouped-folded.png')});
-  await page.locator('#historySearch').fill('review-20261103');await page.locator('.auxiliary-project').waitFor();
-  await page.locator('#historySearch').fill('');await env.menuClick(page,'#organizeProjects');
+  assert.equal(await page.locator('.auxiliary-project,.auxiliary-toggle,.auxiliary-group').count(),0,'expanding the owner shows no 辅助工作');
+  await page.locator('#historySearch').fill('review-20261103');await delay(500);
+  assert.equal(await page.locator('.auxiliary-project').count(),0,'search does not surface 辅助工作');
+  await page.locator('#historySearch').fill('保留的评审对话');await delay(700);
+  assert.equal(await page.locator('#chatList .chat-name',{hasText:'保留的评审对话'}).count(),0,'nor their chats');
+  await page.locator('#historySearch').fill('');
+  // The way in: the owner's ⋯ menu lists its 辅助工作 and opens their chats.
+  const ownerBranch=page.locator('.project-branch').filter({has:page.locator(':scope > .project-tree-heading .project-tree-select',{hasText:'主项目'})});
+  await ownerBranch.locator(':scope > .project-tree-heading .project-more').click();
+  await page.locator('.chat-menu-popover').getByRole('button',{name:'辅助工作（1）'}).click();
+  await page.locator('.auxiliary-dialog .auxiliary-chat').first().waitFor();
+  assert((await page.locator('.auxiliary-dialog').innerText()).includes('review-20261103'),'the list says where it lives');
+  await page.screenshot({path:path.join(output,'projects-auxiliary.png')});
+  await page.locator('.auxiliary-dialog .auxiliary-chat',{hasText:'保留的评审对话'}).click();
+  await page.waitForFunction(()=>document.querySelector('#chatTitle').textContent==='保留的评审对话');
+  assert.equal(await page.locator('.auxiliary-project,.auxiliary-group').count(),0,'opening one leaves the tree as it was');
+  // Reload with it open: the chat comes back although nothing in the tree points to it.
+  await page.reload();await page.waitForFunction(id=>state.chat?.id===id,chat.id);
+  assert.equal(await page.locator('.auxiliary-project').count(),0);
+  await env.menuClick(page,'#organizeProjects');
   const owner=page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:'主项目'})});
   await owner.getByRole('button',{name:'归档',exact:true}).click();await owner.getByRole('button',{name:'恢复',exact:true}).waitFor();
-  await page.locator('[data-close-dialog="projectOrganizerDialog"]').click();await page.locator('#historySearch').fill('review-20261103');
-  await page.locator('.auxiliary-project').waitFor();assert.equal(await page.locator('.auxiliary-project .project-tree-select').count(),1,'children remain reachable when parent archived');
-  // Reload with only the auxiliary project selected: no loadChat call can open its group for us.
-  await page.locator('#historySearch').fill('');await page.locator('#newChat').click();
-  await page.waitForFunction(id=>state.project?.id===id&&state.chat===null,aux.id);
-  assert.equal(await page.evaluate(()=>localStorage.getItem('model-workbench-chat')),null);
-  await page.reload();await page.waitForFunction(id=>state.project?.id===id&&state.chat===null,aux.id);
-  await page.locator('.auxiliary-project .project-tree-select').waitFor();
-  assert.equal(await page.locator('#historySearch').inputValue(),'');
-  assert.equal(await page.locator('.auxiliary-toggle').getAttribute('aria-expanded'),'true','restore opens the visible unassigned group when the parent is archived');
-  assert.equal(await page.locator('.auxiliary-project.selected .project-tree-select').count(),1,'restored current project is visible without a selected chat');
-  await page.locator('.project-branch .chat-name').filter({hasText:'保留的评审对话'}).click();await page.waitForFunction(()=>state.chat?.title==='保留的评审对话');
-  await env.menuClick(page,'#organizeProjects');await owner.getByRole('button',{name:'恢复',exact:true}).click();await owner.getByRole('button',{name:'归档',exact:true}).waitFor();
+  assert.equal(await page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:'claude'})}).count(),1,'the organizer still lists it when its owner is archived');
+  await owner.getByRole('button',{name:'恢复',exact:true}).click();await owner.getByRole('button',{name:'归档',exact:true}).waitFor();
   const review=page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:'claude'})});await review.getByRole('button',{name:'设置',exact:true}).click();
   await page.locator('#projectKind').selectOption('regular');await page.locator('#projectRenameForm').getByRole('button',{name:'保存',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('#projectRenameDialog').open);
   assert.equal((await api('/api/bootstrap')).projects.find(p=>p.id===aux.id).parent_project_id,null);

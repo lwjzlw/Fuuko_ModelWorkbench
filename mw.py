@@ -16,6 +16,8 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,10 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
+import mw_paths  # noqa: E402,F401  (module folders under src/)
+if __name__ == '__main__':
+    # mw_interactive imports this module as "mw": share one module object (and its exception classes).
+    sys.modules.setdefault('mw', sys.modules[__name__])
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_WAITING, EXIT_BACKEND = 0, 1, 2, 3, 4
 EXIT_TIMEOUT, EXIT_CANCELLED = 124, 130
@@ -72,6 +78,10 @@ class Client:
         self.ping = None
         self._bootstrap = None
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        # A restart for a code update replaces the backend (new port and token) while runs continue
+        # in the new one; requests wait for it instead of failing. 0 turns this off.
+        self.reconnect_seconds = 90
+        self.reconnects = 0
 
     def _read_session(self):
         try:
@@ -142,14 +152,48 @@ class Client:
                          creationflags=flags)
 
     def get(self, path, query=None, timeout=30):
-        self.connect()
         if query:
             path += '?' + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-        return self._raw(self.session, 'GET', path, timeout=timeout)
+        return self._call('GET', path, timeout=timeout)
 
     def post(self, path, body, timeout=120):
+        return self._call('POST', path, body=body, timeout=timeout)
+
+    def _call(self, method, path, body=None, timeout=30):
         self.connect()
-        return self._raw(self.session, 'POST', path, body=body, timeout=timeout)
+        waiting_since = None
+        while True:
+            try:
+                return self._raw(self.session, method, path, body=body, timeout=timeout)
+            except ApiError as error:
+                # A new backend on the same port rejects the old token: pick up its session file once.
+                if error.status not in (401, 403) or waiting_since is not None or not self._rejoin():
+                    raise
+                waiting_since = time.monotonic()
+            except OSError as error:
+                reason = getattr(error, 'reason', error)
+                # GETs are repeatable; anything else only when the connection was refused (nothing was sent).
+                if not self.reconnect_seconds or (method != 'GET' and not isinstance(reason, ConnectionRefusedError)):
+                    raise
+                if waiting_since is None:
+                    waiting_since = time.monotonic()
+                    self.log('与工作台后台的连接中断（可能正在更新重启），正在等待重新连接…')
+                elif time.monotonic() - waiting_since > self.reconnect_seconds:
+                    raise CliError(f'工作台后台在 {self.reconnect_seconds} 秒内没有恢复连接。', EXIT_BACKEND) from None
+                time.sleep(1)
+                self._rejoin()
+
+    def _rejoin(self):
+        """Switch to the backend named in session.json now; True when it answers."""
+        session, ping = self._probe()
+        if not ping or not session:
+            return False
+        changed = session != self.session
+        self.session, self.ping, self._bootstrap = session, ping, None
+        if changed:
+            self.reconnects += 1
+            self.log('已重新连接工作台后台' + (f'（版本 {ping.get("version")}）' if ping.get('version') else '') + '。')
+        return True
 
     def bootstrap(self):
         if self._bootstrap is None:
@@ -178,7 +222,7 @@ class Output:
 
 
 def _setup_streams():
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             # Pipes get UTF-8 (agents decode UTF-8); real consoles keep their own writer.
             if stream.isatty():
@@ -294,6 +338,11 @@ class RunWatcher:
         self.streamed = False
         self.inputs = {}
         self.tool_details = {}
+        # After a backend restart the adopted run's event list is rebuilt from the worker journal and read
+        # again from the start: as many copies of an event as were already handled are skipped (counted, so
+        # two identical stream chunks in a row are never mistaken for one replayed chunk).
+        self.seen = Counter()
+        self.replay_remaining = None
 
     # -- event rendering
     def handle(self, event):
@@ -407,21 +456,62 @@ class RunWatcher:
             self.out.info(f'用 mw input {self.run_id} "回答" 回复，再用 mw watch {self.run_id}'
                           + (f' --chat {self.chat_id}' if self.chat_id else '') + ' 接着看。')
 
+    def _fresh(self, event):
+        key = {k: v for k, v in event.items() if k != 'seq'}
+        digest = hashlib.sha1(json.dumps(key, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()
+        if self.replay_remaining is not None and self.replay_remaining[digest] > 0:
+            self.replay_remaining[digest] -= 1
+            return False
+        self.seen[digest] += 1
+        return True
+
+    def idle(self, seconds):
+        """Called between polls that brought no events (the interactive view shows a spinner)."""
+
+    def _poll(self):
+        before = self.client.reconnects
+        data = self.client.get('/api/run', {'id': self.run_id, 'after': self.after})
+        if self.client.reconnects != before and self.after:
+            # Another backend now owns the run: its event list starts over.
+            self.after = 0
+            # Freeze the replay allowance here: newly received chunks must not add to it.
+            self.replay_remaining = self.seen.copy()
+            data = self.client.get('/api/run', {'id': self.run_id, 'after': 0})
+        return data
+
+    def _saved_outcome(self):
+        """After a restart the run is unknown to the new backend: report what the chat saved."""
+        chat = self.client.get('/api/chat', {'id': self.chat_id}).get('chat') or {}
+        last = next((m for m in reversed(chat.get('messages') or []) if m.get('role') == 'assistant'), None)
+        status = (last or {}).get('status')
+        return {'complete': 'complete', 'cancelled': 'cancelled'}.get(status, 'error' if status != 'pending' else 'running')
+
     # -- main loop
     def run(self):
         deadline = time.monotonic() + self.timeout if self.timeout else None
         delay = .3
         status = 'running'
+        quiet_since = time.monotonic()
         while True:
             try:
-                data = self.client.get('/api/run', {'id': self.run_id, 'after': self.after})
+                data = self._poll()
             except ApiError as error:
+                if self.client.reconnects and self.chat_id and error.status == 400:
+                    status = self._saved_outcome()
+                    if status != 'running':
+                        self.out.info('· 工作台后台已重启，这一轮没有被新后台接管；以下是已保存的内容。')
+                        break
                 hint = f'；用 mw show {self.chat_id} 查看已保存内容' if self.chat_id else ''
                 raise CliError(str(error) + hint) from None
             events = data.get('events') or []
             for event in events:
-                self.handle(event)
+                if self._fresh(event):
+                    self.handle(event)
             self.after = data.get('next', self.after)
+            if events:
+                quiet_since = time.monotonic()
+            else:
+                self.idle(time.monotonic() - quiet_since)
             status = data.get('status', 'running')
             if status != 'running':
                 break
@@ -744,6 +834,19 @@ def cmd_tool(client, out, args):
     return EXIT_ERROR if result.get('isError') or result.get('timed_out') or result.get('exit_code') else EXIT_OK
 
 
+def cmd_chat(client, out, args):
+    import mw_interactive
+    return mw_interactive.run(client, out, args)
+
+
+def interactive_terminal():
+    """A person at a console (not an agent or a pipe): plain `mw` opens the interactive session."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('MW_NO_INTERACTIVE') != '1'
+    except (AttributeError, ValueError):
+        return False
+
+
 def cmd_api(client, out, args):
     path = args.path if args.path.startswith('/') else '/' + args.path
     if not path.startswith('/api/'):
@@ -794,14 +897,23 @@ def build_parser():
     common = _common(False)
     parser = HelpOnError(prog='mw', parents=[_common()], description=(
         '模型工作台命令行。进度写 stderr，结果写 stdout。退出码：0 完成，1 失败，2 用法错误，'
-        '3 等待回答，4 后台不可用，124 超时，130 已停止。不带参数或参数不全时显示帮助；'
-        'mw help <命令> 查看某个命令的用法。'))
+        '3 等待回答，4 后台不可用，124 超时，130 已停止。在终端里不带参数运行进入交互式会话（同 mw chat），'
+        '被程序调用或参数不全时显示帮助；mw help <命令> 查看某个命令的用法。'))
     sub = parser.add_subparsers(dest='command', metavar='命令')
 
     def add(name, func, helptext, aliases=()):
         p = sub.add_parser(name, parents=[common], help=helptext, description=helptext, aliases=list(aliases))
         p.set_defaults(func=func, _parser=p)
         return p
+
+    p = add('chat', cmd_chat, '交互式会话：像常见 AI CLI 一样连续对话、/ 命令切换对话和模型（终端里直接运行 mw 也会进入）',
+            aliases=['i'])
+    p.add_argument('-p', '--project', help='项目 ID、名称或路径；默认按当前目录匹配')
+    p.add_argument('--provider')
+    p.add_argument('-m', '--model')
+    p.add_argument('--mode', choices=['chat', 'read', 'full'], help='任务模式，默认跟工作台一致（full）')
+    p.add_argument('-c', '--chat', dest='chat_id', help='接着这个对话')
+    p.add_argument('-C', '--continue', dest='continue_', action='store_true', help='接着项目里最近的对话')
 
     p = add('status', cmd_status, '后台是否运行、版本、是否有任务在跑')
     p.add_argument('--start', action='store_true', help='没运行就启动')
@@ -917,8 +1029,11 @@ def main(argv=None):
         target.print_help()
         return EXIT_OK
     if not getattr(args, 'func', None):
-        parser.print_help()
-        return EXIT_OK
+        if interactive_terminal() and not args.json:
+            args = parser.parse_args([*(sys.argv[1:] if argv is None else argv), 'chat'])
+        else:
+            parser.print_help()
+            return EXIT_OK
     out = Output(as_json=args.json, quiet=args.quiet)
     data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
     client = Client(data_dir, autostart=not args.no_start, log=out.info)

@@ -11,6 +11,7 @@ import unittest
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import memory_settings
 import server
 

@@ -3,7 +3,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const BASE = new URL('./', location.href);
-  const WEB_VERSION = '1.8.0';
+  const WEB_VERSION = '1.9.0';
   let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
   const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
   const PREFIX = 'mw-remote-v1:';
@@ -205,24 +205,44 @@
     $('reconnect').disabled = !state.token || state.syncVisual;
     fitPrompt();
   }
-  // 辅助工作（模型自己发起的测试、对比等）挂在所属项目下面，不与主项目并列；最近会话列表里也不出现。
+  // 辅助工作（模型自己发起的测试、对比等）像子代理的对话一样不出现在会话列表、搜索和新建会话里；
+  // 项目筛选菜单最后留一个「辅助工作…」入口，以防万一要翻看。
+  const AUX_PICK = '__auxiliary__';
+  const isAuxiliary = id => !!id && (state.bootstrap?.projects || []).some(p => p.id === id && p.kind === 'auxiliary');
   function projectCaption(project) {
     if (project?.kind !== 'auxiliary') return project?.name || project?.id || '';
     const owner = state.bootstrap?.projects?.find(p => p.id === project.parent_project_id);
     return (owner ? (owner.name || owner.id) + ' · ' : '') + '辅助 · ' + (project.name || project.id);
   }
-  function projectOptions(select) {
-    const entries = (state.bootstrap?.projects || []).filter(p => !p.archived), main = entries.filter(p => p.kind !== 'auxiliary'), ids = new Set(main.map(p => p.id));
-    for (const project of main) {
-      select.add(new Option(project.name || project.id, project.id));
-      for (const aux of entries.filter(p => p.kind === 'auxiliary' && p.parent_project_id === project.id)) select.add(new Option('\u3000└ 辅助 · ' + (aux.name || aux.id), aux.id));
-    }
-    for (const aux of entries.filter(p => p.kind === 'auxiliary' && !ids.has(p.parent_project_id))) select.add(new Option('辅助 · ' + (aux.name || aux.id), aux.id));
+  function projectOptions(select, { auxiliaryEntry = false } = {}) {
+    const entries = (state.bootstrap?.projects || []).filter(p => !p.archived);
+    for (const project of entries.filter(p => p.kind !== 'auxiliary')) select.add(new Option(project.name || project.id, project.id));
+    const auxiliary = entries.filter(p => p.kind === 'auxiliary');
+    if (!auxiliaryEntry || !auxiliary.length) return;
+    const current = auxiliary.find(p => p.id === state.project);
+    if (current) select.add(new Option(projectCaption(current), current.id));
+    select.add(new Option('辅助工作…', AUX_PICK));
   }
   function renderProjects() {
     const filter = $('projectFilter'); filter.replaceChildren(new Option('全部项目', ''));
-    projectOptions(filter);
+    projectOptions(filter, { auxiliaryEntry: true });
     filter.value = state.project;
+  }
+  function chooseProject(id) { state.project = id; state.limit = 40; state.generation++; renderProjects(); sync(); }
+  function pickAuxiliary() {
+    const auxiliary = (state.bootstrap?.projects || []).filter(p => !p.archived && p.kind === 'auxiliary');
+    const dialog = element('dialog', 'aux-dialog'), list = element('div', 'aux-list');
+    for (const project of auxiliary) {
+      const item = element('button', 'aux-item'); item.type = 'button';
+      const owner = state.bootstrap?.projects?.find(p => p.id === project.parent_project_id);
+      item.append(element('strong', '', project.name || project.id), element('span', '', owner ? '属于 ' + (owner.name || owner.id) : '未指定主项目'));
+      item.addEventListener('click', () => { dialog.close(); chooseProject(project.id); });
+      list.append(item);
+    }
+    const close = element('button', 'secondary', '取消'); close.type = 'button'; close.addEventListener('click', () => dialog.close());
+    dialog.append(element('h2', '', '辅助工作'), element('p', 'hint', '模型自己发起的测试、对比和探测对话，平时不出现在会话列表里。'), list, close);
+    dialog.addEventListener('close', () => { popLayer('dialog'); dialog.remove(); renderProjects(); });
+    document.body.append(dialog); dialog.showModal(); pushLayer('dialog');
   }
   function activeFor(id) { return state.active.find(r => r.id === id || r.chat_id === id); }
   function chatRow(chat) {
@@ -236,15 +256,21 @@
     if (projectName) meta.append(element('span', 'project-tag', projectName));
     if (chat.model) meta.append(element('span', '', chat.model));
     if (meta.childNodes.length) button.append(meta);
+    if (chat.match && state.query) {
+      const line = element('span', 'match'), text = String(chat.match.excerpt || ''), at = text.toLocaleLowerCase().indexOf(state.query.toLocaleLowerCase());
+      line.append(element('b', '', chat.match.role === 'user' ? '你：' : 'MW：'));
+      if (at < 0) line.append(text); else line.append(text.slice(0, at), element('mark', '', text.slice(at, at + state.query.length)), text.slice(at + state.query.length));
+      button.append(line);
+    }
     const draft = (state.drafts[chat.id] || '').trim();
     if (draft && chat.id !== state.selected) { const line = element('span', 'draft'); line.append(element('b', '', '草稿 '), document.createTextNode(draft.replace(/\s+/g, ' ').slice(0, 80))); button.append(line); }
     button.setAttribute('aria-label', [chat.title || '新对话', active ? (active.waiting ? '等你回答' : '正在执行') : '', projectName, draft ? '有草稿' : ''].filter(Boolean).join('，'));
-    button.addEventListener('click', () => chooseChat(chat.id));
+    button.addEventListener('click', () => { state.reveal = chat.match && state.query ? { chat: chat.id, message: chat.match.message_id } : null; chooseChat(chat.id); });
     return button;
   }
   function renderList() {
     const list = $('chatList'); list.replaceChildren();
-    const rows = state.project && state.query ? state.chats.filter(c => (c.title || '').toLocaleLowerCase().includes(state.query.toLocaleLowerCase())) : state.chats;
+    const rows = state.project && state.query && isAuxiliary(state.project) ? state.chats.filter(c => (c.title || '').toLocaleLowerCase().includes(state.query.toLocaleLowerCase())) : state.chats;
     // 执行中/等回答的会话置顶，其余按日期分组。
     const running = rows.filter(c => activeFor(c.id)), rest = rows.filter(c => !activeFor(c.id));
     if (running.length) { list.append(element('p', 'chat-group-label', '进行中')); for (const chat of running) list.append(chatRow(chat)); }
@@ -260,7 +286,7 @@
       else if (state.connected) list.append(emptyBlock('暂无会话，点右上角新建。', '点击顶部「新会话」在电脑项目里发起对话。', 'chat'));
       else list.append(emptyBlock('暂无缓存，连接后同步会话。', '检查电脑连接桥运行状态后点击右上角同步。', 'sync'));
     }
-    $('moreChats').hidden = state.project || state.next == null;
+    $('moreChats').hidden = !usesRecentListing() || state.next == null;
     const waiting = state.active.filter(r => r.waiting).length;
     document.title = (waiting ? '(' + waiting + ') ' : '') + 'MW 遥控';
   }
@@ -301,7 +327,9 @@
       if (live && !hasPending) { const article = element('article', 'message assistant'), content = element('div', 'message-content'); if (window.MWMarkdown?.render) window.MWMarkdown.render(content, live); else content.textContent = live; article.append(element('div', 'message-header', 'MW · 正在执行'), content); fragment.append(article); }
       const changedChat = !state.rendered.startsWith(JSON.stringify([chat?.id]).slice(0, -1));
       area.replaceChildren(fragment); state.rendered = signature;
-      if (state.view === 'settings') area.scrollTop = state.messageScroll;
+      const hit = state.reveal?.chat === chat?.id && state.view !== 'settings' ? [...area.querySelectorAll('.message')].find(n => n.dataset.messageId === state.reveal.message) : null;
+      if (hit) { state.reveal = null; hit.scrollIntoView({ block: 'center' }); hit.classList.add('search-hit'); setTimeout(() => hit.classList.remove('search-hit'), 2600); state.newContent = false; }
+      else if (state.view === 'settings') area.scrollTop = state.messageScroll;
       else if (forceScroll || nearEnd) { area.scrollTop = area.scrollHeight; state.newContent = false; stickToEnd(); }
       else { area.scrollTop = previousTop; if (!changedChat) state.newContent = true; }
       updateJump(); renderRail();
@@ -407,12 +435,14 @@
     clearTimeout(state.timer);
     if (visible() && state.token) state.timer = setTimeout(() => sync(), isRunning() ? 1500 : 5000);
   }
+  function usesRecentListing() { return !state.project || Boolean(state.query && !isAuxiliary(state.project)); }
   async function loadListing() {
-    if (state.project) return api('api/chats?' + new URLSearchParams({ project_id: state.project, archived: String(state.archived) }));
+    if (!usesRecentListing()) return api('api/chats?' + new URLSearchParams({ project_id: state.project, archived: String(state.archived) }));
+    // 搜索同时查标题和会话内容；由后台先筛选项目再分页，其他项目不会挤掉本项目的较早命中。
     const pages = [];
-    for (let offset = 0; offset < state.limit; offset += 100) pages.push(api('api/chats/recent?' + new URLSearchParams({ limit: String(Math.min(100, state.limit - offset)), offset: String(offset), q: state.query, archived: String(state.archived) })));
-    const results = await Promise.all(pages);
-    return { chats: results.flatMap(page => page.chats || []), next_offset: results.at(-1)?.next_offset };
+    for (let offset = 0; offset < state.limit; offset += 100) pages.push(api('api/chats/recent?' + new URLSearchParams({ limit: String(Math.min(100, state.limit - offset)), offset: String(offset), q: state.query, archived: String(state.archived), ...(state.project ? { project_id: state.project } : {}) })));
+    const results = await Promise.all(pages), chats = results.flatMap(page => page.chats || []);
+    return { chats, next_offset: results.at(-1)?.next_offset };
   }
   // 前台同步时比较活动任务：别的会话完成或开始等你回答时给轻提示，点一下直接打开。
   function announceRuns() {
@@ -493,12 +523,37 @@
       if (state.again && visible() && state.token) { state.again = false; state.againVisual = false; queueMicrotask(() => sync(false, { visual: nextVisual })); } else schedule();
     }
   }
-  // Android 返回键走 WebView 历史：每打开一层（会话、设置、对话框）压一条记录，返回时逐层关闭。
-  let skipPop = 0; const afterPop = [];
+  // 返回手势逐层关闭（对话框、文件预览、设置、会话 → 列表），到列表才退出：
+  // APP 1.3.4 起由原生返回键调用 window.mwBack()；浏览器和旧版 APP 走网页历史，每打开一层压一条记录。
+  // Chromium 后退时会跳过没有用户手势时压入的记录（启动时恢复的会话、通知打开的会话），所以这类记录等下一次点按再压。
+  let skipPop = 0, deferredLayer = ''; const afterPop = [];
   const narrow = () => matchMedia('(max-width: 760px)').matches;
   const layer = () => history.state?.mwLayer || '';
-  function pushLayer(name) { if (skipPop) { afterPop.push(() => pushLayer(name)); return; } try { history.pushState({ mwLayer: name }, ''); } catch {} }
-  function popLayer(name) { if (layer() === name) { skipPop++; history.back(); } }
+  function pushLayer(name) {
+    if (skipPop) { afterPop.push(() => pushLayer(name)); return; }
+    if (navigator.userActivation && !navigator.userActivation.isActive) { deferredLayer = name; return; }
+    deferredLayer = '';
+    try { history.pushState({ mwLayer: name }, ''); } catch {}
+  }
+  function popLayer(name) { if (deferredLayer === name) deferredLayer = ''; if (layer() === name) { skipPop++; history.back(); } }
+  function layerOpen(name) {
+    if (name === 'chat') return $('workspace').classList.contains('show-chat') && narrow() && state.view !== 'settings';
+    if (name === 'settings') return state.view === 'settings';
+    if (name === 'viewer') return !$('fileViewer').hidden;
+    return !!document.querySelector('dialog[open]');
+  }
+  for (const type of ['pointerup', 'keydown']) window.addEventListener(type, () => {
+    const name = deferredLayer; if (!name) return;
+    deferredLayer = ''; if (layerOpen(name) && layer() !== name) try { history.pushState({ mwLayer: name }, ''); } catch {}
+  }, true);
+  window.mwBack = () => {
+    const dialog = [...document.querySelectorAll('dialog[open]')].pop();
+    if (!$('fileViewer').hidden) { closeViewer(); return true; }
+    if (dialog) { dialog.close(); return true; }
+    if (state.view === 'settings') { closeSettings(); return true; }
+    if ($('workspace').classList.contains('show-chat') && narrow()) { showList(); return true; }
+    return false;
+  };
 
   // 临时查看电脑上的文件：只读，内容只在本页面，关闭即清空，不写入手机存储。
   let viewerText = '', viewerGeneration = 0;
@@ -1426,7 +1481,7 @@ const mwQuota = (() => {
     $('token').value = ''; notice(); sync(true, { visual: true });
   });
   $('logout').addEventListener('click', () => { if (state.busy || state.quotaBusy) return; resetConnection(''); $('token').value = ''; closeSettings(); notice('已清除此设备的口令、消息缓存和草稿。'); });
-  $('projectFilter').addEventListener('change', () => { state.project = $('projectFilter').value; state.limit = 40; state.generation++; sync(); });
+  $('projectFilter').addEventListener('change', () => { const value = $('projectFilter').value; if (value === AUX_PICK) { $('projectFilter').value = state.project; pickAuxiliary(); return; } chooseProject(value); });
   $('archiveFilter').addEventListener('change', () => { state.archived = $('archiveFilter').value === 'true'; state.limit = 40; state.generation++; sync(); });
   let searchTimer;
   $('search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.query = $('search').value.trim(); state.limit = 40; state.generation++; sync(); }, 250); });

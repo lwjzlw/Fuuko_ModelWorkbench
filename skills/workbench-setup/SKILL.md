@@ -59,7 +59,7 @@ description: 由 AI 直接操作、首次启动、配置和排查模型工作台
      ```powershell
      python "<程序目录>\start.py" --install-deps
      ```
-   - 若用户需要语义记忆检索（可选）：`python "<程序目录>\setup_semantic_memory.py"`。
+   - 若用户需要语义记忆检索（可选）：`python "<程序目录>\src\memory\setup_semantic_memory.py"`。
 4. **注册 `mw` 命令到当前用户 PATH**（先征求用户同意；无需管理员权限）：
    ```powershell
    python "<程序目录>\start.py" --install-cli
@@ -169,7 +169,7 @@ mw show CHAT -n 5 --tools
 - 设置：`POST /api/memory/settings`（`auto_enabled`、`semantic_enabled`、`idle_seconds` 30–3600、`daily_calls` 1–100）。后台整理会花该对话来源的额度。
 - 常驻重点（三段 global/project/model）：`GET /api/memories?project_id&provider&model`；写入 `POST /api/memory {"project_id","provider","model","scope","text"}`。
 - 长期条目：`GET /api/long-memory?…&status=all`；新增 `POST /api/long-memory/note`；状态 `POST /api/long-memory/transition {"id","action":"accept|retract|mark_stale|restore","expected_revision"}`。
-- 本机语义检索：`python setup_semantic_memory.py`（不装也能用，退回关键词）。
+- 本机语义检索：`python src/memory/setup_semantic_memory.py`（不装也能用，退回关键词）。
 
 ### 工具包、MCP 扩展、联网服务
 

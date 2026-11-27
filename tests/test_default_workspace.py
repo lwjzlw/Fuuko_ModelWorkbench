@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from native_tools import NativeTools, ToolError
 from store import Store
 from workspace_paths import default_workspace_path

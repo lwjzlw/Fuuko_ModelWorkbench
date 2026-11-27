@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 MAX_REQUESTS = 12
 FILE_NAME = 'inventory.csv'
 FILE_TEXT = 'item,units,unit_price_cents\nA,2,125\nB,3,240\nC,1,999\nD,0,450\n'
@@ -515,7 +516,7 @@ def evaluate(out, *, dry_run=False, provider=None, model=None, data_dir=None, ma
             save(data/'plugins.json',{'version':1,'enabled':{key:False for key in
                 ('document','spreadsheet','git','web','research','deepseek_web')}})
             (bootstrap/'sitecustomize.py').write_text(
-                'import os,socket,sys\nfrom pathlib import Path\nimport local_settings\n'
+                'import os,socket,sys\nfrom pathlib import Path\nimport mw_paths,local_settings\n'
                 'sys.dont_write_bytecode=True\nlocal_settings.SETTINGS_FILE=Path('+repr(str(settings))+')\n'
                 '_connect=socket.socket.connect\n_connect_ex=socket.socket.connect_ex\n'
                 '_allowed=("127.0.0.1",'+str(binding['port'])+')\n'

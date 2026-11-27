@@ -17,6 +17,7 @@ const evidence={data,checks:[],errors:[],modelRequests:0,passed:false};
   const seed=String.raw`
 import json,pathlib,sys
 sys.path.insert(0,sys.argv[1])
+import mw_paths
 from store import Store
 from delegation import DelegationService,checked_arguments
 s=Store(sys.argv[2]); p=s.add_project('子代理离线验收',sys.argv[3])

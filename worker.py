@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+import mw_paths  # noqa: F401  (module folders under src/)
 import transport
 from ai_platform.agent_runtime import tool_batch as _tool_batch
 from repeat_call_reminder import RepeatCallReminder

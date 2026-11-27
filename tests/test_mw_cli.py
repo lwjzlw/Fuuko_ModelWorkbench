@@ -52,10 +52,11 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import server
 import transport
 
@@ -103,8 +104,9 @@ class MwCliTests(unittest.TestCase):
             item.stop()
         cls.temp.cleanup()
 
-    def mw(self, *args, stdin=None, data_dir=None, timeout=40):
+    def mw(self, *args, stdin=None, data_dir=None, timeout=40, env_overrides=None):
         env = {k: v for k, v in os.environ.items() if k not in ('MW_DATA_DIR', 'MW_CLI_FAKE_WORKER')}
+        env.update(env_overrides or {})
         result = subprocess.run([sys.executable, str(MW), '--data-dir', str(data_dir or self.data), '--no-start', *args],
                                 input=(stdin or '').encode('utf-8'), capture_output=True, timeout=timeout,
                                 cwd=str(self.project_dir), env=env)
@@ -360,6 +362,80 @@ class MwCliTests(unittest.TestCase):
         self.mw('send', '-p', self.project['id'])
         self.assertEqual(len(self.app.store.chats(self.project['id'])), chats)  # no empty chat created
 
+    def test_interactive_session_round_trip(self):
+        before = {c['id'] for c in self.app.store.chats(self.project['id'])}
+        script = 'hello 交互\n/show 2\n/chats\n/resume 1\n/new\nsecond message\n/mode\n/bogus\n/status\n/exit\n'
+        code, out, err = self.mw('chat', '-p', self.project['id'], '--provider', 'fixture', '-m', 'fixture-model',
+                                 '--mode', 'chat', stdin=script)
+        self.assertEqual(code, 0, err)
+        self.assertIn('模型工作台 · mw', out)
+        self.assertIn('答复：hello 交互', out)
+        self.assertIn('● read_file', out)
+        self.assertIn('echo:second message', out)
+        self.assertIn('当前模式：chat', out)
+        self.assertIn('未知命令 /bogus', out)
+        # Chat lists and confirmations name the source the way the banner does, not by its internal id.
+        self.assertRegex(out, r'\d\. hello 交互 +\d\d-\d\d \d\d:\d\d  Fixture · fixture-model')
+        self.assertIn('已切换到「hello 交互」（Fixture · fixture-model）', out)
+        self.assertRegex(out, r'─ 完成 · \d+\.\d 秒 · Fixture · fixture-model')
+        self.assertNotIn('fixture/fixture-model', out)
+        created = [c for c in self.app.store.chats(self.project['id']) if c['id'] not in before]
+        self.assertEqual(len(created), 2)
+        self.assertIn('second message', [c['title'] for c in created])
+
+    def test_interactive_resume_and_eof(self):
+        code, out, err = self.send('hello resume')
+        self.assertEqual(code, 0, err)
+        code, out, err = self.mw('chat', '-p', self.project['id'], '-C', stdin='/show 1\n')
+        self.assertEqual(code, 0, err)
+        self.assertIn('答复：hello resume', out)
+
+    def test_interactive_pipe_uses_utf8_without_utf8_mode(self):
+        code, out, err = self.mw('chat', '-p', self.project['id'], '--provider', 'fixture', '-m', 'fixture-model',
+                                 '--mode', 'chat', stdin='hello 中文输入\n/exit\n',
+                                 env_overrides={'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252'})
+        self.assertEqual(code, 0, err)
+        self.assertIn('答复：hello 中文输入', out)
+
+    def test_recent_search_api_filters_project_before_paging(self):
+        other_dir = self.root / 'search-other'
+        other_dir.mkdir()
+        other = self.app.store.add_project('Search other', other_dir)
+        wanted = self.app.store.create_chat(self.project['id'], 'fixture', 'fixture-model', title='project-search-marker')
+        self.app.store.create_chat(other['id'], 'fixture', 'fixture-model', title='project-search-marker')
+        path = '/api/chats/recent?q=project-search-marker&limit=1&project_id=' + self.project['id']
+        code, out, err = self.mw('api', 'GET', path, '--json')
+        self.assertEqual(code, 0, err)
+        result = self.lines(out)[0]
+        self.assertEqual([chat['id'] for chat in result['chats']], [wanted['id']])
+        self.assertIsNone(result['next_offset'])
+
+    def test_client_waits_for_a_restarted_backend(self):
+        import socket
+        import mw
+        data = self.root / 'reconnect'
+        data.mkdir(exist_ok=True)
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        dead = probe.getsockname()[1]
+        probe.close()
+        logs = []
+        client = mw.Client(data, autostart=False, log=logs.append)
+        client.session, client.ping = {'port': dead, 'token': 'x' * 40}, {'ok': True}
+
+        def restarted():
+            time.sleep(1.2)
+            (data / 'session.json').write_text(json.dumps({'port': self.httpd.server_port, 'token': self.app.token,
+                                                            'pid': os.getpid(), 'version': 'test'}), encoding='utf-8')
+        threading.Thread(target=restarted, daemon=True).start()
+        self.assertTrue(client.get('/api/ping')['ok'])
+        self.assertEqual(client.reconnects, 1)
+        self.assertTrue(any('等待重新连接' in line for line in logs))
+        client.reconnect_seconds = 0
+        client.session = {'port': dead, 'token': 'x' * 40}
+        with self.assertRaises(OSError):
+            client.get('/api/ping')  # reconnecting can be turned off
+
     def test_unknown_chat_reports_error(self):
         code, out, err = self.mw('show', 'nope', '--json')
         self.assertEqual((code, err), (1, ''))
@@ -367,6 +443,49 @@ class MwCliTests(unittest.TestCase):
         code, out, err = self.mw('show', 'nope')
         self.assertEqual((code, out), (1, ''))
         self.assertTrue(err.startswith('mw: '))
+
+
+class InteractiveRegressionTests(unittest.TestCase):
+    def test_replayed_deltas_do_not_hide_new_repeated_chunks_across_restarts(self):
+        import mw
+        client = Mock(reconnects=0)
+        watcher = mw.RunWatcher(client, mw.Output(), 'synthetic-run')
+        event = {'type': 'delta', 'text': '哈'}
+        self.assertEqual([watcher._fresh(event) for _ in range(2)], [True, True])
+        for count in (2, 6):
+            watcher.after = count
+            def reconnected(*args, **kwargs):
+                client.reconnects += 1
+                return {'events': []}
+            calls = 0
+            def get(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return reconnected()
+                return {'events': []}
+            client.get.side_effect = get
+            watcher._poll()
+            self.assertEqual([watcher._fresh({**event, 'seq': n}) for n in range(count)], [False] * count)
+            self.assertEqual([watcher._fresh(event) for _ in range(4)], [True] * 4)
+
+    def test_model_command_preserves_namespaced_ids(self):
+        import mw_interactive
+        session = mw_interactive.Session.__new__(mw_interactive.Session)
+        session.provider, session.model, session.chat = 'fixture', 'old', {'id': 'chat'}
+        session.client = Mock()
+        session.client.bootstrap.return_value = {'providers': [
+            {'id': 'fixture', 'models': [{'id': 'org/model'}, {'id': 'other/model'}]},
+            {'id': 'kimi', 'models': [{'id': 'kimi-code/k3'}]},
+        ]}
+        session.note = Mock()
+        for value, expected in [('org/model', ('fixture', 'org/model')),
+                                ('kimi/kimi-code/k3', ('kimi', 'kimi-code/k3')),
+                                ('kimi-code/k3', ('kimi', 'kimi-code/k3')),
+                                ('fixture/other/model', ('fixture', 'other/model'))]:
+            session.c_model(value)
+            self.assertEqual((session.provider, session.model), expected)
+            session.client.post.assert_called_with('/api/chat/update', {'id': 'chat', 'provider': expected[0], 'model': expected[1]})
 
 
 if __name__ == '__main__':

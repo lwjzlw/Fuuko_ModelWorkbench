@@ -37,5 +37,5 @@
   - Pillow 内含的 libjpeg：*This software is based in part on the work of the Independent JPEG Group.*
   - lxml 静态链接的 libiconv 采用 LGPL-2.1。你可以用自行编译的 lxml 替换 `vendor\office` 中的版本；复现命令见 `vendor\README.md`。
 - **内置终端依赖（`vendor\terminal\`）**：通过 `python start.py --install-deps` 安装 `pywinpty==3.1.2`（MIT；内含 winpty、OpenConsole/ConPTY（Microsoft，MIT）及若干 MIT/Apache-2.0 Rust crate）。
-- **语义检索依赖（`vendor\semantic\`）**：运行 `python setup_semantic_memory.py` 安装 `onnxruntime`、`tokenizers`、`numpy` 并下载 `paraphrase-multilingual-MiniLM-L12-v2`（Apache-2.0）。
-- **其他外部工具**：各家 CLI、REAPER、TwelveTake、music21 均需自行安装，并遵守其各自许可。微信相关工具只读取你本机、你本人账户下的数据。
+- **语义检索依赖（`vendor\semantic\`）**：运行 `python src/memory/setup_semantic_memory.py` 安装 `onnxruntime`、`tokenizers`、`numpy` 并下载 `paraphrase-multilingual-MiniLM-L12-v2`（Apache-2.0）。
+- **其他外部工具**：各家 CLI、REAPER、TwelveTake、music21 均需自行安装，并遵守其各自许可。

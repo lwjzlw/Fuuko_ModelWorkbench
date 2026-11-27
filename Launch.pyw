@@ -19,6 +19,7 @@ import urllib.error
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: F401  (module folders under src/)
 import local_settings
 DATA = local_settings.data_dir()
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -101,13 +102,24 @@ def replace_outdated(session, status, confirm=ask):
     if stale is False:
         return session
     busy = status.get('busy')
+    # Servers since 0.6.46 hand running turns over to the next backend instead of stopping them.
+    handover = status.get('handover') is True
     if busy is not False:
-        reason = '有任务正在运行，重启会中断它。' if busy else '无法确认是否有任务在运行；如果有，重启会中断它。'
-        if not confirm('后台仍在运行旧版本代码，新改动要重启后台才会生效。\n\n' + reason + '\n\n现在重启后台吗？选「否」则继续使用旧版本。'):
-            return session
+        blocked = status.get('handover_blocked') if handover else None
+        if handover and isinstance(blocked, list) and not blocked:
+            pass  # every running turn continues in the new backend: restart without asking
+        elif handover and isinstance(blocked, list):
+            names = '、'.join(str(item) for item in blocked[:6]) + ('等' if len(blocked) > 6 else '')
+            if not confirm('后台仍在运行旧版本代码，新改动要重启后台才会生效。\n\n运行中的对话任务会由新后台接着执行，'
+                           '但以下工作会被中断：' + names + '。\n\n现在重启后台吗？选「否」则继续使用旧版本。'):
+                return session
+        else:
+            reason = '有任务正在运行，重启会中断它。' if busy else '无法确认是否有任务在运行；如果有，重启会中断它。'
+            if not confirm('后台仍在运行旧版本代码，新改动要重启后台才会生效。\n\n' + reason + '\n\n现在重启后台吗？选「否」则继续使用旧版本。'):
+                return session
     pid = status.get('pid', session.get('pid'))
     try:
-        _call(session, '/api/shutdown', {}, timeout=5)
+        _call(session, '/api/shutdown', {'handover': True} if handover else {}, timeout=5)
     except Exception:
         pass  # the server may close the connection while stopping
     if not wait_exit(pid, 20):

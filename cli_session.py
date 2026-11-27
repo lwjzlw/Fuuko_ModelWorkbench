@@ -20,6 +20,8 @@ from types import SimpleNamespace
 import urllib.request
 import uuid
 
+import mw_paths  # noqa: E402,F401  (module folders under src/)
+
 ENV_URL = 'MW_SESSION_BRIDGE_URL'
 ENV_TOKEN = 'MW_SESSION_BRIDGE_TOKEN'
 MAX_BYTES = 65536

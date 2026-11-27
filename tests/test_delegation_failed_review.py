@@ -13,8 +13,9 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve()
-ROOT = next(path for path in HERE.parents if (path/'server.py').is_file() and (path/'native_tools.py').is_file())
+ROOT = next(path for path in HERE.parents if (path/'server.py').is_file() and (path/'mw_paths.py').is_file())
 sys.path.insert(0,str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 source = Path(os.environ.get('REVIEW_FAILURE_SERVER',str(ROOT/'server.py')))
 import server as base_server
 # Execute the selected methods verbatim, while retaining the real app root for

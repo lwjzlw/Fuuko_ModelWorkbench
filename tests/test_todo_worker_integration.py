@@ -12,9 +12,10 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-ROOT = next(p for p in HERE.parents if (p / 'native_tools.py').exists())
+ROOT = next(p for p in HERE.parents if (p/'mw_paths.py').exists())
 # The sibling candidate todo_list.py must not shadow the adopted product.
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import memory_settings
 import native_tools
 import providers
@@ -141,8 +142,8 @@ class IntegratedTodoTests(unittest.TestCase):
         self.assertEqual(len([event for event in seen['events'] if event['type'] == 'result']), 1)
 
     def test_product_imports_and_actual_schema_in_parent_child_and_chat(self):
-        self.assertEqual(Path(todo_list.__file__).resolve(), ROOT / 'todo_list.py')
-        self.assertEqual(Path(native_tools.__file__).resolve(), ROOT / 'native_tools.py')
+        self.assertEqual(Path(todo_list.__file__).resolve(), mw_paths.module_file('todo_list'))
+        self.assertEqual(Path(native_tools.__file__).resolve(), mw_paths.module_file('native_tools'))
         for request in (self.request, self.new_request('child', child=True), {**self.request, 'mode': 'chat'}):
             tools = self.tools(request)
             self.assertIs(type(tools), native_tools.NativeTools)

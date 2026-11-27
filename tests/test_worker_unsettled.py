@@ -21,6 +21,7 @@ from unittest.mock import Mock, patch
 HERE = Path(__file__).resolve().parent
 ROOT = next(path for path in HERE.parents if (path/'server.py').is_file())
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import server
 from delegation import DelegationError, DelegationService
 from dev_copy import DevCopies
@@ -101,7 +102,14 @@ class WorkerUnsettledTests(unittest.TestCase):
         process = SyntheticProcess(failure)
         request = {'provider':'fixture','model':'exact','delegation_depth':1,
                    'workspace':record['copy'], 'mode':'full'}
-        with patch.object(server.subprocess, 'Popen', return_value=process) as start:
+        def launch(*args, **kwargs):
+            # The worker's event stream goes to the run journal (stdout is a file, not a pipe).
+            sink = kwargs.get('stdout')
+            sink.write(process.stdout.getvalue().encode('utf-8'))
+            sink.flush()
+            return process
+        self.app.RESULT_EXIT_GRACE = 0.05  # SyntheticProcess only "exits" inside wait()
+        with patch.object(server.subprocess, 'Popen', side_effect=launch) as start:
             self.app.execute(run, request)
         start.assert_called_once()
         self.assertEqual(run['text'].split('\n', 1)[0], 'synthetic result')

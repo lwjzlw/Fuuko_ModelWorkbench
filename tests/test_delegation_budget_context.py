@@ -11,10 +11,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT=next(p for p in Path(__file__).resolve().parents if (p/'native_tools.py').is_file())
+ROOT=next(p for p in Path(__file__).resolve().parents if (p/'mw_paths.py').is_file())
 sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'tests'))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 def selected(name):
-    path=Path(os.environ.get('CHILD_BUDGET_SOURCE',str(ROOT)))/(name+'.py')
+    base=os.environ.get('CHILD_BUDGET_SOURCE')
+    path=Path(base)/(name+'.py') if base else mw_paths.module_file(name)  # src/<group>/ since 0.6.46
     spec=importlib.util.spec_from_file_location('_child_budget_'+name,path)
     module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
     return module

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from delegation import (DelegationError, DelegationService, REVISE_SCHEMA,
                         NON_EVIDENCE_TOOLS, checked_revision, task_package)
 from delegation_store import DelegationStore

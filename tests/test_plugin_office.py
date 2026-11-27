@@ -11,6 +11,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 sys.path[1:1] = [str(ROOT / 'vendor' / 'office'), str(ROOT / 'vendor')]
 import local_settings  # noqa: E402
 import plugin_office  # noqa: E402

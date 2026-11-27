@@ -311,9 +311,19 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    // Back (button or side swipe) closes one layer at a time: the page (web 1.9+) closes its open dialog, file preview
+    // or settings, or goes from a chat back to the list, and says so; only on the list does the app go to the background.
+    // Older pages fall back to the WebView history. History alone is not enough: Chromium skips entries the page added
+    // without a user gesture (a chat restored at start-up or opened from a notification), so back left the app.
     @Override public void onBackPressed() {
-        if (web != null && web.canGoBack()) web.goBack();
-        else moveTaskToBack(true);
+        if (web == null) { moveTaskToBack(true); return; }
+        web.evaluateJavascript(
+            "(function(){try{return typeof window.mwBack==='function'?(window.mwBack()?'handled':'root'):'legacy';}catch(e){return 'legacy';}})()",
+            value -> {
+                if ("\"handled\"".equals(value)) return;
+                if (!"\"root\"".equals(value) && web != null && web.canGoBack()) web.goBack();
+                else moveTaskToBack(true);
+            });
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {

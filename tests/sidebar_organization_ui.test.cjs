@@ -50,12 +50,13 @@ async function main(){
   await env.menuClick(page,'#toggleArchived');assert.equal(await page.locator('#toggleArchived').getAttribute('aria-pressed'),'true');
   assert.equal(await branch.locator('.chat-name').innerText(),'测试会话 1');await env.menuClick(page,'#toggleArchived');
   await page.locator('#historySearch').fill('测试会话 0');assert.equal(await page.locator('#collapseProjects').isDisabled(),true);await page.locator('#historySearch').fill('');
-  assert.equal(await page.locator('.auxiliary-project').count(),0);await page.locator('.auxiliary-toggle').click();assert.equal(await page.locator('.auxiliary-project').count(),1);
-  // The complete auxiliary subtree disappears with its owner, even when expanded.
+  // 辅助工作 never appear in the tree or in search (the owner's ⋯ menu is the way in).
+  assert.equal(await page.locator('.auxiliary-project,.auxiliary-toggle').count(),0);
   await branch.locator(':scope > .project-tree-heading .project-expand').click();assert.equal(await branch.locator('.auxiliary-group').count(),0);
-  await page.locator('#historySearch').fill('辅助评审');await page.locator('.auxiliary-project').waitFor();await page.locator('#historySearch').fill('');
-  assert.equal(await branch.locator('.auxiliary-group').count(),0,'clearing search restores the collapsed owner');
-  await branch.locator(':scope > .project-tree-heading .project-expand').click();await branch.locator('.auxiliary-project').waitFor();
+  await page.locator('#historySearch').fill('辅助评审');await delay(500);assert.equal(await page.locator('.auxiliary-project').count(),0,'search does not surface 辅助工作');
+  await page.locator('#historySearch').fill('');
+  await branch.locator(':scope > .project-tree-heading .project-expand').click();await branch.locator('.chat-row').first().waitFor();
+  assert.equal(await branch.locator('.auxiliary-project,.auxiliary-group').count(),0);
   // Global rows support rename/archive/restore even when another project is current.
   await page.locator('#sidebarViewRecent').click();await page.waitForFunction(()=>!recentView.loading&&recentView.key===recentKey());
   let target=recent.locator('[data-chat-id="'+secondIds[4]+'"]');await target.locator('.chat-menu').click();await page.locator('.chat-menu-popover').getByRole('button',{name:'重命名',exact:true}).click();

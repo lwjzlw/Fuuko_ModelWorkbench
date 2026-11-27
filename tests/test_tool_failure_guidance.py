@@ -11,8 +11,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p/'native_tools.py').is_file())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p/'mw_paths.py').is_file())
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 selected = Path(os.environ.get('LOOP_SOURCE', str(ROOT))) / 'worker.py'
 sys.path.insert(0, str(selected.parent))
 spec = importlib.util.spec_from_file_location('_loop_candidate_worker', selected)

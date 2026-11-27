@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-ROOT = next(path for path in HERE.parents if (path/'native_tools.py').exists())
+ROOT = next(path for path in HERE.parents if (path/'mw_paths.py').exists())
 sys.path.insert(0,str(ROOT)); sys.path.insert(0,str(HERE))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from todo_list import TodoList, TODO_SCHEMA, record_todo_receipt
 import native_tools
 from native_tools import NativeTools, ToolError

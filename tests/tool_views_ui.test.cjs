@@ -19,7 +19,7 @@ async function main(){
     {...cc('Agent','a1',{description:'Map tool display',subagent_type:'Explore',prompt:'long brief'}),status:'running',target_agent_label:'Explore · Map tool display'},
     {...cc('Grep','g1',{pattern:'toolPreview',path:'D:/p/static'}),parent_call_id:'cc-a1',agent_id:'ag7',agent_label:'Explore · Map tool display'},
     {...cc('Read','r1',{file_path:'D:/p/static/app.js',offset:540,limit:80}),status:'running',parent_call_id:'cc-a1',agent_id:'ag7',agent_label:'Explore · Map tool display'},
-    {name:'cc·mcp__workbench_wechat__wechat_search',call_id:'cc-m1',status:'complete',arguments:{source:'claude',tool:'mcp__workbench_wechat__wechat_search',input:{query:'周会'}}},
+    {name:'cc·mcp__demo_server__demo_search',call_id:'cc-m1',status:'complete',arguments:{source:'claude',tool:'mcp__demo_server__demo_search',input:{query:'周会'}}},
     {name:'cc·Read',call_id:'cc-old',status:'complete',arguments:{source:'claude',parameters:'{"file_path": "D:/legacy/old.py", "limit": 20'}},
   ];
   const info=await page.evaluate(async tools=>{const node=document.createElement('div');node.className='message assistant';node.append(Object.assign(document.createElement('div'),{className:'message-content'}));(document.querySelector('#messages')||document.querySelector('main')||document.body).append(node);renderTools(node,tools);node.querySelector('.tool-details').open=true;
@@ -30,7 +30,7 @@ async function main(){
       todos:[...todo.querySelectorAll('.tool-todo')].map(x=>x.textContent),status:toolStatusText(tools[5],{})};},tools);
   await page.screenshot({path:path.join(output,'tool-views.png'),fullPage:true});
   assert.equal(info.count,'8 条（含子代理 2 条）');
-  assert.deepEqual(info.titles,['命令','修改','待办','委派给 Explore · Map tool display · 子代理','MCP workbench_wechat · wechat_search','读取']);
+  assert.deepEqual(info.titles,['命令','修改','待办','委派给 Explore · Map tool display · 子代理','MCP demo_server · demo_search','读取']);
   assert.equal(info.previews[0],'Run unit tests · $ python -m unittest tests.test_x');
   assert.equal(info.previews[1],'…/ModelWorkbench/static/app.js · −1 +2 行');
   assert.equal(info.previews[2],'1/3 完成 · 进行中：正在改测试');

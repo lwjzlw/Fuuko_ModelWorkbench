@@ -1,5 +1,6 @@
-/* Phone UI 1.8.0 parity checks against a synthetic backend (no production data, no model calls):
-   auxiliary work sits under its owner project; follow-up hints and receipts follow how the running CLI takes them. */
+/* Phone UI 1.9.0 parity checks against a synthetic backend (no production data, no model calls):
+   辅助工作 stay out of the lists (one entry in the project filter); follow-up hints and receipts follow how the running
+   CLI takes them; the back gesture closes one layer at a time (chat -> list) before leaving the app. */
 const fs=require('fs'),os=require('os'),path=require('path'),http=require('http'),assert=require('assert');
 const {chromium}=require('./browser_env.cjs').loadPlaywright();
 const web=path.resolve(__dirname,'..','mobile_remote','web'),output=fs.mkdtempSync(path.join(os.tmpdir(),'mw-mobile-catchup-'));
@@ -24,8 +25,10 @@ server=http.createServer(async(req,res)=>{try{
   if(req.method==='GET'){
     if(route==='api/bootstrap')return json(res,200,boot);
     if(route==='api/models')return json(res,200,{models:[model]});
-    if(route==='api/chats/recent'||route==='api/chats'){const project=url.searchParams.get('project_id');return json(res,200,{chats:Object.values(chats).filter(c=>!project||c.project_id===project).map(({messages,...c})=>c),next_offset:null});}
-    if(route==='api/runs/active')return json(res,200,{runs:Object.entries(runs).map(([id,r])=>({...chats[id],messages:undefined,run_id:r.id,waiting:false}))});
+    // Like the real backend: recent lists and running groups leave 辅助工作 chats out; a project listing has its own.
+    const auxiliary=new Set(boot.projects.filter(p=>p.kind==='auxiliary').map(p=>p.id));
+    if(route==='api/chats/recent'||route==='api/chats'){const project=url.searchParams.get('project_id');return json(res,200,{chats:Object.values(chats).filter(c=>project?c.project_id===project:!auxiliary.has(c.project_id)).map(({messages,...c})=>c),next_offset:null});}
+    if(route==='api/runs/active')return json(res,200,{runs:Object.entries(runs).filter(([id])=>!auxiliary.has(chats[id].project_id)).map(([id,r])=>({...chats[id],messages:undefined,run_id:r.id,waiting:false}))});
     if(route==='api/chat'){const id=url.searchParams.get('id');return json(res,200,{chat:chats[id],active_run_id:runs[id]?.id||null});}
     if(route==='api/run'){const run=Object.values(runs).find(r=>r.id===url.searchParams.get('id'));return json(res,200,{id:run.id,status:run.status,events:run.events.slice(Number(url.searchParams.get('after'))),next:run.events.length});}
     if(route==='api/effort')return json(res,200,{mode:'none',options:[]});
@@ -43,10 +46,10 @@ server=http.createServer(async(req,res)=>{try{
   browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
   page=await (await browser.newContext({viewport:{width:390,height:844}})).newPage();page.on('pageerror',e=>errors.push(e.message));
   await page.goto(url+'#token='+TOKEN);await page.locator('[data-chat-id="c1"]').waitFor();
-  // Auxiliary work is listed right under its owner (orphans at the end), never as a peer of the main projects.
+  // 辅助工作 stay out of the list and the project choices like a sub-agent's chats; the filter's last entry opens them.
   const options=await page.locator('#projectFilter option').allTextContents();
-  assert.deepEqual(options,['全部项目','主项目','\u3000└ 辅助 · 来源对比','其他项目','辅助 · 孤立探测'],options.join('|'));
-  const tag=await page.locator('[data-chat-id="c2"] .project-tag').textContent();assert.equal(tag,'主项目 · 辅助 · 来源对比');
+  assert.deepEqual(options,['全部项目','主项目','其他项目','辅助工作…'],options.join('|'));
+  assert.equal(await page.locator('[data-chat-id="c2"]').count(),0,'辅助工作 chats are not listed');
   // Kimi-style "send now": the hint says it interrupts, and the receipt says the model got it.
   await page.locator('[data-chat-id="c1"]').click();await page.waitForFunction(()=>document.querySelector('#send').textContent==='补充');
   assert.equal(await page.locator('#prompt').getAttribute('placeholder'),'补充会立即打断当前轮次并马上发送…');
@@ -58,15 +61,30 @@ server=http.createServer(async(req,res)=>{try{
   await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已交给模型');assert.equal(inputs[0].text,'改成表格');
   assert.deepEqual(inputs[0].attachment_ids,['att-shotpng']);await page.waitForFunction(()=>document.querySelector('#draftFiles').hidden);
   await page.screenshot({path:path.join(output,'send-now.png')});
+  // Back gesture (APP 1.3.4 calls window.mwBack): one layer at a time, and only the list lets the app leave.
+  assert.equal(await page.evaluate(()=>window.mwBack()),true);await page.waitForFunction(()=>!document.querySelector('#workspace').classList.contains('show-chat'));
+  assert.equal(await page.evaluate(()=>window.mwBack()),false,'on the list the app may go to the background');
+  // A chat restored at start-up waits for a tap before it takes a history entry (Chromium skips entries made without
+  // one when going back); after that tap the browser's back returns to the list instead of leaving.
+  await page.locator('[data-chat-id="c1"]').click();await page.waitForFunction(()=>document.querySelector('#workspace').classList.contains('show-chat'));
+  await page.reload();await page.waitForFunction(()=>document.querySelector('#workspace').classList.contains('show-chat'));
+  assert.equal(await page.evaluate(()=>history.state?.mwLayer),'base','no entry pushed without a user gesture');
+  await page.locator('#chatTitle').click();await page.waitForFunction(()=>history.state?.mwLayer==='chat');
+  await page.goBack();await page.waitForFunction(()=>!document.querySelector('#workspace').classList.contains('show-chat'));
+  // The filter's 辅助工作… entry lists them; picking one shows its chats.
+  await page.locator('#projectFilter').selectOption('__auxiliary__');await page.locator('.aux-dialog').waitFor();
+  assert.deepEqual((await page.locator('.aux-dialog .aux-item strong').allTextContents()).sort(),['孤立探测','来源对比']);
+  await page.locator('.aux-dialog .aux-item',{hasText:'来源对比'}).click();await page.waitForFunction(()=>!document.querySelector('.aux-dialog'));
+  assert.equal(await page.locator('#projectFilter').inputValue(),'aux1');
   // A CLI that cannot take input mid-turn queues it until the turn ends, and says so.
-  await page.locator('#back').click();await page.locator('[data-chat-id="c2"]').click();await page.waitForFunction(()=>document.querySelector('#chatTitle').textContent==='对比会话');
+  await page.locator('[data-chat-id="c2"]').click();await page.waitForFunction(()=>document.querySelector('#chatTitle').textContent==='对比会话');
   await page.waitForFunction(()=>document.querySelector('#prompt').placeholder==='补充会在当前 CLI 轮次结束后送达…');
   assert.equal(await page.locator('#attach').isDisabled(),true,'no attachments where the CLI link cannot carry images');
   await page.locator('#prompt').fill('顺便看下日志');await page.locator('#send').click();
   await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已排队，当前步骤结束后送达');assert.equal(inputs[1].attachment_ids,undefined);
-  // New chats offer the same grouped project list.
+  // New chats offer the main projects only.
   await page.locator('#back').click();await page.locator('#newChat').click();
-  assert.deepEqual(await page.locator('#newProject option').allTextContents(),options.slice(1));
+  assert.deepEqual(await page.locator('#newProject option').allTextContents(),['主项目','其他项目']);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
   assert.deepEqual(errors,[]);console.log('mobile_catchup_ui OK: '+output);
 })().catch(e=>{console.error(e);if(errors.length)console.error('page errors:',errors.join(' | '));process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();server.close();

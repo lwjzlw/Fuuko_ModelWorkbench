@@ -16,10 +16,10 @@
 |---|---|
 | G `/api/bootstrap` | 版本、来源、项目、`data_path`、默认来源/模型 |
 | G `/api/chats` | `project_id`；含已归档，不含子任务对话 |
-| G `/api/chats/recent` | `limit` 1–100（默认 10）、`offset`、`archived` true/false、`q`；辅助工作的对话只在带 `q` 搜索时出现 |
+| G `/api/chats/recent` | `limit` 1–100（默认 10）、`offset`、`archived` true/false、`q`（标题、项目名，以及会话里的输入和回复：≥3 字走全文索引，2 字只查最近 300 个对话；内容命中的条目带 `match:{message_id, role, excerpt}`）；辅助工作的对话不出现（搜索也不出现） |
 | G `/api/chat` | `id`；`view=header` 不带消息。完整视图另有 `delegations`、`active_run_id` |
 | G `/api/chat/links` | `chat_id` |
-| G `/api/runs/active` | 正在运行的任务 |
+| G `/api/runs/active` | 正在运行的任务（不含子代理和辅助工作的对话；手机通知也用它） |
 | G `/api/run` | `id`、`after`；返回 `{id,status,events[after:],next}`，status 为 running/complete/error/cancelled；只在内存里，后台重启后消失 |
 | G `/api/drafts`、`/api/model-frequencies` | 草稿、各模型使用次数 |
 | P `/api/projects` | `name` ≤200、`path`（已存在的绝对目录，不能是盘根或用户主目录）、`kind` regular/auxiliary、`parent_project_id`；同一路径返回已有项目 |
@@ -104,7 +104,10 @@
 | P `/api/work-node/plan` | `id`、`revision`、`steps:[{title,status pending/active/done/blocked}]` ≤40 |
 | P `/api/work-node/refile`、`/chat` | `closeout_id` + `node_id` 或 `path` / `chat_id`、`node_id` |
 | P `/api/work-node/pin` | `{id, dx, dy}`（相对父节点，±100000）或 `{id, clear:true}`；不改 revision |
-| P `/api/work-graph/unpin` | `{}`：全部恢复自动位置 |
+| P `/api/work-graph/unpin` | `{}`：全部恢复自动位置（界面的「整理」按钮） |
+| P `/api/work-node/remove` | `id`、`revision`、`keep_children`?：默认连同下级一起删除（一起恢复）；true 时下级先上移一层（重名则 409），只删这一项。返回 `moved_children`、`removed_below` |
+| P `/api/work-node/restore` | `id`、`revision`、`children`?（remove 返回的 `moved_children`，挪回它下面）；上一层已删或原位置重名时拒绝 |
+| G `/api/work-graph/removed` | 最近删除的节点（不含被合并的、上一层也删了的），带 `path`、`descendants`、`removed_at` |
 | P `/api/work-graph/import`、`/import-status` | `{}` / `project_id`（读 `<项目>\status\work_items.json`） |
 
 ## 工作项（旧版组织）与工作线
@@ -138,6 +141,6 @@
 | P `/api/open` | `path` 或 `attachment_id`、`project_id`、`action` open/folder：在电脑上打开文件或文件夹（会弹窗，非用户要求不用） |
 | P `/api/pick` | 弹出文件/文件夹选择框并等待用户，最长 300 秒：**AI 不要调用** |
 | G `/api/ping` | `ok`、`version`、`pid`、`stale`、`busy` |
-| P `/api/shutdown` | 关闭后台（不检查是否有任务在跑；`mw api` 拒绝调用）。AI 不要在工作台任务里调用 |
+| P `/api/shutdown` | 关闭后台（`mw api` 拒绝调用）。`{handover:true}`（启动器替换过期后台时用）：普通运行中的对话任务留给下一个后台接管，子任务、开发副本和准备中的任务仍会停止；不带时停止全部任务。AI 不要在工作台任务里调用 |
 
 风子工作台的路径 `/t/<令牌>/`：页面、`GET api/health`、`POST api/shutdown`（需要 `X-WB-Control`，有任务时返回 409）。

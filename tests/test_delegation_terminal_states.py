@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import local_settings
 import memory_settings
 import providers
@@ -22,6 +23,7 @@ from tests.test_delegation_protocols import _reply, _results, _tool_names
 
 SYNTHETIC_WORKER = '''import json,sys
 sys.path.insert(0,ROOT_PATH)
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from delegation_client import call
 def emit(kind,**values):print(json.dumps(dict(type=kind,**values)),flush=True)
 request=json.load(sys.stdin)
@@ -194,7 +196,7 @@ class DelegationRealWorkerBudgetTests(unittest.TestCase):
             httpd=ThreadingHTTPServer(('127.0.0.1',0),Handler);httpd.daemon_threads=True
             http_thread=threading.Thread(target=httpd.serve_forever,daemon=True);http_thread.start()
             (bootstrap/'sitecustomize.py').write_text(
-                'import socket\nfrom pathlib import Path\nimport local_settings\n'
+                'import socket\nfrom pathlib import Path\nimport mw_paths,local_settings\n'
                 'local_settings.SETTINGS_FILE=Path('+repr(str(settings))+')\n'
                 '_connect=socket.socket.connect\n_connect_ex=socket.socket.connect_ex\n'
                 '_allowed=("127.0.0.1",'+str(httpd.server_port)+')\n'

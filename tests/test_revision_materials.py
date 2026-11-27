@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 HERE = Path(__file__).resolve().parent
 ROOT = next(path for path in HERE.parents if (path/'server.py').exists())
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(HERE))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import revision_materials as recovery
 import server
 from dev_copy import DevCopies

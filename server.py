@@ -20,12 +20,13 @@ import time
 from urllib.parse import urlsplit, parse_qs
 import uuid
 
+import mw_paths  # module folders under src/ (entry scripts stay here)
 import foreground
 
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.6.45'
+VERSION = '0.6.46'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
@@ -35,7 +36,7 @@ EXEC_SLOTS = 3      # runs actively calling models/tools at once
 RESIDENT_RUNS = 6   # live worker processes a new top-level send may join
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # Backend file mtimes when this server started; the launcher restarts a server whose loaded code is outdated.
-STARTUP_CODE = {p.name: p.stat().st_mtime_ns for p in ROOT.glob('*.py')}
+STARTUP_CODE = {p.name: p.stat().st_mtime_ns for p in [*ROOT.glob('*.py'), *ROOT.glob('src/*/*.py')]}
 from ai_platform_bridge import platform_snapshot, PlatformDependencyError
 # Shared dependencies are content-addressed, including their manifest. A same-size,
 # same-mtime edit must not leave the launcher believing this process is current.
@@ -55,7 +56,7 @@ def backend_stale():
             continue
         try:
             file = Path(name).resolve()
-            if file.parent != ROOT or file.suffix != '.py':
+            if file.suffix != '.py' or file.parent != ROOT and file.parent.parent != mw_paths.SRC:
                 continue
             current = file.stat().st_mtime_ns
         except OSError:
@@ -110,7 +111,25 @@ def followup_arguments(item):
     return arguments
 
 
+class RunOutcome:
+    """What one worker reported, filled in while its journal is read and used when the run is settled."""
+    __slots__ = ('final', 'error', 'termination_code', 'native_state', 'usage_records',
+                 'auxiliary_usage_records', 'usage_steps', 'compaction_usage_steps')
+
+    def __init__(self):
+        self.final = None
+        self.error = None
+        self.termination_code = ''
+        self.native_state = None
+        self.usage_records = []
+        self.auxiliary_usage_records = []
+        self.usage_steps = set()
+        self.compaction_usage_steps = set()
+
+
 class Workbench:
+    RESULT_EXIT_GRACE = 30.0  # seconds a worker may keep running after its final answer
+
     def __init__(self, data_dir, *, worker=None):
         from store import Store
         self.data_dir = Path(data_dir).resolve()
@@ -141,7 +160,10 @@ class Workbench:
         self.last_seen = time.monotonic()
         self.httpd = None
         self.inbox_root = self.data_dir / 'run-inbox'
-        self._clear_inboxes()
+        self.handover_requested = False
+        import run_journal
+        # Inboxes of runs an earlier backend left running stay: adopt_runs() takes those runs over.
+        self._clear_inboxes(keep={manifest['run_id'] for _, manifest in run_journal.manifests(self.data_dir)})
         from auto_memory import AutoMemory
         self.auto_memory = AutoMemory(self.store,is_busy=lambda:any(r['status']=='running' for r in list(self.runs.values()))
             or bool(getattr(self, 'handoffs', None) and self.handoffs.busy()))
@@ -990,14 +1012,7 @@ class Workbench:
         return {'run_id': run['id'], 'omitted_messages': context['omitted_messages']}
 
     def execute(self, run, request):
-        final = None
-        error = None
-        termination_code = ''
-        native_state = None
-        usage_records = []
-        auxiliary_usage_records = []
-        usage_steps = set()
-        compaction_usage_steps = set()
+        outcome = RunOutcome()
         try:
             if run.get('dev_copy_plan') and not run['cancel']:
                 self._open_dev_copy(run, request)
@@ -1068,11 +1083,7 @@ class Workbench:
                 guard_modules, notes = self.worker_guard.check()
                 for note in notes:
                     self.emit(run, {'type': 'status', 'text': note})
-            env = os.environ.copy()
-            env['PYTHONIOENCODING'] = 'utf-8'
-            process = subprocess.Popen([sys.executable, '-u', str(self.worker)], cwd=ROOT, env=env,
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                       text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
+            process = self._spawn_worker(run, request)
             with self.lock:
                 run['process'] = process
                 cancelled = run['cancel']
@@ -1081,271 +1092,535 @@ class Workbench:
             else:
                 process.stdin.write(json.dumps(request, ensure_ascii=False))
                 process.stdin.close()
-            for raw in iter(lambda: process.stdout.readline(12 * 1024 * 1024 + 1), ''):
-                if len(raw) > 12 * 1024 * 1024:
-                    raise ValueError('结果超过工作台限制。')
-                try:
-                    event = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if guard_modules is not None:
-                    # The worker imported and spoke: these module versions are known to start.
-                    self.worker_guard.remember(guard_modules)
-                    guard_modules = None
-                kind = event.get('type')
-                if kind == 'delegation_request':
-                    if event.get('action') in ('run', 'revise'):
-                        # Children of one step may run concurrently; keep reading
-                        # parent output while each child is awaited off-loop.
-                        # Registered here, in event order, before any thread runs.
-                        if isinstance(event.get('call_id'), str):
-                            self._child_wait_begin(run, event['call_id'])
-                        threading.Thread(target=self._handle_delegation_safely, args=(run, request, event),
-                                         daemon=True, name='delegation-'+str(event.get('call_id'))[:40]).start()
-                    else:
-                        self._handle_delegation(run,request,event)
-                    continue
-                if kind == 'native_state':
-                    if not run['cancel']:
-                        state = event.get('state')
-                        if not isinstance(state, dict) or state.get('provider') != request['provider'] or state.get('model') != request['model']:
-                            raise ValueError('模型续接记录归属不匹配。')
-                        native_state = state
-                    # Protocol state is private to the backend: never put it in UI events.
-                    continue
-                if len(raw) > 4 * 1024 * 1024:
-                    raise ValueError('结果超过工作台限制。')
-                if kind in ('usage', 'compaction_usage'):
-                    from usage_stats import normalize_usage, summarize_usages
-                    auxiliary = kind == 'compaction_usage'
-                    step = event.get('sequence') if auxiliary else event.get('step')
-                    seen = compaction_usage_steps if auxiliary else usage_steps
-                    if type(step) is not int or not 1 <= step <= 1024 or step in seen:
-                        continue
-                    seen.add(step)
-                    record = normalize_usage(event.get('raw'), event.get('protocol'))
-                    if auxiliary:
-                        record['purpose'] = 'runtime_compaction'
-                        auxiliary_usage_records.append(record)
-                    else:
-                        usage_records.append(record)
-                    # Keep ordinary usage_seq offsets stable in saved records.
-                    combined_usage = usage_records + auxiliary_usage_records
-                    summary = summarize_usages(combined_usage)
-                    run['usage'] = summary
-                    try:
-                        self.store.save_usage(run['message_id'], combined_usage)
-                    except Exception:
-                        self.emit(run, {'type': 'status', 'text': 'Token 统计未能写入历史；当前运行期间仍可查看。'})
-                    # Safe accumulated snapshot, including replies received just before cancellation.
-                    self.emit(run, {'type': 'usage', 'usage': summary})
-                    continue
-                if kind == 'context':
-                    # R04: integers-only request breakdown; the worker already persisted it.
-                    from store import Store
-                    try:
-                        metrics = Store._context_metrics(event.get('metrics'))
-                    except (ValueError, TypeError):
-                        continue
-                    if not run['cancel']:
-                        self.emit(run, {'type': 'context', 'metrics': metrics})
-                    continue
-                if kind == 'delta':
-                    # R15: streamed preview only; never stored in run['text'] or history.
-                    if not run['cancel'] and (event.get('reset') is True or isinstance(event.get('text'), str)):
-                        self.emit(run, {'type': 'delta', 'text': str(event.get('text', ''))[:20000],
-                                        'reset': event.get('reset') is True})
-                    continue
-                if kind == 'request':
-                    from request_timeline import clean_event
-                    try:
-                        event = clean_event(event.get('event'))
-                    except (ValueError, TypeError):
-                        continue
-                    if not run['cancel']:
-                        self.emit(run, {'type': 'request', 'event': event})
-                    continue
-                if kind == 'activity':
-                    from activity_metrics import clean_event
-                    try:
-                        activity = clean_event(event.get('event'))
-                    except (ValueError, TypeError):
-                        continue
-                    if not run['cancel']:
-                        self.emit(run, {'type': 'activity', 'event': activity})
-                    continue
-                if kind not in ('text', 'result', 'error', 'tool', 'status', 'memory', 'input_ack'):
-                    continue
-                if run['cancel'] and kind != 'tool':
-                    continue
-                if kind == 'result':
-                    run['steps'] = event.get('steps')
-                    final = str(event.get('text', ''))
-                    if not final.strip():
-                        raise ValueError('模型返回为空。')
-                    if len(final) > 900000:
-                        raise ValueError('结果超过工作台限制。')
-                    run['text'] = final
-                elif kind == 'text':
-                    segment = event.get('segment')
-                    # The worker already saved public process segments separately.
-                    # Only final/legacy text belongs to the answer, including on error.
-                    if not (isinstance(segment, dict) and segment.get('final') is False):
-                        run['text'] += str(event.get('text', ''))
-                    if len(run['text']) > 900000:
-                        raise ValueError('结果超过工作台限制。')
-                elif kind == 'error':
-                    error = str(event.get('text', '调用失败。'))
-                    code = event.get('code')
-                    termination_code = (code if event.get('stage') == 'execution'
-                        and code in ('step_limit', 'tree_budget', 'task_timeout') else '')
-                elif kind == 'tool':
-                    saved = {k: event[k] for k in ('name', 'arguments', 'result', 'status', 'call_id') if k in event}
-                    for field in ('parent_call_id', 'agent_id', 'agent_label', 'related_call_id', 'target_agent_id', 'target_agent_label'):
-                        value = event.get(field)
-                        if isinstance(value, str) and 0 < len(value) <= 1024:
-                            saved[field] = value
-                    previous = next((item for item in run['tools'] if item.get('call_id') and item.get('call_id') == event.get('call_id')), None)
-                    if previous is not None:
-                        if saved.get('status') in ('complete', 'error') and saved.get('arguments') in ({}, None) and previous.get('arguments'):
-                            saved.pop('arguments', None)
-                        previous.update(saved)
-                    else:
-                        run['tools'].append(saved)
-                    with self.lock:
-                        if event.get('status') == 'waiting':
-                            run['waiting'] = event.get('call_id')
-                        elif run['waiting'] and event.get('call_id') == run['waiting']:
-                            run['waiting'] = None
-                elif kind == 'input_ack':
-                    ids = set(event.get('ids') or [])
-                    receipts = []
-                    with self.lock:
-                        for item in run['inputs']:
-                            if item['id'] in ids and not item['consumed']:
-                                item['consumed'] = True
-                                if item.get('kind') == 'note':
-                                    identity = 'note-' + item['id']
-                                    if not any(t.get('call_id') == identity for t in run['tools']):
-                                        receipt = {'name': 'user_followup', 'call_id': identity,
-                                                   'arguments': followup_arguments(item), 'status': 'complete',
-                                                   'result': {'ok': True, 'result': {'delivered': True,
-                                                              'send_now': item.get('send_now', False)}}}
-                                        run['tools'].append(receipt)
-                                        receipts.append(receipt)
-                    for receipt in receipts:
-                        self.emit(run, {'type': 'tool', **receipt})
-                self.emit(run, event)
+            self._pump(run, request, process, outcome, guard_modules=guard_modules)
+            if run.get('handed_over'):
+                return
             code = process.wait(timeout=10)
-            if not run['cancel'] and final is None and not error:
-                error = f'执行器在返回结果前退出（退出码 {code}，阶段：读取执行事件）。' if code else '模型返回为空。'
-                self.emit(run, {'type': 'error', 'text': error, 'stage': 'worker_exit'})
+            if not run['cancel'] and outcome.final is None and not outcome.error:
+                outcome.error = f'执行器在返回结果前退出（退出码 {code}，阶段：读取执行事件）。' if code else '模型返回为空。'
+                self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'worker_exit'})
         except DevCopyUnavailable as exc:
             if not run['cancel']:
-                termination_code = 'dev_copy_unavailable'
-                error = str(exc)
-                self.emit(run, {'type': 'error', 'text': error, 'stage': 'dev_copy', 'code': termination_code})
+                outcome.termination_code = 'dev_copy_unavailable'
+                outcome.error = str(exc)
+                self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'dev_copy', 'code': outcome.termination_code})
         except Exception as exc:
             if not run['cancel']:
-                termination_code = ''
+                outcome.termination_code = ''
                 detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-                error = '本机执行阶段失败：' + detail[:250]
-                self.emit(run, {'type': 'error', 'text': error, 'stage': 'local_worker'})
+                outcome.error = '本机执行阶段失败：' + detail[:250]
+                self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'local_worker'})
         finally:
-            process = run.get('process')
-            if process and process.poll() is None:
-                try:
-                    self.kill_group(run)
-                except Exception:
-                    pass
-                try:
-                    process.kill()
-                    process.wait(timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            if process is not None and process.poll() is None:
-                error = '执行器退出尚未确认，开发副本保留且不汇入；父任务不能继续写入。'
-                termination_code = ''
-                self.emit(run, {'type':'error','text':error,'stage':'worker_unsettled'})
-            if process:
-                for stream in (process.stdin, process.stdout):
-                    try:
-                        if stream and not stream.closed:
-                            stream.close()
-                    except OSError:
-                        pass
-            with self.lock:
-                leftover = [item['text'] for item in run.get('inputs', []) if not item['consumed'] and item['text']]
-                returned_files = [a for item in run.get('inputs', []) if not item['consumed'] for a in item.get('attachments', [])]
-                for item in run.get('inputs', []):
-                    if item['consumed'] or item.get('kind') != 'note':
+            if not run.get('handed_over'):
+                self._settle(run, request, outcome)
+
+    def _spawn_worker(self, run, request):
+        """Start the worker with its event stream in a per-run journal file instead of a pipe.
+
+        The journal lets the run outlive this backend: a restart for a code update hands the
+        worker over and the next backend adopts it (adopt_runs). Without a manifest the run
+        still works; it just cannot be adopted after a restart."""
+        import run_journal
+        manifest_path, journal_path = run_journal.paths(self.data_dir, run['id'])
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+        with open(journal_path, 'wb') as sink:
+            process = subprocess.Popen([sys.executable, '-u', str(self.worker)], cwd=ROOT, env=env,
+                                       stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.DEVNULL,
+                                       text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
+        run['journal'] = journal_path
+        run.setdefault('pump_lock', threading.Lock())
+        pid = getattr(process, 'pid', None)
+        try:
+            run_journal.write_manifest(manifest_path, {
+                'version': 1, 'run_id': run['id'], 'chat_id': run['chat_id'], 'message_id': run['message_id'],
+                'pid': pid, 'started': run_journal.process_started(pid),
+                'server_pid': os.getpid(), 'created_at': time.time(),
+                'request': run_journal.request_stub(request),
+                'run': {key: run.get(key) for key in ('mode', 'project_id', 'provider', 'parent_run_id', 'delegation_id')},
+                'dev_copy': bool(run.get('dev_copy') or run.get('dev_copy_plan'))})
+            run['manifest'] = manifest_path
+        except (OSError, ValueError):
+            run['manifest'] = None
+        return process
+
+    def _pump(self, run, request, process, outcome, *, replay_until=0, guard_modules=None):
+        """Feed the worker's journal into the run until the worker exits or the run is handed over.
+
+        Lines ending at or before ``replay_until`` were handled by an earlier backend: they rebuild
+        the run (text, tools, usage, waiting question) without repeating delegation requests."""
+        import run_journal
+        tail = run_journal.Tail(run['journal'])
+        lock = run.setdefault('pump_lock', threading.Lock())
+        idle = .02
+        answered = None
+        try:
+            while True:
+                rows = tail.read()
+                if not rows:
+                    if run.get('handed_over'):
+                        return
+                    if process.poll() is None:
+                        if outcome.final is not None:
+                            # Answered but not exiting: the caller's bounded wait() and settle decide.
+                            answered = answered or time.monotonic()
+                            if time.monotonic() - answered > self.RESULT_EXIT_GRACE:
+                                return
+                        time.sleep(idle)
+                        idle = min(.1, idle * 1.5)
                         continue
-                    receipt = {'name': 'user_followup', 'call_id': 'note-' + item['id'],
-                               'arguments': followup_arguments(item), 'status': 'cancelled',
-                               'result': {'ok': False, 'result': {'delivered': False, 'returned': True}}}
-                    run['tools'].append(receipt)
-                    self.emit(run, {'type': 'tool', **receipt})
-                run['waiting'] = None
-            if leftover or returned_files:
-                self.emit(run, {'type': 'status', 'text': '有补充在任务结束前未送达，已放回输入框。', 'returned_inputs': leftover,
-                                **({'returned_attachments': returned_files} if returned_files else {})})
-            shutil.rmtree(self.inbox_root / run['id'], ignore_errors=True)
-            if run.get('dev_copy'):
-                note = self._close_dev_copy(run, not run['cancel'] and not error and final is not None)
-                if note:
-                    run['text'] = (run['text'] + '\n\n' if run['text'] else '') + note
+                    rows = tail.read(final=True)
+                    if not rows:
+                        return
+                idle = .02
+                for raw, end in rows:
+                    with lock:
+                        if run.get('handed_over'):
+                            return
+                        spoke = self._run_event(run, request, raw, outcome, replay=end <= replay_until)
+                        run['journal_offset'] = end
+                    if spoke and guard_modules is not None:
+                        # The worker imported and spoke: these module versions are known to start.
+                        self.worker_guard.remember(guard_modules)
+                        guard_modules = None
+        finally:
+            tail.close()
+
+    def _run_event(self, run, request, raw, outcome, replay=False):
+        """Apply one journal line (a worker event) to the run; True when the line was an event."""
+        if len(raw) > 12 * 1024 * 1024:
+            raise ValueError('结果超过工作台限制。')
+        raw = raw.decode('utf-8', errors='replace')
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        kind = event.get('type')
+        if kind == 'delegation_request':
+            if replay:
+                self._recover_delegation_reply(request, event)
+                return True
+            if event.get('action') in ('run', 'revise'):
+                # Children of one step may run concurrently; keep reading
+                # parent output while each child is awaited off-loop.
+                # Registered here, in event order, before any thread runs.
+                if isinstance(event.get('call_id'), str):
+                    self._child_wait_begin(run, event['call_id'])
+                threading.Thread(target=self._handle_delegation_safely, args=(run, request, event),
+                                 daemon=True, name='delegation-'+str(event.get('call_id'))[:40]).start()
+            else:
+                self._handle_delegation(run,request,event)
+            return True
+        if kind == 'native_state':
+            if not run['cancel']:
+                state = event.get('state')
+                if not isinstance(state, dict) or state.get('provider') != request['provider'] or state.get('model') != request['model']:
+                    raise ValueError('模型续接记录归属不匹配。')
+                outcome.native_state = state
+            # Protocol state is private to the backend: never put it in UI events.
+            return True
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError('结果超过工作台限制。')
+        if kind in ('usage', 'compaction_usage'):
+            from usage_stats import normalize_usage, summarize_usages
+            auxiliary = kind == 'compaction_usage'
+            step = event.get('sequence') if auxiliary else event.get('step')
+            seen = outcome.compaction_usage_steps if auxiliary else outcome.usage_steps
+            if type(step) is not int or not 1 <= step <= 1024 or step in seen:
+                return True
+            seen.add(step)
+            record = normalize_usage(event.get('raw'), event.get('protocol'))
+            if auxiliary:
+                record['purpose'] = 'runtime_compaction'
+                outcome.auxiliary_usage_records.append(record)
+            else:
+                outcome.usage_records.append(record)
+            # Keep ordinary usage_seq offsets stable in saved records.
+            combined_usage = outcome.usage_records + outcome.auxiliary_usage_records
+            summary = summarize_usages(combined_usage)
+            run['usage'] = summary
+            try:
+                self.store.save_usage(run['message_id'], combined_usage)
+            except Exception:
+                self.emit(run, {'type': 'status', 'text': 'Token 统计未能写入历史；当前运行期间仍可查看。'})
+            # Safe accumulated snapshot, including replies received just before cancellation.
+            self.emit(run, {'type': 'usage', 'usage': summary})
+            return True
+        if kind == 'context':
+            # R04: integers-only request breakdown; the worker already persisted it.
+            from store import Store
+            try:
+                metrics = Store._context_metrics(event.get('metrics'))
+            except (ValueError, TypeError):
+                return True
+            if not run['cancel']:
+                self.emit(run, {'type': 'context', 'metrics': metrics})
+            return True
+        if kind == 'delta':
+            # R15: streamed preview only; never stored in run['text'] or history.
+            if not run['cancel'] and (event.get('reset') is True or isinstance(event.get('text'), str)):
+                self.emit(run, {'type': 'delta', 'text': str(event.get('text', ''))[:20000],
+                                'reset': event.get('reset') is True})
+            return True
+        if kind == 'request':
+            from request_timeline import clean_event
+            try:
+                event = clean_event(event.get('event'))
+            except (ValueError, TypeError):
+                return True
+            if not run['cancel']:
+                self.emit(run, {'type': 'request', 'event': event})
+            return True
+        if kind == 'activity':
+            from activity_metrics import clean_event
+            try:
+                activity = clean_event(event.get('event'))
+            except (ValueError, TypeError):
+                return True
+            if not run['cancel']:
+                self.emit(run, {'type': 'activity', 'event': activity})
+            return True
+        if kind not in ('text', 'result', 'error', 'tool', 'status', 'memory', 'input_ack'):
+            return True
+        if run['cancel'] and kind != 'tool':
+            return True
+        if kind == 'result':
+            run['steps'] = event.get('steps')
+            outcome.final = str(event.get('text', ''))
+            if not outcome.final.strip():
+                raise ValueError('模型返回为空。')
+            if len(outcome.final) > 900000:
+                raise ValueError('结果超过工作台限制。')
+            run['text'] = outcome.final
+        elif kind == 'text':
+            segment = event.get('segment')
+            # The worker already saved public process segments separately.
+            # Only final/legacy text belongs to the answer, including on error.
+            if not (isinstance(segment, dict) and segment.get('final') is False):
+                run['text'] += str(event.get('text', ''))
+            if len(run['text']) > 900000:
+                raise ValueError('结果超过工作台限制。')
+        elif kind == 'error':
+            outcome.error = str(event.get('text', '调用失败。'))
+            code = event.get('code')
+            outcome.termination_code = (code if event.get('stage') == 'execution'
+                and code in ('step_limit', 'tree_budget', 'task_timeout') else '')
+        elif kind == 'tool':
+            saved = {k: event[k] for k in ('name', 'arguments', 'result', 'status', 'call_id') if k in event}
+            for field in ('parent_call_id', 'agent_id', 'agent_label', 'related_call_id', 'target_agent_id', 'target_agent_label'):
+                value = event.get(field)
+                if isinstance(value, str) and 0 < len(value) <= 1024:
+                    saved[field] = value
+            previous = next((item for item in run['tools'] if item.get('call_id') and item.get('call_id') == event.get('call_id')), None)
+            if previous is not None:
+                if saved.get('status') in ('complete', 'error') and saved.get('arguments') in ({}, None) and previous.get('arguments'):
+                    saved.pop('arguments', None)
+                previous.update(saved)
+            else:
+                run['tools'].append(saved)
             with self.lock:
-                status = 'cancelled' if run['cancel'] else ('error' if error else 'complete')
-                content = run['text']
-                if status == 'error':
-                    content = (content + '\n\n' if content else '') + (error or '调用失败。')
-                if status == 'cancelled':
-                    content = (content + '\n\n' if content else '') + '已停止生成。'
-                if run.get('host_result'):
-                    try:
-                        self.store.save_host_result(run['message_id'], run['host_result'])
-                        run['host_result_saved'] = True
-                    except Exception:
-                        run['host_result_saved'] = False
-                        status = 'error'
-                        warning = '副本结算记录无法写入历史，本轮标记为失败；继续前需核对最终回复中的汇入结果。'
-                        content += '\n\n' + warning
-                        self.emit(run, {'type': 'error', 'text': warning, 'stage': 'save_host_result'})
-                if status == 'complete' and native_state is not None:
-                    try:
-                        self.store.save_native_state(run['message_id'], native_state)
-                    except Exception:
-                        status = 'error'
-                        warning = '模型续接记录无法写入本机历史，本轮标记为失败；已显示的答复仍保留。'
-                        self.emit(run, {'type': 'error', 'text': warning, 'stage': 'save_native_state'})
-                        content += '\n\n' + warning
-                if run['tools']:
-                    from store import terminal_tools
-                    run['tools'] = terminal_tools(run['tools'], status)
-                    try:
-                        self.store.save_tools(run['message_id'], run['tools'])
-                    except Exception:
-                        warning = '工具明细未完整写入历史；最终答复仍单独保存。'
-                        self.emit(run, {'type': 'status', 'text': warning})
-                        content += '\n\n' + warning
+                if event.get('status') == 'waiting':
+                    run['waiting'] = event.get('call_id')
+                elif run['waiting'] and event.get('call_id') == run['waiting']:
+                    run['waiting'] = None
+        elif kind == 'input_ack':
+            ids = set(event.get('ids') or [])
+            receipts = []
+            with self.lock:
+                for item in run['inputs']:
+                    if item['id'] in ids:
+                        item['consumed'] = True
+                        if item.get('kind') == 'note':
+                            identity = 'note-' + item['id']
+                            if not any(t.get('call_id') == identity for t in run['tools']):
+                                receipt = {'name': 'user_followup', 'call_id': identity,
+                                           'arguments': followup_arguments(item), 'status': 'complete',
+                                           'result': {'ok': True, 'result': {'delivered': True,
+                                                      'send_now': item.get('send_now', False)}}}
+                                run['tools'].append(receipt)
+                                receipts.append(receipt)
+            for receipt in receipts:
+                self.emit(run, {'type': 'tool', **receipt})
+        self.emit(run, event)
+        return True
+
+    def _recover_delegation_reply(self, request, event):
+        """A journal line is not proof of completion. Never repeat an ambiguous host side effect."""
+        from delegation_client import reply_path, reply_fingerprint
+        call_id, action = event.get('call_id'), event.get('action')
+        if not isinstance(call_id, str) or not 1 <= len(call_id) <= 300 or action not in ('run', 'revise', 'read', 'review'):
+            raise ValueError('待恢复的委派请求格式无效。')
+        target = reply_path(request, call_id, action)
+        fingerprint = reply_fingerprint(request, call_id, action, event.get('arguments'))
+        try:
+            reply = json.loads(target.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            pass
+        else:
+            if (not isinstance(reply, dict) or reply.get('call_id') != call_id or reply.get('action') != action
+                    or reply.get('request_sha256') != fingerprint):
+                raise ValueError('后台重启后的委派回执绑定无法核验，已停止任务；未重新执行委派。')
+            return
+        # The old host may have executed a tool without saving its reply. A bound failure
+        # releases the surviving worker from its wait, without duplicating that operation.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        reply = {'call_id': call_id, 'action': action, 'request_sha256': fingerprint,
+                 'parent_must_stop': True, 'error_code': 'delegation_unsettled',
+                 'error': '后台重启时委派没有可核验的持久回执；本轮停止，请核对子任务状态后继续，未重复执行委派。'}
+        temporary = target.with_suffix('.tmp')
+        temporary.write_text(json.dumps(reply, ensure_ascii=False), encoding='utf-8')
+        os.replace(temporary, target)
+
+    def _settle(self, run, request, outcome):
+        """Finish a run once its worker is gone: return undelivered supplements, save the reply."""
+        final, error = outcome.final, outcome.error
+        termination_code, native_state = outcome.termination_code, outcome.native_state
+        process = run.get('process')
+        if process and process.poll() is None:
+            try:
+                self.kill_group(run)
+            except Exception:
+                pass
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if process is not None and process.poll() is None:
+            error = '执行器退出尚未确认，开发副本保留且不汇入；父任务不能继续写入。'
+            termination_code = ''
+            self.emit(run, {'type':'error','text':error,'stage':'worker_unsettled'})
+        if process:
+            for stream in (process.stdin, process.stdout):
                 try:
-                    self.store.update_message(run['message_id'], content=content[:999000], status=status)
+                    if stream and not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
+        with self.lock:
+            leftover = [item['text'] for item in run.get('inputs', []) if not item['consumed'] and item['text']]
+            returned_files = [a for item in run.get('inputs', []) if not item['consumed'] for a in item.get('attachments', [])]
+            for item in run.get('inputs', []):
+                if item['consumed'] or item.get('kind') != 'note':
+                    continue
+                receipt = {'name': 'user_followup', 'call_id': 'note-' + item['id'],
+                           'arguments': followup_arguments(item), 'status': 'cancelled',
+                           'result': {'ok': False, 'result': {'delivered': False, 'returned': True}}}
+                run['tools'].append(receipt)
+                self.emit(run, {'type': 'tool', **receipt})
+            run['waiting'] = None
+        if leftover or returned_files:
+            self.emit(run, {'type': 'status', 'text': '有补充在任务结束前未送达，已放回输入框。', 'returned_inputs': leftover,
+                            **({'returned_attachments': returned_files} if returned_files else {})})
+        shutil.rmtree(self.inbox_root / run['id'], ignore_errors=True)
+        if run.get('dev_copy'):
+            note = self._close_dev_copy(run, not run['cancel'] and not error and final is not None)
+            if note:
+                run['text'] = (run['text'] + '\n\n' if run['text'] else '') + note
+        with self.lock:
+            status = 'cancelled' if run['cancel'] else ('error' if error else 'complete')
+            content = run['text']
+            if status == 'error':
+                content = (content + '\n\n' if content else '') + (error or '调用失败。')
+            if status == 'cancelled':
+                content = (content + '\n\n' if content else '') + '已停止生成。'
+            if run.get('host_result'):
+                try:
+                    self.store.save_host_result(run['message_id'], run['host_result'])
+                    run['host_result_saved'] = True
+                except Exception:
+                    run['host_result_saved'] = False
+                    status = 'error'
+                    warning = '副本结算记录无法写入历史，本轮标记为失败；继续前需核对最终回复中的汇入结果。'
+                    content += '\n\n' + warning
+                    self.emit(run, {'type': 'error', 'text': warning, 'stage': 'save_host_result'})
+            if status == 'complete' and native_state is not None:
+                try:
+                    self.store.save_native_state(run['message_id'], native_state)
                 except Exception:
                     status = 'error'
-                    termination_code = ''
-                    self.emit(run, {'type': 'error', 'text': '结果无法写入本机历史，请检查数据目录权限或空间。'})
-                finally:
-                    run['final_content'] = content
-                    run['termination_code'] = termination_code if status == 'error' else ''
-                    run['status'] = status
+                    warning = '模型续接记录无法写入本机历史，本轮标记为失败；已显示的答复仍保留。'
+                    self.emit(run, {'type': 'error', 'text': warning, 'stage': 'save_native_state'})
+                    content += '\n\n' + warning
+            if run['tools']:
+                from store import terminal_tools
+                run['tools'] = terminal_tools(run['tools'], status)
                 try:
-                    self.long_memory.sync(run['chat_id'])
+                    self.store.save_tools(run['message_id'], run['tools'])
                 except Exception:
-                    self.emit(run, {'type':'status','text':'本轮已保存；跨会话索引暂未更新，下次启动或检索时会补建。'})
-                self.last_seen = time.monotonic()
-                self.auto_memory.wake()
+                    warning = '工具明细未完整写入历史；最终答复仍单独保存。'
+                    self.emit(run, {'type': 'status', 'text': warning})
+                    content += '\n\n' + warning
+            try:
+                self.store.update_message(run['message_id'], content=content[:999000], status=status)
+            except Exception:
+                status = 'error'
+                termination_code = ''
+                self.emit(run, {'type': 'error', 'text': '结果无法写入本机历史，请检查数据目录权限或空间。'})
+            finally:
+                run['final_content'] = content
+                run['termination_code'] = termination_code if status == 'error' else ''
+                run['status'] = status
+            try:
+                self.long_memory.sync(run['chat_id'])
+            except Exception:
+                self.emit(run, {'type':'status','text':'本轮已保存；跨会话索引暂未更新，下次启动或检索时会补建。'})
+            self.last_seen = time.monotonic()
+            self.auto_memory.wake()
+        if run.get('journal'):
+            import run_journal
+            run_journal.discard(self.data_dir, run['id'])
+        close = getattr(run.get('process'), 'close', None)
+        if close is not None:
+            close()
+
+    def adopt_runs(self):
+        """Take over runs an earlier backend left running (handover restart) or behind (crash).
+
+        Each pending turn with a journal is rebuilt from the journal; a live worker (same PID and
+        creation time) keeps being followed, a finished one is settled from what it wrote.
+        Returns the assistant message ids this backend now owns, for startup recovery to skip."""
+        import run_journal
+        adopted = []
+        for manifest_path, manifest in run_journal.manifests(self.data_dir):
+            run_id = manifest['run_id']
+            try:
+                with self.store._connection() as db:
+                    row = db.execute("SELECT m.status, m.chat_id, c.project_id FROM messages m JOIN chats c ON c.id=m.chat_id "
+                                     "WHERE m.id=? AND m.role='assistant'", (manifest['message_id'],)).fetchone()
+            except sqlite3.Error:
+                row = None
+            if (row is None or row['status'] not in ('pending', 'streaming') or row['chat_id'] != manifest['chat_id']
+                    or run_id in self.runs):
+                run_journal.discard(self.data_dir, run_id)
+                continue
+            request = dict(manifest['request'])
+            info = manifest.get('run') if isinstance(manifest.get('run'), dict) else {}
+            process = run_journal.attach(manifest)
+            alive = process.poll() is None
+            journal = run_journal.paths(self.data_dir, run_id)[1]
+            replay_until = manifest.get('handover_offset')
+            if type(replay_until) is not int or replay_until < 0:
+                # No handover record: pre-existing delegation requests are ambiguous. Replay
+                # verifies their durable replies or explicitly fails them, never redispatches.
+                replay_until = run_journal.size(journal)
+            # Consume the previous host's boundary before this host can handle fresh
+            # events. If this host then crashes, its successor must not reuse that old
+            # boundary and redispatch operations already performed by this host.
+            for key in ('handover_offset', 'handover_at', 'handover_pid'):
+                manifest.pop(key, None)
+            run_journal.write_manifest(manifest_path, manifest)
+            mode = request.get('mode') or info.get('mode') or 'full'
+            run = {'id': run_id, 'chat_id': manifest['chat_id'], 'message_id': manifest['message_id'],
+                   'status': 'running', 'events': [], 'process': process, 'group': None, 'text': '', 'cancel': False,
+                   'agent': mode != 'chat', 'tools': [],
+                   'inputs': run_journal.restore_inputs(self.inbox_root / run_id, journal, manifest.get('inputs', [])),
+                   'waiting': None, 'mode': mode,
+                   'project_id': request.get('project_id') or row['project_id'],
+                   'provider': request.get('provider') or info.get('provider'),
+                   'adopted': True, 'journal': journal, 'manifest': manifest_path, 'pump_lock': threading.Lock()}
+            if manifest.get('dev_copy'):
+                run['adopted_dev_copy'] = True
+            try:
+                (self.inbox_root / run_id).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            with self.lock:
+                self.runs[run_id] = run
+            adopted.append(manifest['message_id'])
+            threading.Thread(target=self._resume, args=(run, request, process, replay_until, alive),
+                             daemon=True, name='adopt-' + run_id[:8]).start()
+        run_journal.sweep(self.data_dir, keep=[run_id for run_id, run in self.runs.items() if run.get('adopted')])
+        return adopted
+
+    def _resume(self, run, request, process, replay_until, alive):
+        outcome = RunOutcome()
+        try:
+            self.emit(run, {'type': 'status', 'text': '工作台后台已更新；本轮任务没有中断，已由新后台接管。' if alive
+                            else '工作台后台重启期间本轮已经结束，正在按执行记录保存结果。'})
+            self._pump(run, request, process, outcome, replay_until=replay_until)
+            if run.get('handed_over'):
+                return
+            code = process.wait(timeout=10)
+            if not run['cancel'] and outcome.final is None and not outcome.error:
+                outcome.error = (f'执行器在返回结果前退出（退出码 {code}，后台重启后接管）。' if alive
+                                 else '后台重启期间执行器已退出，没有取得完整结果；已保留执行记录中的内容。')
+                self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'worker_exit'})
+        except Exception as exc:
+            if not run['cancel']:
+                detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                outcome.error = '本机执行阶段失败：' + detail[:250]
+                self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'local_worker'})
+        finally:
+            if not run.get('handed_over'):
+                if run.get('adopted_dev_copy') and outcome.final is not None:
+                    outcome.final += '\n\n（后台重启后接管：本轮的开发副本没有自动汇入，请到副本中核对改动。）'
+                    run['text'] = (run.get('text') or '') + '\n\n（后台重启后接管：本轮的开发副本没有自动汇入，请到副本中核对改动。）'
+                self._settle(run, request, outcome)
+
+    def _handover_reason(self, run):
+        """Why a running run cannot be left to the next backend ('' when it can)."""
+        if run.get('process') is None or not run.get('manifest') or run.get('pump_lock') is None:
+            return '正在准备'
+        if run.get('waiting_calls'):
+            return '正在等子任务'
+        if run.get('dev_copy') or run.get('dev_copy_plan') or run.get('adopted_dev_copy'):
+            return '在开发副本中修改'
+        return ''
+
+    def _hand_over(self, run):
+        """Leave a running worker to the next backend; only plain top-level runs qualify."""
+        if run.get('handed_over'):
+            return True
+        if run.get('parent_run_id') or self._handover_reason(run):
+            return False
+        lock = run['pump_lock']
+        if not lock.acquire(timeout=5):
+            return False
+        try:
+            import run_journal
+            with self.lock:
+                if run['status'] != 'running' or run['cancel'] or self._handover_reason(run):
+                    return False
+                offset = run.get('journal_offset', 0)
+                inputs = json.loads(json.dumps(run.get('inputs', []), ensure_ascii=False))
+            manifest = run_journal.read_manifest(run['manifest'])
+            if manifest is None:
+                return False
+            manifest.update(handover_offset=offset, handover_at=time.time(), handover_pid=os.getpid(), inputs=inputs)
+            run_journal.write_manifest(run['manifest'], manifest)
+            run['handed_over'] = True
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            lock.release()
+
+    def handover_blockers(self):
+        """What a restart for a code update would still interrupt (labels for the launcher)."""
+        with self.lock:
+            runs = [r for r in self.runs.values() if r['status'] == 'running' and not r.get('parent_run_id')]
+        labels = []
+        for run in runs:
+            reason = self._handover_reason(run)
+            if not reason:
+                continue
+            try:
+                title = self.store.chat_header(run['chat_id']).get('title') or '对话'
+            except (ValueError, KeyError, sqlite3.Error):
+                title = '对话'
+            labels.append('「' + title[:30] + '」（' + reason + '）')
+        if self.terminals.busy():
+            labels.append('CLI 原生终端')
+        if self.handoffs.busy():
+            labels.append('历史接续整理')
+        import mcp_plugins
+        if mcp_plugins.has_active_install(self.data_dir):
+            labels.append('插件安装')
+        return labels
 
     def kill_group(self, run):
         process = run.get('process')
@@ -1479,7 +1754,8 @@ class Workbench:
                 if run['waiting']:
                     raise ValueError('agy 正在等待回答，请先回答当前问题。')
                 control = {'id': uuid.uuid4().hex, 'kind': 'flush', 'text': '', 'send_now': True, 'input_id': flush_id}
-                target = inbox / (f'{len(run["inputs"]) + 1:06d}-flush-' + control['id'] + '.json')
+                import run_journal
+                target = run_journal.next_input_path(inbox, suffix='-flush-' + control['id'])
                 temporary = target.with_suffix('.tmp')
                 temporary.write_text(json.dumps(control), encoding='utf-8')
                 os.replace(temporary, target)
@@ -1495,9 +1771,10 @@ class Workbench:
                 item['attachments'] = metadata
             if run['waiting']:
                 item['question_id'] = run['waiting']
-            target = inbox / f'{len(run["inputs"]) + 1:06d}.json'
+            import run_journal
+            target = run_journal.next_input_path(inbox)
             temporary = target.with_suffix('.tmp')
-            wire = {key: item[key] for key in ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id') if key in item}
+            wire = {key: item[key] for key in ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments') if key in item}
             if blocks:
                 wire['blocks'] = blocks
             temporary.write_text(json.dumps(wire, ensure_ascii=False), encoding='utf-8')
@@ -1507,11 +1784,11 @@ class Workbench:
         self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
         return {key: item[key] for key in keys if key in item and key != 'text'}
 
-    def _clear_inboxes(self):
+    def _clear_inboxes(self, keep=()):
         # Transient per-run input queues; only this workbench's 32-hex run directories are removed.
         if self.inbox_root.is_dir():
             for entry in self.inbox_root.iterdir():
-                if entry.is_dir() and re.fullmatch(r'[0-9a-f]{32}', entry.name):
+                if entry.is_dir() and re.fullmatch(r'[0-9a-f]{32}', entry.name) and entry.name not in keep:
                     shutil.rmtree(entry, ignore_errors=True)
 
     def busy(self):
@@ -1557,7 +1834,12 @@ class Workbench:
                 pass
         self.runtime_files.clear()
 
-    def shutdown(self):
+    def shutdown(self, handover=False):
+        """Stop this backend. With ``handover`` (a restart for a code update) plain running turns are
+        left to their workers and the next backend adopts them; everything else is stopped."""
+        if handover:
+            self.handover_requested = True
+        handover = self.handover_requested
         self.remove_runtime_files()
         self.terminals.shutdown()
         self.handoffs.stop()
@@ -1566,6 +1848,8 @@ class Workbench:
         mcp_plugins.shutdown(self.data_dir)
         for run in list(self.runs.values()):
             if run['status'] == 'running':
+                if run.get('handed_over') or (handover and self._hand_over(run)):
+                    continue
                 try:
                     self.cancel(run['id'])
                 except Exception:
@@ -1994,7 +2278,7 @@ class Handler(BaseHTTPRequestHandler):
             if route.path in ('/api/work-items', '/api/work-item', '/api/work-item/for-chat', '/api/work-items/unclassified', '/api/organization'):
                 from organization_store import http_get
                 data = http_get(self.app, route.path, route.query)
-            elif route.path in ('/api/work-graph', '/api/work-node', '/api/work-node/for-chat'):
+            elif route.path in ('/api/work-graph', '/api/work-node', '/api/work-node/for-chat', '/api/work-graph/removed'):
                 import work_graph
                 data = work_graph.http_get(self.app, route.path, route.query)
             elif route.path in ('/api/work-tree', '/api/work-inbox', '/api/work-goal'):
@@ -2030,7 +2314,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = win_theme.current()
                 data['preference'] = ui_theme.load(self.app.data_dir)
             elif route.path == '/api/ping':
-                data = {'ok': True, 'version': VERSION, 'pid': os.getpid(), 'stale': backend_stale(), 'busy': self.app.busy()}
+                busy = self.app.busy()
+                data = {'ok': True, 'version': VERSION, 'pid': os.getpid(), 'stale': backend_stale(), 'busy': busy,
+                        # A restart for a code update keeps running turns (handover); these would still stop.
+                        'handover': True, 'handover_blocked': self.app.handover_blockers() if busy else []}
             elif route.path == '/api/plugins':
                 import work_plugins
                 data = work_plugins.catalog(self.app.data_dir)
@@ -2077,13 +2364,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('归档筛选无效。')
                 data = self.app.store.recent_chats(limit=int(q.get('limit', '10')),
                     offset=int(q.get('offset', '0')), archived=q.get('archived') == 'true',
-                    query=q.get('q', ''))
+                    query=q.get('q', ''), **({'project_id': q['project_id']} if 'project_id' in q else {}))
             elif route.path == '/api/runs/active':
-                # Sidebar "running" group: top-level human chats with a live run (any window).
+                # Sidebar / phone "running" group and phone notifications: top-level human chats with a live run
+                # (any window). A sub-agent's chats and 辅助工作 (tests, probes a model started) stay out of it.
                 with self.app.lock:
                     live = [(r['chat_id'], r['id'], bool(r.get('waiting'))) for r in self.app.runs.values() if r['status'] == 'running']
                 headers = {c['id']: c for c in self.app.store.chat_headers([c for c, _, _ in live])}
-                data = {'runs': [dict(headers[c], run_id=i, waiting=w) for c, i, w in live if c in headers]}
+                auxiliary = {p['id'] for p in self.app.store.projects() if p.get('kind') == 'auxiliary'}
+                data = {'runs': [dict(headers[c], run_id=i, waiting=w) for c, i, w in live if c in headers
+                                 and headers[c].get('origin', 'human') != 'delegation' and headers[c].get('project_id') not in auxiliary]}
             elif route.path == '/api/chats':
                 # Delegated child chats live inside their parent conversation, not the sidebar.
                 data = {'chats': [c for c in self.app.store.chats(q.get('project_id')) if c.get('origin','human') != 'delegation']}
@@ -2173,7 +2463,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = http_post(self.app, path, body, route.query)
             elif path in ('/api/work-node', '/api/work-node/update', '/api/work-node/move', '/api/work-node/merge', '/api/work-node/accept',
                           '/api/work-node/reopen', '/api/work-node/plan', '/api/work-node/refile', '/api/work-node/chat',
-                          '/api/work-graph/import', '/api/work-graph/import-status', '/api/work-node/pin', '/api/work-graph/unpin'):
+                          '/api/work-graph/import', '/api/work-graph/import-status', '/api/work-node/pin', '/api/work-graph/unpin',
+                          '/api/work-node/remove', '/api/work-node/restore'):
                 import work_graph
                 data = work_graph.http_post(self.app, path, body)
             elif path in ('/api/workstream', '/api/workstreams/import', '/api/work-goal/move', '/api/work-goal/accept', '/api/work-goal/reopen', '/api/work-goal/plan'):
@@ -2429,8 +2720,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/runtime-file':
                 data = self.app.attach_runtime_file(body.get('path'))
             elif path == '/api/shutdown':
+                # handover: the launcher restarts an outdated backend; running turns continue in the next one.
                 data = {'ok': True}
-                self.app.shutdown()
+                self.app.shutdown(handover=body.get('handover') is True)
             else:
                 return self.respond(404, {'error': '接口不存在。'})
             self.respond(200, data)
@@ -2480,7 +2772,9 @@ def main():
         except OSError:
             return 0
     app = Workbench(args.data_dir, worker=args.worker)
-    app.store.recover_interrupted()
+    # Runs an earlier backend handed over (or left behind) continue here; only the rest are closed as interrupted.
+    adopted = app.adopt_runs()
+    app.store.recover_interrupted(exclude=adopted)
     if not app.store.projects():
         from workspace_paths import default_workspace_path
         daily = default_workspace_path(args.data_dir)
@@ -2501,6 +2795,12 @@ def main():
         except (OSError, ValueError):
             pass  # the host reports "not running"; the server itself stays usable
     atexit.register(app.shutdown)
+    # The src/ move left one-line forwarding files here for processes started before it. The real backend
+    # (configured data dir, not a test instance) removes them; the processes that needed them are gone by then.
+    if args.data_dir.resolve() == Path(DEFAULT_DATA).resolve():
+        cleanup = threading.Timer(20, mw_paths.remove_transition_shims)
+        cleanup.daemon = True
+        cleanup.start()
     if not args.worker and not args.no_background_memory:app.auto_memory.start()
 
     def idle():

@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from store import Store
 import session_closeout
 
@@ -47,5 +48,5 @@ closeout(chat2, summary='工具卡片嵌套显示子代理', changes=['static/ap
 goal('随便问问')  # auto-created, never substantive → "只聊过" group
 (project_dir / 'status').mkdir(parents=True, exist_ok=True)
 (project_dir / 'status' / 'work_items.json').write_text(json.dumps({'work_items': [
-    {'id': 'X-1', 'title': '微信读取', 'workstream': '微信与本机工具'}]}, ensure_ascii=False), encoding='utf-8')
+    {'id': 'X-1', 'title': '文档读取', 'workstream': '文档与本机工具'}]}, ensure_ascii=False), encoding='utf-8')
 print(json.dumps(out, ensure_ascii=False))

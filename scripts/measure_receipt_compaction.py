@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 def command_fixture(index=0):
     text = 'synthetic %d: 中文  "\\😀\nOK\n' % index
@@ -58,7 +59,7 @@ def measure(baseline_path):
     def stats(v): return dict(model_view_chars=sum(v), cumulative_replay_chars=sum(sum(v[:i+1]) for i in range(len(v))))
     a,b = stats(old),stats(new)
     return dict(metric='Unicode JSON characters, not tokens/speed; cumulative prefix replay after every receipt', baseline_module=str(path),
-        baseline_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), current_sha256=hashlib.sha256((ROOT/'tool_model_view.py').read_bytes()).hexdigest(),
+        baseline_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), current_sha256=hashlib.sha256((mw_paths.module_file('tool_model_view')).read_bytes()).hexdigest(),
         fixture_sha256=hashlib.sha256(wire(rows).encode()).hexdigest(), receipts=len(rows), baseline=a, current=b, saved={k:a[k]-b[k] for k in a},
         per_receipt=[dict(tool=n, baseline_chars=x,current_chars=y,saved_chars=x-y) for (n,_),x,y in zip(rows,old,new)])
 

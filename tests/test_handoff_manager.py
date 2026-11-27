@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import handoff_manager
 from handoff_manager import HandoffManager
 from handoff_store import HandoffStore
@@ -94,7 +95,7 @@ class HandoffManagerTests(unittest.TestCase):
         settings.write_text('{}', encoding='utf-8')
         (bootstrap / 'sitecustomize.py').write_text(
             'import sys,socket,os\nfrom pathlib import Path\nsys.dont_write_bytecode=True\n'
-            'import local_settings\nlocal_settings.SETTINGS_FILE=Path(' + repr(str(settings)) + ')\n'
+            'import mw_paths,local_settings\nlocal_settings.SETTINGS_FILE=Path(' + repr(str(settings)) + ')\n'
             '_connect=socket.socket.connect\n_allowed=("127.0.0.1",' + str(self.httpd.server_port) + ')\n'
             'def connect(self,address):\n'
             '    if not isinstance(address,tuple) or address[:2]!=_allowed: raise OSError("non-fixture socket denied")\n'

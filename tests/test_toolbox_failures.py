@@ -14,8 +14,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / 'native_tools.py').exists())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p/'mw_paths.py').exists())
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import local_settings
 import native_tools
 import transport

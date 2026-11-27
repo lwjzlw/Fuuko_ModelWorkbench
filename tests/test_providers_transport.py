@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import providers as registry
 import transport
 
@@ -77,7 +78,7 @@ class RegistryTests(unittest.TestCase):
         self.assertIn('未设置固定等待时限',caught.exception.message)
         self.assertNotIn(KEY,caught.exception.message)
     def test_fresh_worker_process_reads_current_timeout_configuration(self):
-        script='import providers,sys; providers.configure(sys.argv[1]); print(providers.get_provider("custom")["timeout_seconds"])'
+        script='import mw_paths,providers,sys; providers.configure(sys.argv[1]); print(providers.get_provider("custom")["timeout_seconds"])'
         for fields,expected in (({},0),({'timeout_seconds':120},120)):
             registry.save_provider({**record(),**fields})
             # A fresh Python import is the same configuration boundary used by

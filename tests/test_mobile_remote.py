@@ -11,10 +11,12 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from mobile_remote.gateway import Gateway, RemoteError, make_server
 import mw
 import server
@@ -116,6 +118,12 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.assertEqual(self.request(path='/api/chat?id=a&id=b')[0], 400)
         self.assertEqual(self.request(path='/api/chats/recent?q=' + 'a' * 4001)[0], 400)
         self.assertEqual(self.client.reads, [])
+
+    def test_recent_search_forwards_the_selected_project_and_cursor(self):
+        query = {'project_id': 'selected-project', 'q': 'needle phrase', 'offset': '40', 'limit': '40', 'archived': 'false'}
+        status, _, result = self.request(path='/mw/api/chats/recent?' + urlencode(query))
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.client.reads, [('/api/chats/recent', query)])
 
     def test_mutation_fields_mode_ids_and_framing(self):
         cases = [('/api/shutdown', {}, 404), ('/api/send', {'text': 'ok', 'mode': 'elevated'}, 400),
@@ -337,6 +345,30 @@ class GatewayEndToEndTests(HttpHelper, unittest.TestCase):
         self.assertEqual(len(self.get('/api/chat?id=' + chat['id'])['chat']['messages']), 4)
         recent = self.get('/api/chats/recent?limit=40')
         self.assertIn(chat['id'], [c['id'] for c in recent['chats']])
+
+    def test_project_search_filters_before_pagination_through_the_gateway(self):
+        marker = 'search-' + uuid.uuid4().hex
+        wanted_dir, other_dir = self.root / ('wanted-' + marker), self.root / ('other-' + marker)
+        wanted_dir.mkdir(); other_dir.mkdir()
+        wanted = self.app.store.add_project('Selected search project', str(wanted_dir))
+        other = self.app.store.add_project('Other search project', str(other_dir))
+        expected = set()
+        for i in range(45):
+            chat = self.app.store.create_chat(wanted['id'], 'fixture', 'fixture-model', title=f'{marker} wanted {i}')
+            expected.add(chat['id'])
+        # Newer matching chats from another project fill the first global page.
+        for i in range(40):
+            self.app.store.create_chat(other['id'], 'fixture', 'fixture-model', title=f'{marker} other {i}')
+        query = {'project_id': wanted['id'], 'q': marker, 'limit': '40', 'offset': '0', 'archived': 'false'}
+        first = self.get('/mw/api/chats/recent?' + urlencode(query))
+        self.assertEqual(len(first['chats']), 40)
+        self.assertEqual(first['next_offset'], 40)
+        second = self.get('/mw/api/chats/recent?' + urlencode({**query, 'offset': '40'}))
+        self.assertEqual(len(second['chats']), 5)
+        self.assertIsNone(second['next_offset'])
+        found = first['chats'] + second['chats']
+        self.assertEqual({chat['id'] for chat in found}, expected)
+        self.assertEqual({chat['project_id'] for chat in found}, {wanted['id']})
 
     def test_question_answer_roundtrip_and_stale_question_refusal(self):
         chat = self.new_chat()

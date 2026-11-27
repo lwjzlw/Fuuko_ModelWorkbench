@@ -502,6 +502,16 @@ time, #syncTime, .quota-number, .quota-figure-sub, .quota-window strong,
   align-items: center;
 }
 .chat-row:last-child { border-bottom-color: transparent; }
+/* 搜索命中会话里的内容：显示命中处前后的文字；打开后滚到那条消息并闪一下。 */
+.chat-row .match { display: block; grid-column: 1 / -1; margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: var(--muted, #6b6b6b);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-row .match b { font-weight: 600; margin-right: 2px; }
+.chat-row .match mark { background: color-mix(in srgb, #e8b931 45%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
+@keyframes search-hit { 0%, 60% { background: color-mix(in srgb, #e8b931 22%, transparent); } 100% { background: transparent; } }
+.message.search-hit { animation: search-hit 2.6s ease-out; border-radius: 12px; }
+.aux-dialog .aux-list { display: grid; gap: 6px; margin: 10px 0 14px; max-height: 55vh; overflow-y: auto; }
+.aux-dialog .aux-item { display: grid; gap: 2px; text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line, #ddd); background: transparent; color: inherit; font: inherit; }
+.aux-dialog .aux-item span { font-size: 12px; color: var(--muted, #6b6b6b); }
 .chat-row:active:not(:disabled) {
   border-radius: var(--r-md);
   border-bottom-color: transparent;

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import harness_eval
 import native_tools
 import ai_platform_bridge
@@ -18,7 +19,7 @@ class HarnessPlatformTests(unittest.TestCase):
     def test_report_contains_verified_shared_sources_manifest_and_bridge(self):
         hashes = harness_eval.code_hashes()
         self.assertEqual(hashes["ai_platform_bridge.py"],
-                         hashlib.sha256((ROOT / "ai_platform_bridge.py").read_bytes()).hexdigest())
+                         hashlib.sha256((mw_paths.module_file("ai_platform_bridge")).read_bytes()).hexdigest())
         root = ai_platform_bridge.platform_root()
         snapshot = ai_platform_bridge.platform_snapshot()
         expected = {"ai_platform/" + Path(path).relative_to(root).as_posix(): digest

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import work_plugins  # noqa: E402
 import local_settings  # noqa: E402
 import worker  # noqa: E402
@@ -23,8 +24,7 @@ from store import Store  # noqa: E402
 PACK_TOOLS = {'document_read', 'table_info', 'table_read', 'git_status', 'git_log', 'git_diff',
               'web_read', 'papers_search', 'paper_lookup', 'skill_list', 'skill_read',
               'dsh_catalog', 'dsh_describe', 'dsh_call', 'music_score_example', 'music_score_validate',
-              'music_reaper_doctor', 'music_score_build', 'music_score_guide', 'music_score_render',
-              'wechat_status', 'wechat_sessions', 'wechat_export'}
+              'music_reaper_doctor', 'music_score_build', 'music_score_guide', 'music_score_render'}
 EXTENSION_TOOLS = {'plugin_catalog', 'plugin_install', 'plugin_install_status', 'plugin_enable',
                    'plugin_tools', 'plugin_call'}
 
@@ -62,13 +62,20 @@ class ToolboxTests(unittest.TestCase):
         self.assertFalse(chat & {'toolbox', 'toolbox_call'})
 
     def test_modes_limit_what_the_toolbox_offers(self):
+        import plugin_office
         read = self.tools('read').toolbox
         # page_screenshot / vision tools depend on a local browser and an image-capable model.
         vision = {'page_screenshot', 'view_image', 'video_frames', 'audio_view', 'media_info', 'screen_capture'}
-        self.assertEqual(set(read.entries) - vision, {'document_read', 'table_info', 'table_read', 'git_status', 'git_log', 'git_diff',
-                                             'skill_list', 'skill_read', 'office_inspect', 'music_score_example', 'music_score_guide', 'music_score_validate', 'music_score_review', 'music_score_theory'})
+        expected_read = {'document_read', 'table_info', 'table_read', 'git_status', 'git_log', 'git_diff',
+                         'skill_list', 'skill_read', 'music_score_example', 'music_score_guide',
+                         'music_score_validate', 'music_score_review', 'music_score_theory'}
+        expected_full = set(PACK_TOOLS | EXTENSION_TOOLS)
+        if plugin_office.available(None):
+            expected_read.add('office_inspect')
+            expected_full |= {'office_create', 'office_edit'}
+        self.assertEqual(set(read.entries) - vision, expected_read)
         full = self.tools('full').toolbox
-        self.assertTrue(PACK_TOOLS | EXTENSION_TOOLS | {'office_create', 'office_edit'} <= set(full.entries))
+        self.assertTrue(expected_full <= set(full.entries))
         with self.assertRaises(ToolError) as caught:
             self.tools('read').call('toolbox_call', {'tool': 'web_read', 'arguments': {'url': 'https://example.org'}})
         self.assertEqual(caught.exception.code, 'toolbox_unknown')
@@ -119,44 +126,6 @@ class ToolboxTests(unittest.TestCase):
         native.call('toolbox', {'action': 'describe', 'pack': 'git'})
         native.call('toolbox_call', {'tool': 'document_read', 'arguments': {'path': 'notes.txt'}})
         self.assertEqual(native.schemas, before)
-
-    def test_wechat_pack_contract(self):
-        """The native full toolbox can diagnose an empty source without reading any host account."""
-        import plugin_wechat
-
-        rows = {row['id']: row for row in work_plugins.catalog(self.data)['plugins']}
-        self.assertIn('wechat', rows)
-        self.assertEqual(rows['wechat']['name'], '微信记录')
-        self.assertEqual(rows['wechat']['modes'], ['full'])
-        names = {'wechat_status', 'wechat_sessions', 'wechat_export'}
-        self.assertEqual(set(rows['wechat']['tools']), names)
-        for mode in ('chat', 'read'):
-            limited = self.tools(mode)
-            self.assertFalse(names & limited.callable_names(), mode)
-            self.assertNotIn('wechat', limited.toolbox.packs)
-        with patch.object(plugin_wechat.store, 'find_accounts', side_effect=AssertionError('host account scan')):
-            native = self.tools('full')
-            self.assertIn('微信聊天记录→wechat', native.toolbox.directory())
-            hits = native.call('toolbox', {'action': 'search', 'query': '微信聊天记录'})['matches']
-            self.assertTrue(names <= {row['tool'] for row in hits})
-            export = native.call('toolbox', {'action': 'describe', 'tool': 'wechat_export'})
-            envelope = {'tool': 'wechat_status', 'arguments': {'source_dir': str(self.project)}}
-            receipt = native.call('toolbox_call', envelope)
-        self.assertEqual((receipt['pack'], receipt['tool']), ('wechat', 'wechat_status'))
-        self.assertFalse(receipt['result']['export_available'])
-        self.assertEqual(export['pack'], 'wechat')
-        self.assertEqual(export['parameters']['required'], ['chat'])
-        self.assertEqual(export['parameters']['properties']['format']['enum'],
-                         ['markdown', 'html', 'json'])
-        self.assertIn('source_dir', export['parameters']['properties'])
-        work_plugins.set_enabled(self.data, 'wechat', False)
-        with patch.object(plugin_wechat, 'call', side_effect=AssertionError('disabled handler')):
-            with self.assertRaises(ToolError) as caught:
-                native.call('toolbox_call', envelope)
-        self.assertEqual(caught.exception.code, 'plugin_disabled')
-        disabled = self.tools('full')
-        self.assertFalse(names & disabled.callable_names())
-        self.assertNotIn('微信聊天记录→wechat', disabled.toolbox.directory())
 
     def test_doctor_refreshes_switches_without_changing_this_turn_tools(self):
         native = self.tools('full')

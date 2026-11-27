@@ -27,6 +27,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate_handoff_continuity as base  # noqa: E402
 

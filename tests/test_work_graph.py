@@ -8,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from store import Store
 from organization_store import OrganizationError
 import plugin_session
@@ -124,6 +125,129 @@ class WorkGraphTests(unittest.TestCase):
         self.assertTrue(done['result'].startswith('[用户验收] 合成收尾'))
         self.assertEqual([r for r in self.graph.graph()['inbox'] if r['kind'] == 'node'], [])
 
+    def test_a_continuation_starts_on_its_source_node(self):
+        source = self.chat(self.a, '源会话')
+        self.closeout(self.a, source, work_path='工作台/界面/工作地图', pending=['重开后验收'])
+        follow = self.store.continue_chat(source['id'])
+        self.assertEqual(self.graph.for_chat(follow['id'])['node']['path'], ['工作台', '界面', '工作地图'])
+        self.assertIn(follow['id'], [c['id'] for c in self.nodes()[('工作台', '界面', '工作地图')]['chats']])
+        # A closeout without a path in the continuation files there instead of waiting in 待归入 ...
+        self.store.add_message(follow['id'], 'user', '合成请求')
+        ack = self.closeout(self.a, follow, summary='接着做完')
+        self.assertEqual((ack['work_node']['path'], ack['work_node']['filed_by']), (['工作台', '界面', '工作地图'], 'fallback'))
+        # ... until its assistant names other work: then the chat follows that.
+        self.closeout(self.a, follow, work_path='工作台/界面/按钮整理')
+        self.assertEqual(self.graph.for_chat(follow['id'])['node']['path'], ['工作台', '界面', '按钮整理'])
+        # Nothing to inherit: no node. Continuing into 辅助工作 (tests, probes): none either.
+        bare = self.store.continue_chat(self.chat(self.a, '无节点')['id'])
+        self.assertIsNone(self.graph.for_chat(bare['id'])['node'])
+        aux = self.store.auxiliary_project(self.a['id'], '探测')
+        probe = self.store.continue_chat(source['id'], project_id=aux['id'])
+        self.assertIsNone(self.graph.for_chat(probe['id'])['node'])
+
+    def test_refiling_gives_each_node_its_own_newest_record(self):
+        chat = self.chat(self.a)
+        self.closeout(self.a, chat, work_path='猫娘/跨端同步', pending=['实机体验跨端同步'], next_action='重启后体验')
+        self.closeout(self.a, chat, work_path='猫娘/跨端同步', pending=['确认不再截断'], next_action='验证无步骤上限')
+        source = self.nodes()[('猫娘', '跨端同步')]
+        newest, older = [c['id'] for c in self.graph.node(source['id'])['node']['contributions']]
+        # The newer record is split out to its own node: each node shows its own newest record, not the same one twice.
+        self.graph.refile({'closeout_id': newest, 'path': '猫娘/步骤预算'})
+        nodes = self.nodes()
+        fields = lambda n: (n['state'], n['waiting_on'], n['next_action'])
+        self.assertEqual(fields(nodes[('猫娘', '步骤预算')]), ('waiting', '确认不再截断', '验证无步骤上限'))
+        self.assertEqual(fields(nodes[('猫娘', '跨端同步')]), ('waiting', '实机体验跨端同步', '重启后体验'))
+        # Its only record moved away too: nothing waits there any more.
+        self.graph.refile({'closeout_id': older, 'path': '猫娘/其他'})
+        self.assertEqual(fields(self.nodes()[('猫娘', '跨端同步')]), ('open', '', ''))
+        # What the user changed after the record is theirs: moving the record leaves it alone.
+        self.closeout(self.a, chat, work_path='桌宠/动作', pending=['看动画'], next_action='调速度')
+        node = self.nodes()[('桌宠', '动作')]
+        self.graph.update({'id': node['id'], 'revision': node['revision'], 'next_action': '先换素材'})
+        record = self.graph.node(node['id'])['node']['contributions'][0]['id']
+        self.graph.refile({'closeout_id': record, 'path': '桌宠/素材'})
+        self.assertEqual(fields(self.nodes()[('桌宠', '动作')]), ('open', '', '先换素材'))
+
+    def test_merging_follows_the_newer_work_merged_in(self):
+        first, second = self.chat(self.a), self.chat(self.b)
+        self.closeout(self.a, first, work_path='甲/旧', pending=['旧事'], next_action='旧下一步')
+        self.closeout(self.b, second, work_path='乙/新', pending=['新事'], next_action='新下一步')
+        nodes = self.nodes()
+        new, old = nodes[('乙', '新')], nodes[('甲', '旧')]
+        self.graph.merge({'id': new['id'], 'revision': new['revision'], 'into': old['id']})
+        merged = self.nodes()[('甲', '旧')]
+        self.assertEqual((merged['waiting_on'], merged['next_action'], merged['contributions']), ('新事', '新下一步', 2))
+        # Older work merged into a node with newer work: the target keeps showing its own newest record.
+        self.closeout(self.a, first, work_path='丙/早', pending=['早事'])
+        self.closeout(self.a, first, work_path='丙/晚', pending=['晚事'], next_action='晚下一步')
+        nodes = self.nodes()
+        early, late = nodes[('丙', '早')], nodes[('丙', '晚')]
+        self.graph.merge({'id': early['id'], 'revision': early['revision'], 'into': late['id']})
+        self.assertEqual((self.nodes()[('丙', '晚')]['waiting_on'], self.nodes()[('丙', '晚')]['next_action']), ('晚事', '晚下一步'))
+        # An accepted target stays done when newer work is merged into it.
+        late = self.nodes()[('丙', '晚')]
+        self.graph.accept({'id': late['id'], 'revision': late['revision']})
+        self.closeout(self.a, first, work_path='丙/补充', pending=['补充的事'])
+        extra, late = self.nodes()[('丙', '补充')], self.nodes()[('丙', '晚')]
+        self.graph.merge({'id': extra['id'], 'revision': extra['revision'], 'into': late['id']})
+        self.assertEqual(self.nodes()[('丙', '晚')]['state'], 'done')
+
+    def test_removed_nodes_are_listed_and_can_come_back(self):
+        with self.store.organization.connection(True) as db:
+            leaf = self.graph.resolve(db, '甲/子/孙')
+            child = self.graph._node(db, leaf['parent_id'])
+            other = self.graph.resolve(db, '乙/合并源')
+            target = self.graph.resolve(db, '乙/合并目标')
+        removed = self.graph.update({'id': child['id'], 'revision': child['revision'], 'archived': True})['node']
+        self.graph.merge({'id': other['id'], 'revision': other['revision'], 'into': target['id']})
+        listed = self.graph.removed()['nodes']
+        # The merged node lives on in its target; only the removed one is offered back, with what hangs below it.
+        self.assertEqual([(n['title'], n['path'], n['descendants']) for n in listed], [('子', ['甲', '子'], 1)])
+        self.assertNotIn(('甲', '子'), self.nodes())
+        # A new node took the name meanwhile: restoring is refused with a clear conflict, not a database error.
+        with self.store.organization.connection(True) as db:
+            twin = self.graph._create(db, child['parent_id'], '子', 'user')
+        with self.assertRaises(OrganizationError) as caught:
+            self.graph.update({'id': child['id'], 'revision': removed['revision'], 'archived': False})
+        self.assertEqual(caught.exception.code, 'conflict')
+        self.graph.update({'id': twin['id'], 'revision': twin['revision'], 'title': '子二'})
+        back = self.graph.update({'id': child['id'], 'revision': removed['revision'], 'archived': False})['node']
+        self.assertFalse(back['archived'])
+        self.assertIn(('甲', '子', '孙'), self.nodes())
+        self.assertEqual(self.graph.removed()['nodes'], [])
+
+    def test_delete_with_or_without_the_subtree(self):
+        with self.store.organization.connection(True) as db:
+            leaf = self.graph.resolve(db, '丙/中/叶')
+            middle = self.graph._node(db, leaf['parent_id'])
+            top = self.graph._node(db, middle['parent_id'])
+            self.graph.resolve(db, '丙/叶')  # a name the lifted child would clash with
+        # Default: the node and everything below it go together; nothing floats up to the top level.
+        gone = self.graph.remove({'id': middle['id'], 'revision': middle['revision']})
+        self.assertEqual((gone['moved_children'], gone['removed_below']), ([], 1))
+        paths = self.nodes()
+        self.assertNotIn(('丙', '中'), paths)
+        self.assertFalse(any(path[-1] == '叶' and len(path) == 1 for path in paths), 'no loose fragments: ' + repr(paths))
+        back = self.graph.restore({'id': middle['id'], 'revision': gone['node']['revision']})['node']
+        self.assertIn(('丙', '中', '叶'), self.nodes())
+        # Only this one: its children move up a level; a name clash there is refused before anything changes.
+        with self.assertRaises(OrganizationError) as caught:
+            self.graph.remove({'id': middle['id'], 'revision': back['revision'], 'keep_children': True})
+        self.assertEqual(caught.exception.code, 'conflict')
+        self.assertIn(('丙', '中', '叶'), self.nodes())
+        clash = self.nodes()[('丙', '叶')]
+        self.graph.update({'id': clash['id'], 'revision': clash['revision'], 'title': '叶二'})
+        lifted = self.graph.remove({'id': middle['id'], 'revision': back['revision'], 'keep_children': True})
+        self.assertEqual(lifted['moved_children'], [leaf['id']])
+        self.assertIn(('丙', '叶'), self.nodes())
+        self.assertNotIn(('丙', '中'), self.nodes())
+        # Undo: the node comes back and the lifted children return under it.
+        undone = self.graph.restore({'id': middle['id'], 'revision': lifted['node']['revision'], 'children': lifted['moved_children']})
+        self.assertEqual(undone['moved_back'], [leaf['id']])
+        self.assertIn(('丙', '中', '叶'), self.nodes())
+        self.assertNotIn(('丙', '叶'), self.nodes())
+        self.assertEqual(top['title'], '丙')
+
     def test_dragged_positions_are_kept_cleared_by_moves_and_validated(self):
         with self.store.organization.connection(True) as db:
             child = self.graph.resolve(db, '甲/子')
@@ -168,10 +292,10 @@ class WorkGraphTests(unittest.TestCase):
     def test_import_status_file(self):
         status = Path(self.a['path']) / 'status'; status.mkdir()
         (status / 'work_items.json').write_text(json.dumps({'work_items': [
-            {'id': 'X-1', 'title': '微信读取', 'workstream': '本机工具'}, {'id': 'X-2', 'title': '工作地图', 'workstream': '界面'}]}, ensure_ascii=False), encoding='utf-8')
+            {'id': 'X-1', 'title': '文档读取', 'workstream': '本机工具'}, {'id': 'X-2', 'title': '工作地图', 'workstream': '界面'}]}, ensure_ascii=False), encoding='utf-8')
         self.assertEqual(self.graph.import_status_file({'project_id': self.a['id']})['created'], 4)
         self.assertEqual(self.graph.import_status_file({'project_id': self.a['id']})['created'], 0, 'idempotent')
-        self.assertIn(('本机工具', '微信读取'), self.nodes())
+        self.assertIn(('本机工具', '文档读取'), self.nodes())
 
 
 if __name__ == '__main__':

@@ -4,9 +4,7 @@
 
 ## 在 CLI 里直接调用工作台专用工具
 
-在项目终端运行 `mw tool search 关键词 --json`，用 `mw tool describe 工具名 --json` 看参数，再用 `mw tool call 工具名 --input 参数文件 --json` 执行。省略参数文件即传空对象。工作台的 CLI 聊天提示会介绍这个入口，独立终端也能使用。微信工具默认直读可用来源，指定 `freshness=cache` 可限定为纯数据库读取。[参数、权限及示例](MW_CLI.md#从其他-cli-直接调用工具)
-
-若 CLI 已接入 `workbench_wechat` MCP，微信优先用它的同名工具。本机 agy 已登记此服务，避免普通命令所在独立桌面看不到客户端。[MCP 接入与桌面诊断](MW_CLI.md#通过-mcp-调用微信工具)
+在项目终端运行 `mw tool search 关键词 --json`，用 `mw tool describe 工具名 --json` 看参数，再用 `mw tool call 工具名 --input 参数文件 --json` 执行。省略参数文件即传空对象。工作台的 CLI 聊天提示会介绍这个入口，独立终端也能使用。[参数、权限及示例](MW_CLI.md#从其他-cli-直接调用工具)
 
 ## 在 CLI 聊天中使用 MW 记忆
 
@@ -227,10 +225,10 @@ Claude `/review` 映射为原生 `code-review` 技能；`/skill` 可调用已安
 
 ## 核对入口
 
-- 类型、协议、宿主命令与习惯配置：[cli_registry.py](../cli_registry.py)。
-- 五类适配：[Claude Code](../cli_claude.py)、[agy](../cli_agy.py)、[Codex](../cli_codex.py)、[DSH](../cli_dsh.py)、[Kimi Code](../cli_kimi.py)。
-- API 引用与界面：[providers.py](../providers.py)、[static/app.js](../static/app.js)、[static/index.html](../static/index.html)。
-- 命令行与规则：[mw.py](../mw.py)、[cli_rules.py](../cli_rules.py)。
+- 类型、协议、宿主命令与习惯配置：cli_registry.py。
+- 五类适配：Claude Code、agy、Codex、DSH、Kimi Code。
+- API 引用与界面：providers.py、[static/app.js](../static/app.js)、[static/index.html](../static/index.html)。
+- 命令行与规则：[mw.py](../mw.py)、cli_rules.py。
 - 本指南核验与备份记录：CLI_GUIDE_REPORT.txt。
 
 

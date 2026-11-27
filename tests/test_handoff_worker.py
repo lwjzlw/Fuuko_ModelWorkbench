@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import handoff_worker as worker
 import providers
 import transport
@@ -130,7 +131,7 @@ class HandoffWorkerTests(unittest.TestCase):
                           'visible_text_chars': None, 'output_budget': None})
 
     def test_failure_stdout_protocol_is_utf8_even_with_legacy_console_encoding(self):
-        process = subprocess.run([sys.executable, '-B', str(ROOT / 'handoff_worker.py')],
+        process = subprocess.run([sys.executable, '-B', str(mw_paths.module_file('handoff_worker'))],
             input=b'{}', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
             env=dict(os.environ, PYTHONIOENCODING='cp1252'),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

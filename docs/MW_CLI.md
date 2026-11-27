@@ -5,52 +5,39 @@
 - 入口：`<程序目录>\mw.cmd`，或 `python <程序目录>\mw.py`。
 - 会话命令经本地后台 HTTP API 运行。`mw tool` 在调用方进程中执行，与工作台使用同一套工具箱、参数校验及插件开关。
 - 需要后台的命令会在后台未运行时无窗口启动，空闲约 3 分钟后自动退出。`--no-start` 可关闭自动启动。
-- 已加入当前用户的 PATH，新开的终端里在任意目录都能直接运行 `mw`。
-- 帮助：直接运行 `mw` 或 `mw help` 列出全部命令，`mw help <命令>` 显示某个命令的用法。某个命令缺参数时（比如 `mw send` 没写消息），会把这个命令的完整帮助输出到 stdout，原因写到 stderr，退出码 2。
+- 若尚未把工作台目录加入当前用户的 `PATH`，可用 `python <程序目录>\start.py --install-cli` 注册（新开终端生效），或直接运行 `python <程序目录>\mw.py`。
+- 帮助：`mw help` 列出全部命令，`mw help <命令>` 显示某个命令的用法。被程序调用时（标准输入或输出不是终端）直接运行 `mw` 也只显示帮助。某个命令缺参数时（比如 `mw send` 没写消息），会把这个命令的完整帮助输出到 stdout，原因写到 stderr，退出码 2。
+- 后台为代码更新重启时，等待中的 `mw send`/`watch`/交互会话会自动重连新后台（最多等 90 秒），运行中的任务由新后台接着执行，输出不重复。
+
+## 交互式会话（0.6.46）
+
+在终端里直接运行 `mw`（或 `mw chat`）进入连续对话：提示符后输入消息，模型的工具调用、过程说明和答复实时显示，每轮结束给出用时和模型。`-p` 指定项目（默认按当前目录匹配），`--provider`/`-m` 选模型，`--mode` 选任务模式，`-c <对话ID>` 或 `-C` 接着已有对话。
+
+| 命令 | 作用 |
+|---|---|
+| `/new` | 开始新对话（标题取自第一条消息） |
+| `/chats [N]` · `/resume 编号\|ID` | 列出最近对话、接着其中一个 |
+| `/show [N]` | 显示当前对话最后 N 条消息 |
+| `/project` · `/model` · `/models` · `/mode` · `/effort` | 查看或切换项目、模型、模式、推理强度 |
+| `/title 新标题` | 改当前对话标题 |
+| `/cli /命令` | 在 CLI 来源的对话里执行它自己的 `/` 命令（未知的 `/` 命令在 CLI 对话里也会转交） |
+| `/status` · `/clear` · `/exit` | 后台状态、清屏、退出 |
+
+行尾加 `\` 续行，或单独一行 `"""` 开始和结束多行输入；以 `//` 开头可发送以 `/` 开头的消息。模型提问时直接在终端回答。Ctrl+C 停止本轮（再按一次不等待停止完成），在提示符处连按两次 Ctrl+C 或 Ctrl+D 退出。
 
 ## 从其他 CLI 直接调用工具
 
 在任务目录内，PowerShell、cmd 和 Git Bash 均可用 `mw tool`。工作台托管任务沿用其项目、数据目录及模式。独立终端默认使用当前目录及 full 工具集，要限制为项目内只读可传 `--mode read`。工具在调用方自身的系统权限下运行。调用不创建聊天，也不消耗工作台模型配额；联网工具自身的计费仍以对应工具说明为准。
 
 ```powershell
-mw tool search 微信 --json
-mw tool list wechat --json
-mw tool describe wechat_export --json
-mw tool call wechat_status --json
-'{"chat":"联系人备注","start":"2026-11-20","end":"2026-11-20","freshness":"cache"}' | mw tool call wechat_export --input - --json
+mw tool search 表格 --json
+mw tool list spreadsheet --json
+mw tool describe table_read --json
+mw tool call git_status --json
+'{"path":"data.xlsx","row_start":1,"row_count":20}' | mw tool call table_read --input - --json
 ```
 
 `--input 文件` 读取 UTF-8 JSON 参数，适合 Windows PowerShell 5.1 的中文输入。`--json` 对每次工具操作向 stdout 写一个 JSON 对象。成功调用含 `pack`、`tool` 和 `result`；工具拒绝调用时返回非零退出码。写入受项目规则约束的目录时，按 `rules_unseen` 提示读完对应版本，使用 `--seen-rule 路径 SHA256` 将已读版本传给下一次调用。独立命令没有正在运行的工作台聊天身份；会话元数据沿用其任务内入口。
-
-`wechat_export` 默认先读本地数据库或工作台快照。历史日期已被快照覆盖时，查看消息无需打开微信窗口。缺少可读记录或快照已过期时，才转到已登录微信，按需要翻页。`freshness=cache` 可限定为已有文件。
-
-指定 `out_dir` 导出含图片的消息时，工具先找可读图片和已核验的原图缓存。缺图时会尝试由微信查看器另存，按消息的文件摘要核对。已有微信另存的图片可通过 `image_dir` 指定。只想利用现有图片可传 `"fetch_images":false`。窗口读到的预览图会单独标明，`image_recovery.remaining` 表示数据库消息中仍缺原图的条数。
-
-### 通过 MCP 调用微信工具
-
-部分 CLI 的普通命令位于独立 Windows 桌面，即使微信正常显示也枚举不到窗口。此时 `wechat_history_desktop` 会说明执行环境；`wechat_status.result.client_environment` 可查看所在桌面。agy 1.5.13 实测普通命令在 `exebox-*`，本地 MCP 服务在 `WinSta0/Default`。关闭终端沙箱的参数也不保证改变其桌面。
-
-在支持 stdio MCP 的 CLI 中登记下列服务，直接调用同名的三个微信工具。将 `command` 换为本机 Python 的绝对路径；保留 CLI 自身的工具授权机制。服务通过标准输入输出通信，没有监听端口或通用命令执行接口，沿用工作台工具的参数校验、插件开关及访问模式。工作台任务继承 `MW_TOOL_CONTEXT` 中的项目和模式；独立 CLI 默认使用启动目录和 full 模式，可通过参数 `--workspace`、`--mode read` 明确限制。只读模式不开放微信工具。
-
-```json
-{
-  "mcpServers": {
-    "workbench_wechat": {
-      "command": "C:/path/to/python.exe",
-      "args": ["-X", "utf8", "-B", "<程序目录>/mw_wechat_mcp.py"],
-      "timeoutSeconds": 600,
-      "enabledTools": ["wechat_status", "wechat_sessions", "wechat_export"],
-      "tools": {
-        "wechat_status": {"eager": true},
-        "wechat_sessions": {"eager": true},
-        "wechat_export": {"eager": true}
-      }
-    }
-  }
-}
-```
-
-本机 agy 已登记在 `~/.gemini/config/mcp_config.json`，下一轮启动 CLI 即加载，已有会话可继续；无需重启 MW。其他 CLI 的配置路径及工具授权方式按其自身文档设置，不自动复制配置。MCP 工具缓存优先和缺图回退行为与 `mw tool` 相同。[agy MCP 配置说明](https://antigravity.google/docs/mcp?tab=cli)
 
 ## 在 CLI 聊天里使用 MW 的笔记
 

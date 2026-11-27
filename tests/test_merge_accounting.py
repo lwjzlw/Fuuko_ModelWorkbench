@@ -118,6 +118,7 @@ class MergeAccountingTests(unittest.TestCase):
         script = '''import os,sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
+import mw_paths
 import dev_copy
 c=dev_copy.DevCopies(sys.argv[2]); r=c.get(sys.argv[3]); target=Path(r['target'])
 replace=dev_copy.os.replace

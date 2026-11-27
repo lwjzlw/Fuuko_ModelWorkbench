@@ -15,9 +15,17 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
-from context_checkpoint import build_checkpoint
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from test_harness_checkpoint import trace_for, text_of
-import request_budget
+
+
+def module_source(source_root, name):
+    """Resolve benchmark inputs in either the current layout or a frozen pre-0.6.46 tree."""
+    root = Path(source_root)
+    for path in (root / 'src' / 'agent' / (name + '.py'), root / (name + '.py')):
+        if path.is_file() and not mw_paths.is_shim(path):
+            return path
+    raise FileNotFoundError(f'Benchmark module {name}.py is missing from {root}')
 
 
 def main():
@@ -27,8 +35,9 @@ def main():
     parser.add_argument('--source-root', type=Path, default=ROOT,
                         help='Frozen backup source for baseline; current repository for candidate.')
     args = parser.parse_args()
+    sources = {name: module_source(args.source_root, name) for name in ('request_budget', 'context_checkpoint')}
     def module(name):
-        path = args.source_root / (name + '.py')
+        path = sources[name]
         spec = importlib.util.spec_from_file_location('benchmark_' + name, path)
         value = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(value)
@@ -64,8 +73,7 @@ def main():
                          'index_count': len(material.get('receipt_indexes', [])),
                          'index_readback_chars': len(index), 'archive_unchanged': True,
                          **{name: round(statistics.median(values), 3) for name, values in timing.items()}})
-    hashes = {name: hashlib.sha256((args.source_root / name).read_bytes()).hexdigest()
-              for name in ('request_budget.py', 'context_checkpoint.py')}
+    hashes = {name + '.py': hashlib.sha256(path.read_bytes()).hexdigest() for name, path in sources.items()}
     print(json.dumps({'label': args.label, 'repeat': args.repeat, 'kind': 'synthetic_cpu_only',
                      'source_root': str(args.source_root), 'sha256': hashes, 'rows': rows}, indent=2))
 

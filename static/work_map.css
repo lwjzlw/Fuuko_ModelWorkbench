@@ -13,7 +13,10 @@
 .map-grid{position:absolute;inset:0;pointer-events:none;
   background-image:radial-gradient(circle,color-mix(in srgb,var(--fg) 13%,transparent) 1px,transparent 1.4px),
     linear-gradient(color-mix(in srgb,var(--fg) 4%,transparent) 1px,transparent 1px);background-size:24px 24px,120px 120px}
-.map-world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+.map-world{position:absolute;left:0;top:0;transform-origin:0 0;--s:min(1,calc(1.25 / var(--k,1)))}
+/* Composited only while the camera moves; at rest the browser repaints text and lines at the current zoom (sharp).
+   --s: past 125% names, dots, cards and badges keep their screen size, only the spacing between nodes grows. */
+.map-world.moving{will-change:transform}
 .map-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
 .map-edge{fill:none;stroke:color-mix(in srgb,var(--fg) 16%,var(--bg));stroke-width:1.4;vector-effect:non-scaling-stroke}
 .map-edge.you{stroke:color-mix(in srgb,#d4902a 70%,var(--bg))}.map-edge.done{stroke:color-mix(in srgb,#4b9a5c 40%,var(--bg))}
@@ -32,21 +35,21 @@
 /* The selected node's card already names it. */
 .map-node.selected .map-label{display:none}
 .map-dot{position:absolute;inset:0;border-radius:50%;background:var(--c);box-shadow:0 0 0 2px var(--bg),0 2px 6px #00000026;
-  transform:scale(max(1,calc(.55 / var(--k,1))));transition:transform .12s ease}
+  transform:scale(max(calc(.55 / var(--k,1)),var(--s,1)));transition:transform .12s ease}
 .map-node.branch .map-dot,.map-node.folded .map-dot{box-shadow:0 0 0 2px var(--bg),0 0 0 4px color-mix(in srgb,var(--c) 35%,transparent),0 2px 6px #00000026}
 .map-node.unfiled .map-dot{background:var(--bg);border:2px dashed color-mix(in srgb,var(--fg) 42%,var(--bg));box-sizing:border-box}
-.map-node:hover .map-dot{transform:scale(max(1.25,calc(.7 / var(--k,1))))}
+.map-node:hover .map-dot{transform:scale(max(calc(.7 / var(--k,1)),calc(1.25 * var(--s,1))))}
 .map-node.selected,.map-node:focus-visible{z-index:6}
 .map-node.selected .map-dot,.map-node:focus-visible .map-dot{box-shadow:0 0 0 2px var(--bg),0 0 0 6px color-mix(in srgb,var(--c) 45%,transparent),0 4px 12px #0000002e}
 /* Names: branches under their dot, leaves along their ray (flipped on the left half so text never reads upside down). */
 .map-label{position:absolute;left:50%;top:50%;white-space:nowrap;font-size:12.5px;line-height:1.3;color:color-mix(in srgb,var(--fg) 84%,var(--bg));pointer-events:none}
-.map-label.ray{transform-origin:0 0;transform:rotate(var(--a)) translate(calc(var(--r) + 6px),-50%)}
-.map-label.ray.left{transform:rotate(var(--a)) translate(calc(-100% - var(--r) - 6px),-50%);text-align:right}
-.map-label.pill{transform:translate(-50%,calc(var(--r) + 5px));padding:1px 7px;border-radius:8px;text-align:center;font-weight:600;
+.map-label.ray{transform-origin:0 0;transform:rotate(var(--a)) scale(var(--s,1)) translate(calc(var(--r) + 6px),-50%)}
+.map-label.ray.left{transform:rotate(var(--a)) scale(var(--s,1)) translate(calc(-100% - var(--r) - 6px),-50%);text-align:right}
+.map-label.pill{transform-origin:0 0;transform:scale(var(--s,1)) translate(-50%,calc(var(--r) + 5px));padding:1px 7px;border-radius:8px;text-align:center;font-weight:600;
   background:color-mix(in srgb,var(--bg) 86%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--fg) 7%,transparent)}
 /* Branch names lie along the branch that leads in, just above it in the text's reading direction. */
-.map-label.inward{transform-origin:0 0;transform:rotate(var(--a)) translate(calc(-100% - var(--r) - 6px),calc(-100% - 1px));font-weight:600}
-.map-label.inward.left{transform:rotate(var(--a)) translate(calc(var(--r) + 6px),calc(-100% - 1px));text-align:left}
+.map-label.inward{transform-origin:0 0;transform:rotate(var(--a)) scale(var(--s,1)) translate(calc(-100% - var(--r) - 6px),calc(-100% - 1px));font-weight:600}
+.map-label.inward.left{transform:rotate(var(--a)) scale(var(--s,1)) translate(calc(var(--r) + 6px),calc(-100% - 1px));text-align:left}
 .map-label.ray,.map-label.inward{padding:0 3px;border-radius:4px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
 /* Names that would overlap at this zoom wait for hover/focus (cullLabels); zooming in brings more back. */
 .map-label.culled{opacity:0;transition:opacity .12s}
@@ -63,14 +66,14 @@
 .map-viewport[data-level="far"] .map-node.goal:not(.selected) .map-label{display:none}
 .map-viewport[data-level="far"] .map-label.pill,.map-viewport[data-level="far"] .map-node.area .map-label{font-size:calc(12px / var(--k,1))}
 .map-viewport[data-level="mid"] .map-label{font-size:calc(12px / max(var(--k,1),.8))}
-.map-fold{position:absolute;left:calc(100% + 1px);top:calc(-1 * var(--r) - 4px);min-width:22px;height:16px;padding:0 5px;border-radius:8px;
+.map-fold{position:absolute;left:calc(50% + (var(--r) + 1px) * var(--s,1));top:calc(50% - (2 * var(--r) + 4px) * var(--s,1));transform-origin:0 0;transform:scale(var(--s,1));min-width:22px;height:16px;padding:0 5px;border-radius:8px;
   border:1px solid color-mix(in srgb,var(--fg) 14%,var(--bg));background:var(--bg);font-size:10.5px;line-height:14px;color:color-mix(in srgb,var(--fg) 65%,var(--bg));cursor:pointer;display:none}
 .map-node.folded .map-fold,.map-node.selected .map-fold,.map-node:hover .map-fold{display:block}
 .map-viewport[data-level="far"] .map-node:not(.folded) .map-fold{display:none}
 /* Card of the selected node: beside the dot on the map's outer side. */
-.map-card{position:absolute;left:calc(100% + 14px);top:-14px;width:300px;max-height:420px;overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:10px 12px;
+.map-card{position:absolute;left:calc(50% + (var(--r) + 14px) * var(--s,1));top:calc(50% - (var(--r) + 14px) * var(--s,1));transform-origin:0 0;transform:scale(var(--s,1));width:300px;max-height:420px;overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:10px 12px;
   border-radius:12px;background:var(--bg);border:1px solid color-mix(in srgb,var(--fg) 11%,var(--bg));box-shadow:0 12px 32px #00000022,0 2px 6px #00000012;cursor:auto;user-select:text;z-index:2}
-.map-card.left{left:auto;right:calc(100% + 14px)}
+.map-card.left{left:auto;right:calc(50% + (var(--r) + 14px) * var(--s,1));transform-origin:100% 0}
 .map-card .map-title{white-space:normal;overflow-wrap:anywhere}
 .map-legend{position:absolute;left:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:3px 10px;max-width:calc(100% - 210px);padding:5px 9px;font-size:11px;
   color:color-mix(in srgb,var(--fg) 62%,var(--bg));background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(6px);
@@ -141,10 +144,36 @@
 .map-viewport.dragging-node{cursor:grabbing}
 .map-node.dragging{z-index:7;transition:none}
 .map-node.dragging .map-dot{box-shadow:0 0 0 2px var(--bg),0 6px 16px #00000033}
-.map-node.drop-target .map-dot{transform:scale(max(1.7,calc(.9 / var(--k,1))));box-shadow:0 0 0 3px var(--bg),0 0 0 6px color-mix(in srgb,var(--accent) 60%,transparent)}
+.map-node.drop-target .map-dot{transform:scale(max(calc(.9 / var(--k,1)),calc(1.7 * var(--s,1))));box-shadow:0 0 0 3px var(--bg),0 0 0 6px color-mix(in srgb,var(--accent) 60%,transparent)}
 .map-drop-hint{position:absolute;left:0;top:0;z-index:5;padding:3px 9px;border-radius:7px;font-size:12px;white-space:nowrap;pointer-events:none;
   background:var(--bg);color:var(--fg);border:1px solid color-mix(in srgb,var(--fg) 14%,var(--bg));box-shadow:0 4px 14px #0000001f}
 .map-drop-hint[hidden]{display:none}
+/* Editing from a node's card, connect mode, the undo bar after deleting, and the tidy button's nudge. */
+.map-edit{margin-top:6px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--fg) 8%,var(--bg))}
+.map-danger{color:#b8432f}
+.map-danger:hover{background:color-mix(in srgb,#c8513a 10%,var(--bg))}
+.map-tidy.suggest{color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent);animation:map-nudge 1.6s ease-in-out 3}
+@keyframes map-nudge{50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--accent) 18%,transparent)}}
+.map-mode-bar,.map-undo{position:absolute;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;max-width:calc(100% - 32px);
+  padding:6px 8px 6px 14px;border-radius:12px;font-size:12.5px;background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:blur(6px);
+  border:1px solid color-mix(in srgb,var(--fg) 12%,var(--bg));box-shadow:0 8px 24px #0000001f;z-index:5}
+.map-mode-bar{top:12px}.map-undo{bottom:54px}
+.map-mode-bar[hidden],.map-undo[hidden]{display:none}
+.map-band{fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:6 5;vector-effect:non-scaling-stroke;pointer-events:none}
+.map-viewport.connecting{cursor:crosshair}
+.map-node.connecting .map-dot{box-shadow:0 0 0 2px var(--bg),0 0 0 6px color-mix(in srgb,var(--accent) 55%,transparent)}
+.map-form-where{display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.map-form-note{width:100%;box-sizing:border-box;resize:vertical;min-height:54px}
+.map-form .text-input{width:100%;box-sizing:border-box}
+.map-form-error{margin:10px 0 0;color:#b8432f;font-size:12px}
+.map-form-error[hidden]{display:none}
+.map-picker-path{display:block;font-size:11px;color:color-mix(in srgb,var(--fg) 50%,var(--bg));white-space:normal}
+.map-removed-row{display:flex;align-items:center;gap:10px;padding:7px 2px;border-bottom:1px solid color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.map-removed-info{flex:1;min-width:0}
+.map-removed-info strong{display:block;overflow-wrap:anywhere;font-size:13px}
+.map-remove h2{font-size:15px;margin:0 0 6px;overflow-wrap:anywhere}
+.map-remove button{display:block;width:100%;margin-top:8px;text-align:center}
+.map-remove .map-remove-all{background:#b8432f;border-color:#b8432f;color:#fff}
 /* A node whose position was set by dragging carries a tiny mark. */
 .map-node.pinned::after{content:'';position:absolute;right:-4px;top:-4px;width:5px;height:5px;border-radius:50%;background:color-mix(in srgb,var(--fg) 45%,var(--bg));pointer-events:none}
 /* Work map in its own tab/window (#view=map): the panel is the whole page; the chat UI behind it stays idle. */

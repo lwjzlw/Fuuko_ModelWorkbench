@@ -9,6 +9,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 from test_cli_agy import AgyTestBase
 import cli_agy
 
@@ -158,6 +159,7 @@ class ServerSettlementTests(AgyTestBase):
         script = self.dir / 'fake_worker.py'
         script.write_text('''import sys,json,pathlib
 sys.path.insert(0, ROOT_LITERAL)
+import mw_paths
 import cli_agy
 request=json.loads(sys.stdin.read())
 cli_agy.AGY_COMMAND=['fake']

@@ -397,7 +397,7 @@ class ActualUseTests(unittest.TestCase):
     def test_catalog_merges_concurrent_worker_processes(self):
         import subprocess
         import sys
-        script = ("import sys; sys.path.insert(0, sys.argv[2]); import reasoning_effort as e; "
+        script = ("import sys; sys.path.insert(0, sys.argv[2]); import mw_paths; import reasoning_effort as e; "
                   "levels=sys.argv[3].split(','); "
                   "[e.record(sys.argv[1], 'shared', 'm', level, {'ok': True}, origin='actual_use') "
                   "for _ in range(6) for level in levels]")
