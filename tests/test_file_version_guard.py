@@ -113,7 +113,8 @@ class FileVersionGuardTests(unittest.TestCase):
     def test_schemas_advertise_optional_fields_only(self):
         specs = {s['name']: s['parameters'] for s in self.tools.schemas}
         self.assertEqual(specs['write_file']['required'], ['path', 'content'])
-        self.assertEqual(specs['edit_file']['required'], ['path', 'old_text', 'new_text'])
+        self.assertEqual(specs['edit_file']['required'], ['path'])
+        self.assertIn('edits', specs['edit_file']['properties'])
         self.assertIn('expected_sha256', specs['write_file']['properties'])
         self.assertIn('create_only', specs['write_file']['properties'])
         self.assertIn('expected_sha256', specs['edit_file']['properties'])

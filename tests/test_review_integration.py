@@ -98,7 +98,7 @@ class CliHostBoundaryTests(_CliApiTests):
         self.assertIsNone(cli_agy.load_conversation(self.app.data_dir,chat['id']))
 
     def test_cli_followup_rejected_before_queue_write(self):
-        self.app.runs['synthetic']={'id':'synthetic','provider':'agy_cli','status':'running','cancel':False,'inputs':[]}
+        self.app.runs['synthetic']={'id':'synthetic','provider':'agy_cli','status':'running','cancel':False,'inputs':[],'waiting':None}
         # agy takes supplements since 0.6.43; keep the boundary for a CLI that cannot take them.
         with patch.object(self.app,'_is_cli_source',return_value=True), patch.object(self.app,'_accepts_cli_input',return_value=False),                 self.assertRaisesRegex(ValueError,'CLI'):
             self.app.run_input({'run_id':'synthetic','text':'must remain unsent'})

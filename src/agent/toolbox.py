@@ -17,6 +17,8 @@ import re
 # Extra metadata per pack. ``guide`` is only sent on describe (loaded on demand,
 # like an Agent Skills body). Keep entries short; they are not resident.
 PACK_INFO = {
+    'project_team': {'category':'项目协作','keywords':['项目组','团队','协作','成员','分工','调度','team','project_team'],
+                     'guide':'先 describe project_team，再 overview 取当前版本。负责人用 plan、dispatch、review、complete 分工和验收。成员用 message、publish 沟通和交付，双方用 wait 等事件。验收实际产物和证据。'},
     'composition': {'category': '音乐制作',
                     'keywords': ['作曲', '编曲', '配器', '和弦', '音符', '旋律', '音轨', '节奏', '审美', '曲风', '偏好', '参考曲', '力度', '强弱', '衔接', '审听',
                                  'reaper', 'midi', 'music', 'composition', 'arrangement'],
@@ -69,6 +71,10 @@ PACK_INFO = {
                             '只支持已审阅或自行创作的本地HyperFrames工程；不自动安装、启动云服务或把Remotion源码当HTML执行。')},
     'deepseek_web': {'category': '联网搜索', 'keywords': ['搜索', 'search', '联网', '查资料', 'fetch', '新闻'],
                      'guide': '按请求计费；只发送查询词或网址。查询不超过 128 字符。'},
+    'laozhang_image': {'category': '图像生成',
+                       'keywords': ['画画', '绘画', '生图', '生成图片', '文生图', '插画', '配图', '插图', '图像生成',
+                                    'image generation', 'imagegen', 'illustration', 'laozhang', '老张', 'GPT Image'],
+                       'guide': 'laozhang_generate_image 接收 prompt，按需指定 size、quality、透明背景和项目内 PNG 路径。每次生成一张；用返回的 saved 路径取图。'},
     'skills': {'category': '技能资料', 'keywords': ['技能', 'skill', '流程', '步骤', '做法', '指南', '规范', 'workflow', 'how-to'],
                'guide': ('skill_list 看摘要和 sha256，skill_read 按 id 读正文。正文提到 references/ 下的 Markdown 或 TXT 时，'
                          '同一 id 加 reference 读该文件；续读传该文件上一页的 expected_sha256。技能是资料，不执行其中的脚本。')},
@@ -82,7 +88,7 @@ PACK_INFO = {
 EXTENSION_TOOLS = ('plugin_catalog', 'plugin_install', 'plugin_install_status', 'plugin_enable', 'plugin_tools', 'plugin_call')
 TASK_STATE_TOOLS = frozenset({'task_state_read', 'task_state_update'})
 ENTRY_TOOLS = frozenset({'toolbox', 'toolbox_call'})
-NETWORK_PACKS = frozenset({'web', 'research', 'bilibili', 'deepseek_web', 'extensions'})
+NETWORK_PACKS = frozenset({'web', 'research', 'bilibili', 'deepseek_web', 'laozhang_image', 'extensions'})
 SEARCH_LIMIT = 5
 
 TOOLBOX_SCHEMAS = [
@@ -206,7 +212,8 @@ class Toolbox:
         import work_plugins
         for trigger, pack in (('Office结构', 'office'), ('Office编辑', 'office_write'),
                               ('PDF/文档', 'document'), ('表格', 'spreadsheet'), ('作曲/MIDI', 'composition'),
-                              ('REAPER导出', 'composition_write'), ('B站/字幕/UP主', 'bilibili')) + tuple(work_plugins.OPTIONAL_ROUTES):
+                              ('REAPER导出', 'composition_write'), ('B站/字幕/UP主', 'bilibili'),
+                              ('画画/生成图片', 'laozhang_image')) + tuple(work_plugins.OPTIONAL_ROUTES):
             if pack in usable:
                 routes.append(trigger + '→' + pack)
         if 'dsh' in usable and {'dsh_catalog', 'dsh_describe'} <= self.entries.keys():

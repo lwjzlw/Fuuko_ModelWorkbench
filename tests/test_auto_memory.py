@@ -100,14 +100,48 @@ class AutoMemoryTests(unittest.TestCase):
         self.assertEqual([row['offset'] for row in pieces],list(range(0,len(text),7000)))
         self.assertEqual(self.auto.run_once(force=True)['status'],'idle')
 
-    def test_daily_attempt_budget_counts_failure_and_force_cannot_bypass(self):
-        self.pair();memory_settings.update(self.store.data_dir,{'daily_calls':1})
+    def test_failure_backoff_does_not_block_manual_retry_or_later_success(self):
+        self.pair();memory_settings.update(self.store.data_dir,{'idle_seconds':0})
         def failure(request):raise ValueError('Synthetic failure sk-SYNTHETICNOTAREALKEY123456')
         self.auto.runner=failure
         result=self.auto.run_once(force=True)
         self.assertEqual(result['status'],'failed');self.assertNotIn('sk-',result['note'])
-        self.assertEqual(self.auto.run_once(force=True)['status'],'daily_limit')
+        self.assertEqual(self.auto.run_once()['status'],'idle')  # no busy retry loop
         self.assertEqual(self.auto.status()['calls_today'],1)
+        self.auto.runner=self.empty
+        self.assertEqual(self.auto.run_once(force=True)['status'],'complete')
+        self.pair('新的用户请求')
+        self.assertEqual(self.auto.run_once()['status'],'complete')
+        self.assertEqual(self.auto.status()['calls_today'],3)
+
+    def test_manual_and_automatic_batches_skip_all_builtin_cli_sources(self):
+        from providers import BUILTIN_PROVIDER_IDS
+        memory_settings.update(self.store.data_dir,{'idle_seconds':0})
+        for provider in sorted(BUILTIN_PROVIDER_IDS):
+            chat=self.store.create_chat(self.project,provider,'cli-model')['id']
+            self.pair(chat=chat,provider=provider,model='cli-model')
+        self.assertEqual(self.auto.run_once(force=True)['status'],'idle')
+        self.assertEqual(self.auto.run_once()['status'],'idle')
+        self.assertEqual(self.calls,[])
+
+    def test_legacy_daily_cap_never_stops_normal_or_manual_batches(self):
+        path=self.store.data_dir/'memory_settings.json'
+        path.write_text(json.dumps(dict(memory_settings.DEFAULTS,semantic_enabled=False,
+                                        idle_seconds=0,daily_calls=1)),encoding='utf8')
+        before=path.read_bytes()
+        self.assertNotIn('daily_calls',self.auto.status()['settings'])
+        self.assertEqual(before,path.read_bytes())
+        for index in range(14):
+            self.pair('已确认的长期偏好 '+str(index))
+            self.assertEqual(self.auto.run_once(force=index==13)['status'],'complete')
+        self.assertEqual(self.auto.status()['calls_today'],14)
+        self.assertEqual(len(self.calls),14)
+        self.assertEqual(self.auto.run_once()['status'],'idle')
+        self.assertEqual(self.auto.run_once(force=True)['status'],'idle')
+        self.assertEqual(len(self.calls),14)
+        memory_settings.update(self.store.data_dir,{'auto_enabled':False})
+        self.assertNotIn('daily_calls',json.loads(path.read_text(encoding='utf8')))
+        self.assertFalse(self.auto.status()['settings']['semantic_enabled'])
 
     def test_manual_queue_is_async_with_auto_disabled_and_stop_cancels(self):
         self.pair();memory_settings.update(self.store.data_dir,{'auto_enabled':False})
@@ -168,12 +202,12 @@ class AutoMemoryTests(unittest.TestCase):
         self.assertTrue(any(not row['writable'] for row in existing))
 
     def test_settings_validation_atomic_updates_and_version_type(self):
-        for values in ({'daily_calls':True},{'daily_calls':0},{'idle_seconds':29},{'auto_enabled':1},{'extra':False}):
+        for values in ({'daily_calls':True},{'daily_calls':0},{'idle_seconds':-1},{'auto_enabled':1},{'extra':False}):
             with self.assertRaises(ValueError):memory_settings.update(self.store.data_dir,values)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(lambda v:memory_settings.update(self.store.data_dir,v),[{'daily_calls':20},{'idle_seconds':45}]))
+            list(pool.map(lambda v:memory_settings.update(self.store.data_dir,v),[{'auto_enabled':False},{'idle_seconds':7200}]))
         settings=memory_settings.read(self.store.data_dir)
-        self.assertEqual((settings['daily_calls'],settings['idle_seconds']),(20,45))
+        self.assertEqual((settings['auto_enabled'],settings['idle_seconds']),(False,7200))
         path=self.store.data_dir/'memory_settings.json';path.write_text('{"version":true}')
         with self.assertRaises(ValueError):memory_settings.read(self.store.data_dir)
 
@@ -221,7 +255,7 @@ class AutoMemoryTests(unittest.TestCase):
         batch=self.auto._batch(force=True)
         self.assertEqual(self.auto.run_once(force=True)['status'],'complete')
         from datetime import datetime
-        claim,reason=self.auto._claim(batch,datetime.now(auto_module.TZ).date().isoformat(),12)
+        claim,reason=self.auto._claim(batch,datetime.now(auto_module.TZ).date().isoformat())
         self.assertIsNone(claim);self.assertEqual(reason,'busy')
 
     def test_live_foreign_owner_job_is_not_marked_interrupted(self):

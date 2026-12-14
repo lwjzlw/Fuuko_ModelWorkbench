@@ -122,7 +122,15 @@ class CloseoutTests(unittest.TestCase):
         for args in ({'category':'unknown'},{'summary':''},{'limit':0},{'limit':51},{'limit':True},{'extra':'no'},{'checks':[{'status':'done','summary':'no'}]}):
             with self.subTest(args=args),self.assertRaises(ValueError): self.record(**args)
         with self.assertRaises(ValueError): closeout.call(self.native,{'summary':'no category'})
-        with self.assertRaises(ValueError): self.record(summary='x'*2001)
+        with self.assertRaises(ValueError): self.record(summary='x'*(closeout.MAX_PAYLOAD_CHARS+1))
+
+    def test_shared_record_budget_allows_long_fields_and_many_short_items(self):
+        changes = ['变更%d' % i for i in range(130)]
+        checks = [{'status': 'not_run', 'summary': '检查%d' % i} for i in range(106)]
+        result = self.record(summary='合成摘要'*750, changes=changes, checks=checks)['recent'][0]
+        self.assertEqual(result['summary'], '合成摘要'*750)
+        self.assertEqual(result['changes'], changes)
+        self.assertEqual(len(result['checks']), len(checks))
 
     def test_incomplete_receipts_and_json_secrets_are_not_passed(self):
         for result in ({'running': True}, {'result': {'truncated': True}}, {'status': 'pending'}):

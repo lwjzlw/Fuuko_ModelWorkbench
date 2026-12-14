@@ -139,6 +139,25 @@ class MwCliTests(unittest.TestCase):
         self.assertIn('fixture', out)
         self.assertIn('other-model', out)
 
+    def test_models_marks_the_long_context_assumption(self):
+        import providers
+        windows = {'fixture': {
+            'fixture-model': {'tokens': 128000, 'kind': 'total', 'source': 'assumed', 'budget_mode': 'tokens',
+                              'available_input_tokens': 96000},
+            'other-model': {'tokens': 1000000, 'kind': 'total', 'source': 'official_model_docs',
+                            'budget_mode': 'tokens', 'available_input_tokens': 968000}}}
+        with patch.object(providers, 'context_windows', return_value=windows):
+            code, out, _ = self.mw('models')
+            self.assertEqual(code, 0)
+            lines = out.splitlines()
+            self.assertIn('[窗口未登记·按128K]', next(line for line in lines if 'fixture-model' in line))
+            self.assertNotIn('窗口未登记', next(line for line in lines if 'other-model' in line))
+            code, out, _ = self.mw('models', '--json')
+            self.assertEqual(code, 0)
+            rows = {row['model']: row for row in self.lines(out) if 'model' in row}
+            self.assertEqual(rows['fixture-model']['context_window']['source'], 'assumed')
+            self.assertEqual(rows['other-model']['context_window']['tokens'], 1000000)
+
     def test_cli_command_uses_registry_and_distinguishes_terminal_only(self):
         import providers
         source = {'id': 'fixture', 'label': 'Synthetic CLI', 'protocol': 'cli_claude', 'model': 'fixture-model'}
@@ -223,11 +242,11 @@ class MwCliTests(unittest.TestCase):
         ]
         def discover(identity, refresh=False):
             if identity == 'native':
-                return [{'id': 'native-model', 'label': 'Native Model'}]
+                return {'models': [{'id': 'native-model', 'label': 'Native Model'}]}
             if identity == 'owner':
-                return []
+                return {'models': [], 'source_catalogs': {'owner': [], 'cli_link': ['binding-only']}}
             raise ValueError('offline fixture')
-        with patch.object(transport, 'providers', return_value=sources), patch.object(providers, 'models', side_effect=discover) as get:
+        with patch.object(transport, 'providers', return_value=sources), patch.object(providers, 'model_catalogs', side_effect=discover) as get:
             code, out, err = self.mw('models', '--provider', 'native', '--json')
             self.assertEqual(code, 0, err)
             self.assertEqual(self.lines(out)[0]['name'], 'Native Model')
@@ -237,8 +256,8 @@ class MwCliTests(unittest.TestCase):
             self.assertEqual((code, err), (1, ''))
             rows = self.lines(out)
             self.assertEqual([(r['provider'], r['model']) for r in rows if 'model' in r],
-                             [('native', 'native-model'), ('offline', 'last-known')])
-            self.assertEqual(rows[1]['catalog_status'], 'cached_after_error')
+                             [('cli_link', 'binding-only'), ('native', 'native-model'), ('offline', 'last-known')])
+            self.assertEqual(rows[2]['catalog_status'], 'cached_after_error')
             self.assertEqual(rows[-1]['type'], 'error')
             self.assertEqual(rows[-1]['provider'], 'offline')
             self.assertEqual([call.args[0] for call in get.call_args_list], ['owner', 'native', 'offline'])

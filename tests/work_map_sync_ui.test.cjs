@@ -20,7 +20,7 @@ async function main(){
   const mapProgress=id=>page.evaluate(id=>{const n=MWWorkMap.state.byId?.get(id);return n?n.progress.done+'/'+n.progress.total:'(none)';},id);
   const send=async text=>{await page.locator('#promptInput').fill(text);await page.locator('#sendMessage').click();await page.waitForFunction(()=>!document.querySelector('#stopRun').hidden);};
   const idle=()=>page.waitForFunction(()=>document.querySelector('#stopRun').hidden&&!state.runs.size,null,{timeout:10000});
-  await page.locator('#goalChip:not([hidden])').waitFor();assert((await chipText()).includes('2/3'),await chipText());
+  await page.locator('#goalChip:not([hidden])').waitFor();assert((await chipText()).includes('2/3')&&(await chipText()).includes('待跟进'),await chipText());
 
   // 1. A plan the run reports mid-run (session_organize through toolbox_call): the chip follows while the run goes on.
   await send('测试工作树计划');
@@ -30,6 +30,8 @@ async function main(){
 
   // 2. A change no event announced: the chip and the open map pick it up when the run ends.
   await page.evaluate(()=>MWWorkMap.open());await page.waitForFunction(id=>MWWorkMap.state.byId?.get(id)?.progress.done===3,mapNode);
+  const inboxList=page.locator('.map-inbox-list'),inboxToggle=page.locator('.map-inbox-toggle');
+  assert(await inboxList.isHidden(),'the map opens without the follow-up list covering the tree');
   await send('测试工作树收尾');await idle();
   await page.waitForFunction(()=>document.querySelector('#goalChip').innerText.includes('1/4'),null,{timeout:3000})
     .catch(async()=>{throw new Error('chip after the run: '+await chipText());});
@@ -55,6 +57,81 @@ async function main(){
   await page.waitForFunction(()=>{const c=document.querySelector('#goalChip');return c&&!c.hidden&&c.innerText.includes('界面 / 工作地图');},null,{timeout:5000})
     .catch(async()=>{throw new Error('continuation chip: '+await chipText());});
   assert.equal((await api('/api/work-node/for-chat?chat_id='+follow.id)).node.id,mapNode);
+  // 5. While the new chip is in flight, the previous chat must no longer be clickable.
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  await page.route('**/api/work-node/for-chat?chat_id='+other,async route=>{await gate;await route.continue();},{times:1});
+  try{
+    await Promise.all([page.waitForRequest(r=>r.url().endsWith('/api/work-node/for-chat?chat_id='+other)),page.evaluate(id=>loadChat(id),other)]);
+    assert(await page.locator('#goalChip').isHidden(),'do not offer a stale chip while switching chats');
+  }finally{release();}
+  const chip=page.locator('#goalChip'),filter=page.locator('.work-project'),buttons=seed.nodes['工作台/界面/按钮整理'];
+  const selected=()=>page.locator('.map-node.selected:not(.leaving) .map-card');
+  await chip.click();await selected().locator('.map-title',{hasText:'按钮整理'}).waitFor();
+  const otherProject=async()=>{
+    await filter.selectOption(seed.projects['项目乙']);
+    await page.waitForFunction(id=>!MWWorkMap.state.byId.has(id),buttons);
+    assert.equal(await page.evaluate(()=>MWWorkMap.state.selected),'','filtered-out selections must clear');
+  };
+  await otherProject();
+  await page.evaluate(id=>MWWorkMap.focus(id),seed.nodes['工作台']);
+  await selected().locator('.map-title',{hasText:'工作台'}).waitFor();await delay(370);
+  await selected().locator('select.work-move').selectOption('remove');
+  await page.locator('dialog.map-remove').waitFor();
+  assert.match(await page.locator('dialog.map-remove').innerText(),/1 个在当前筛选之外/);
+  await page.locator('dialog.map-remove').getByRole('button',{name:'取消'}).click();
+  await chip.click();
+  await selected().locator('.map-title',{hasText:'按钮整理'}).waitFor();
+  assert.equal(await filter.inputValue(),'','explicit navigation can reveal a filtered-out work node');
+  // 6. Edits, acceptance and reopening must be visible immediately without reloading the chat.
+  await delay(360);
+  assert.equal(await selected().locator('select.work-move option[value=child]').count(),1,'a recorded node offers child creation in its menu');
+  await selected().locator('select.work-move').selectOption('child');
+  await page.locator('dialog.map-form').waitFor();
+  assert.match(await page.locator('.map-form-where').innerText(),/按钮整理/);
+  await page.keyboard.press('Escape');await page.locator('dialog.map-form').waitFor({state:'detached'});
+  await selected().locator('select.work-move').selectOption('edit');
+  await page.fill('#mapFormName','整理常用按钮');await page.fill('#mapFormNote','原有用户备注');
+  await page.locator('dialog.map-form [type=submit]').click();
+  await chip.filter({hasText:'整理常用按钮'}).waitFor();
+  await selected().locator('.map-title',{hasText:'整理常用按钮'}).waitFor();
+  await inboxToggle.click();await inboxList.waitFor();
+  await page.locator('.map-inbox-row.file option',{hasText:'整理常用按钮'}).first().waitFor({state:'attached'});
+  await inboxToggle.click();await inboxList.waitFor({state:'hidden'});
+  await otherProject();
+  await page.locator('.work-head').getByRole('button',{name:'新建工作'}).click();
+  await page.fill('#mapFormName','工作台/界面/整理常用按钮');await page.fill('#mapFormNote','同名不应覆盖备注');
+  await page.locator('dialog.map-form [type=submit]').click();
+  await selected().locator('.map-title',{hasText:'整理常用按钮'}).waitFor();
+  assert.equal(await filter.inputValue(),'');
+  assert.equal((await api('/api/work-node?id='+buttons)).node.note,'原有用户备注');
+  await delay(360);
+  await selected().getByRole('button',{name:'验收通过',exact:true}).click();
+  await chip.waitFor({state:'hidden'});
+  await selected().getByRole('button',{name:'重新打开',exact:true}).click();
+  await chip.filter({hasText:'整理常用按钮'}).waitFor();
+  // 7. A refresh while the merge picker is open must not silently advance its target revision.
+  const source=(await api('/api/work-node',{path:'合并源'})).node;
+  const target=(await api('/api/work-node',{path:'合并目标'})).node;
+  await page.evaluate(id=>MWWorkMap.focus(id),source.id);
+  const sourceCard=selected().filter({hasText:'合并源'});
+  const pickTarget=page.locator('.map-picker-item',{hasText:'合并目标'});
+  const merge=async()=>{
+    const [response]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/work-node/merge')),pickTarget.click()]);
+    return [response.status(),response.request().postDataJSON().into_revision];
+  };
+  await sourceCard.waitFor();await delay(360);
+  await sourceCard.locator('select.work-move').selectOption('merge');
+  await pickTarget.waitFor();
+  const changed=(await api('/api/work-node/update',{id:target.id,revision:target.revision,note:'另一个窗口的修改'})).node;
+  await page.evaluate(()=>MWOrganization.invalidateChat(state.chat.id));
+  await page.waitForFunction(row=>MWWorkMap.state.byId.get(row.id)?.revision===row.revision,changed);
+  assert.deepEqual(await merge(),[409,target.revision]);
+  assert(await page.evaluate(id=>MWWorkMap.state.byId.has(id),source.id));
+  await sourceCard.locator('select.work-move').selectOption('merge');
+  assert.deepEqual(await merge(),[200,changed.revision]);
+  await selected().locator('.map-title',{hasText:'合并目标'}).waitFor();
+  assert(!(await page.evaluate(id=>MWWorkMap.state.byId.has(id),source.id)));
   assert.deepEqual(errors,[]);console.log('work_map_sync_ui OK');
 }
 main().catch(e=>{console.error(e);if(errors.length)console.error('page errors:',errors.join(' | '));process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server){try{await api('/api/shutdown',{});}catch{}for(let i=0;i<30&&server.exitCode===null;i++)await delay(100);if(server.exitCode===null)server.kill();await delay(200);}const r=path.resolve(data),tmp=path.resolve(os.tmpdir())+path.sep;if(r.startsWith(tmp)&&path.basename(r).startsWith('mw-work-map-sync-'))fs.rmSync(r,{recursive:true,force:true});});

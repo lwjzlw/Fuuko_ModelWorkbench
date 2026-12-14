@@ -1,4 +1,4 @@
-"""Idle, incremental, budgeted memory consolidation. Only the desktop server starts it."""
+"""Idle, incremental memory consolidation. Only the desktop server starts it."""
 from datetime import datetime, timezone, timedelta
 import json
 import os
@@ -14,7 +14,6 @@ import memory_settings
 from long_memory import LongMemory,now,human_chat_clause,human_message_clause
 
 ROOT=Path(__file__).resolve().parent
-BUILTIN_CLI_SOURCES={'agy_cli','claude_cli','codex_cli','kimi_cli'}  # providers.BUILTIN_PROVIDER_IDS
 SETTLE_INTERVAL=600
 TZ=timezone(timedelta(hours=8))
 _LOCKS={}
@@ -147,7 +146,8 @@ class AutoMemory:
 
     def _cli_sources(self):
         """Source ids that run an external CLI (own login, or a stored API through the local gateway)."""
-        found=set(BUILTIN_CLI_SOURCES)
+        from providers import BUILTIN_PROVIDER_IDS
+        found=set(BUILTIN_PROVIDER_IDS)
         try:
             path=self.store.data_dir/'providers.json'
             if path.stat().st_size>2*1024*1024:return found
@@ -159,7 +159,7 @@ class AutoMemory:
         return found
 
     def _batch(self,force=False):
-        settings=memory_settings.read(self.store.data_dir);cutoff=time.time()-(0 if force else settings['idle_seconds'])
+        settings=memory_settings.read(self.store.data_dir);now_seconds=time.time()
         cli_sources=self._cli_sources()
         with self.store._connection() as db:
             groups=db.execute('''SELECT c.id AS chat_id,c.project_id,m.provider,m.model,max(m.updated_at) AS latest,max(m.sequence) AS seq,
@@ -172,10 +172,10 @@ class AutoMemory:
                 if group['provider'] in cli_sources:continue
                 try:latest=datetime.fromisoformat(group['latest'].replace('Z','+00:00')).timestamp()
                 except ValueError:continue
-                if latest>cutoff:continue
+                if not force and now_seconds-latest<settings['idle_seconds']:continue
                 if db.execute("SELECT 1 FROM messages WHERE chat_id=? AND status IN ('pending','streaming')",(group['chat_id'],)).fetchone():continue
-                failed=db.execute("SELECT created_at FROM memory_jobs WHERE chat_id=? AND provider=? AND model=? AND status IN ('failed','interrupted') ORDER BY created_at DESC LIMIT 1",(group['chat_id'],group['provider'],group['model'])).fetchone()
-                if failed and not force and time.time()-datetime.fromisoformat(failed[0]).timestamp()<3600:continue
+                last=db.execute("SELECT status,created_at FROM memory_jobs WHERE chat_id=? AND provider=? AND model=? ORDER BY created_at DESC, rowid DESC LIMIT 1",(group['chat_id'],group['provider'],group['model'])).fetchone()
+                if not force and last and last['status'] in ('failed','interrupted') and now_seconds-datetime.fromisoformat(last['created_at']).timestamp()<3600:continue
                 rows=db.execute('SELECT * FROM messages WHERE chat_id=? AND sequence>? AND sequence<=? ORDER BY sequence',(group['chat_id'],group['cursor'],group['seq'])).fetchall()
                 part=db.execute('SELECT * FROM memory_pair_parts WHERE chat_id=? AND provider=? AND model=?',(group['chat_id'],group['provider'],group['model'])).fetchone()
                 source=[];size=0;sequence=group['cursor'];previous=None;continuation=None
@@ -215,12 +215,11 @@ class AutoMemory:
                                (group['chat_id'],group['provider'],group['model'],safe_sequence))
         return None
 
-    def _claim(self,batch,day,daily_limit):
+    def _claim(self,batch,day):
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT c.id FROM chats c WHERE c.id=? AND c.archived=0"+human_chat_clause(db),(batch['chat_id'],)).fetchone() is None:
                 return None,'source_changed'
-            if db.execute('SELECT count(*) FROM memory_jobs WHERE day=?',(day,)).fetchone()[0]>=daily_limit:return None,'daily_limit'
             if db.execute("SELECT 1 FROM memory_jobs WHERE chat_id=? AND provider=? AND model=? AND status='running'",(batch['chat_id'],batch['provider'],batch['model'])).fetchone():return None,'busy'
             cursor=db.execute('SELECT sequence FROM memory_cursors WHERE chat_id=? AND provider=? AND model=?',(batch['chat_id'],batch['provider'],batch['model'])).fetchone()
             if (cursor[0] if cursor else 0)!=batch['cursor']:return None,'busy'
@@ -240,9 +239,6 @@ class AutoMemory:
             if self.stop_event.is_set() or (not force and not settings['auto_enabled']):return {'status':'idle'}
             if self.is_busy():return {'status':'busy'}
             day=datetime.now(TZ).date().isoformat()
-            with self.store._connection() as db:
-                if db.execute('SELECT count(*) FROM memory_jobs WHERE day=?',(day,)).fetchone()[0]>=settings['daily_calls']:
-                    return {'status':'daily_limit'}
             batch=self._batch(force)
             if batch is None:return {'status':'idle'}
             relevant=[]
@@ -274,7 +270,7 @@ class AutoMemory:
                 visible.append({'id':row['id'],'title':SECRET_PATTERN.sub('[疑似凭据已隐藏]',row['title']),'content':text,'writable':writable})
             request={'data_dir':str(self.store.data_dir),'provider':batch['provider'],'model':batch['model'],
                      'payload':{'source':batch['source'],'existing':visible,'date':day}}
-            identity,blocked=self._claim(batch,day,settings['daily_calls'])
+            identity,blocked=self._claim(batch,day)
             if blocked:return {'status':blocked}
             try:
                 if self.stop_event.is_set():raise ValueError('后台整理已停止。')

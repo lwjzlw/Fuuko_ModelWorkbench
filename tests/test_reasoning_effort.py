@@ -8,6 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import cli_dsh
 import reasoning_effort as effort
 import server
@@ -109,17 +112,23 @@ class CapabilityTests(unittest.TestCase):
 
     def test_agy_switches_sibling_variants_only(self):
         cap = effort.capability({'id': 'agy_cli', 'protocol': 'cli_agy'}, 'gemini-4-neon-high', models=AGY_MODELS)
-        self.assertEqual(cap['mode'], 'variant')
-        self.assertEqual(cap['current'], 'high')
-        self.assertEqual([(o['value'], o['model']) for o in cap['options']],
-                         [('low', 'gemini-4-neon-low'), ('medium', 'gemini-4-neon-medium'),
-                          ('high', 'gemini-4-neon-high'), ('xhigh', 'gemini-4-neon-xhigh')])
+        self.assertEqual((cap['mode'], cap['default']), ('level', 'high'))
+        self.assertEqual(values(cap), ['low', 'medium', 'high', 'xhigh'])
         self.assertEqual(values(effort.capability({'id': 'a', 'protocol': 'cli_agy'}, 'claude-opus-5-5-low', models=AGY_MODELS)),
                          ['low', 'high'])
         for fixed in ('gpt-oss-120b-medium', 'gemini-pro-orchestrator-neon'):
             self.assertEqual(effort.capability({'id': 'a', 'protocol': 'cli_agy'}, fixed, models=AGY_MODELS)['mode'], 'none')
-        with self.assertRaises(ValueError):
-            effort.check(cap, 'low')  # variants change the model; no level is sent
+        self.assertEqual(effort.check(cap, 'low'), 'low')
+        source = {'protocol': 'cli_agy', 'model': 'gemini-4-neon-xhigh'}
+        rows = [{'id': m, 'label': 'Gemini 4 Neon (XHigh)' if m == source['model'] else m} for m in AGY_MODELS]
+        projected = effort.fold_model_variants(source, rows)
+        self.assertEqual([r['id'] for r in projected],
+                         ['gemini-4-neon', 'claude-opus-5-5', 'gpt-oss-120b-medium', 'gemini-pro-orchestrator-neon'])
+        self.assertEqual(projected[0]['label'], 'Gemini 4 Neon')
+        self.assertEqual(projected[0]['effort_variants']['medium'], 'gemini-4-neon-medium')
+        self.assertEqual(effort.capability(source, 'gemini-4-neon', models=projected)['default'], 'xhigh')
+        self.assertEqual(effort.fold_model_variants(source, projected), projected)
+        self.assertIs(effort.fold_model_variants({'protocol':'cli_kimi'}, rows), rows)
 
     def test_check_accepts_only_offered_levels(self):
         cap = effort.capability({'id': 's', 'protocol': 'anthropic'}, 'claude-opus-5-5')
@@ -172,6 +181,8 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(effort.cli_options(saved, 'low', 'codex'), {'effort': 'low', 'resume': True})
         self.assertEqual(effort.cli_options(saved, 'none', 'kimi')['effort'], 'off')
         self.assertIs(effort.cli_options(saved, '', 'claude'), saved)
+        for executor in ('agy', 'claude', 'codex', 'kimi', 'qoder'):
+            self.assertEqual(effort.cli_options(saved, 'model', executor), {'effort': '', 'resume': True})
         self.assertEqual(saved['effort'], 'high')
 
     def test_agent_session_applies_level_to_resolved_copy(self):
@@ -288,8 +299,18 @@ class SendTests(unittest.TestCase):
         with patch.object(transport, 'providers', return_value=[{'id': 'agy_cli', 'protocol': 'cli_agy'}]),                 patch.object(cli_agy, 'cached_models', return_value=[]),                 patch.object(providers, 'models', return_value=rows) as listing:
             cap = self.app.effort_capability('agy_cli', 'gemini-4-neon-medium')
         listing.assert_called_once_with('agy_cli')
-        self.assertEqual((cap['mode'], cap['current']), ('variant', 'medium'))
+        self.assertEqual((cap['mode'], cap['default']), ('level', 'medium'))
         self.assertEqual([o['value'] for o in cap['options']], ['low', 'medium', 'high', 'xhigh'])
+
+    def test_agy_send_keeps_base_id_and_persists_only_explicit_effort(self):
+        source = {'id': 'agy_cli', 'protocol': 'cli_agy', 'model': 'gemini-4-neon-medium'}
+        source['models'] = effort.fold_model_variants(source, [{'id': n} for n in AGY_MODELS])
+        with patch.object(transport, 'providers', return_value=[source]):
+            for level, dispatched in (('high','high'), ('','medium')):
+                self.send(provider='agy_cli', model='gemini-4-neon', effort=level)
+                saved = self.app.store.get_chat(self.chat['id'])
+                self.assertEqual((saved['model'], saved['effort']), ('gemini-4-neon', level))
+                self.assertEqual((self.started[-1]['model'], self.started[-1]['effort']), ('gemini-4-neon', dispatched))
 
     def test_capability_reports_source_default(self):
         with patch.object(transport, 'providers', return_value=[

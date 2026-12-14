@@ -26,6 +26,7 @@ if argv[:1] == ['models']:
     sys.stderr.write('Fetching models...\n')
     print('gemini-3.8-flash-low\tGemini 3.8 Flash (Low)')
     print('claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)')
+    print('gemini-4-neon-low\tGemini 4 Neon (Low)')
     print('bad line without tab')
     sys.exit(0)
 if '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'json':
@@ -96,6 +97,15 @@ class AgyTestBase(unittest.TestCase):
 
 
 class EventMappingTests(AgyTestBase):
+    def test_large_result_frame_is_mapped(self):
+        fixture = self.dir / 'large.jsonl'
+        record = {'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'complete'},
+                  'metadata': 'x' * (5 * 1024 * 1024)}
+        fixture.write_text(json.dumps(record) + '\n', encoding='utf-8')
+        code, events = self.run_agy(fixture)
+        self.assertEqual(code, 0)
+        self.assertEqual((events[-1]['type'], events[-1]['text']), ('result', 'complete'))
+
     def test_subagent_membership_and_readable_tool_output(self):
         events = []
         mapper = cli_agy._Mapper(lambda kind, **obj: events.append(obj))
@@ -150,7 +160,21 @@ class EventMappingTests(AgyTestBase):
         os.environ['FAKE_AGY_EXTRA'] = line + '\n'
         code, events = self.run_agy('out3.jsonl')
         tool = next(e for e in events if e['type'] == 'tool' and e['name'] == 'agy·view_file')
-        self.assertLess(len(tool['arguments']['parameters']), cli_agy.ARG_LIMIT + 20)
+        field = tool['arguments']['input']['Path']
+        self.assertLess(len(field),5000)
+        self.assertTrue(field.startswith('xxx'))
+
+    def test_step_completion_preserves_earlier_real_name_input_and_structured_result(self):
+        events = []
+        mapper = cli_agy._Mapper(lambda kind, **data: events.append(data))
+        mapper._step({'step_type':'tool','state':'ACTIVE','step_index':3,'tool_name':'run_command',
+                      'tool_info':{'parameters':json.dumps({'CommandLine':'echo hello','Cwd':'fixture'})}})
+        mapper._step({'step_type':'tool','state':'DONE','step_index':3,'tool_info':{'output':{'exitCode':0,'stdout':'hello'}}})
+        first, completed = events
+        self.assertEqual(first['call_id'],completed['call_id'])
+        self.assertEqual(completed['name'],'agy·run_command')
+        self.assertEqual(completed['arguments']['input'],{'CommandLine':'echo hello','Cwd':'fixture'})
+        self.assertEqual(completed['result']['result']['output'],{'exitCode':0,'stdout':'hello'})
 
     def test_response_empty_falls_back_to_deltas(self):
         lines = [json.dumps({'event': 'init', 'conversation_id': 'c-1', 'init': {'model': 'm'}}),
@@ -411,7 +435,7 @@ class OptionTests(AgyTestBase):
                                          'full_mode': 'auto', 'skip_permissions': True})
         self.run_agy('r1.jsonl', mode='read', chat_id='c_read', model='gemini-4-argon')
         self.run_agy('r1.jsonl', mode='full', chat_id='c_full', model='gemini-4-argon')
-        read, full = self.argv()
+        read, full = [argv for argv in self.argv() if argv != ['models']]
         for argv in (read, full):
             self.assertEqual(argv[argv.index('--effort') + 1], 'high')
             self.assertEqual(argv[argv.index('--agent') + 1], 'reviewer')
@@ -438,6 +462,20 @@ class OptionTests(AgyTestBase):
                 self.assertEqual(argv[argv.index('--model')+1], model)
                 self.assertNotIn('--effort', argv)
                 self.assertTrue(any('不叠加全局 effort' in e.get('text','') for e in events))
+
+    def test_family_and_effort_reach_print_as_advertised_id_and_resume_same_session(self):
+        rows = [{'id': 'gemini-4-neon-medium'}, {'id': 'gemini-4-neon-high'}]
+        with mock.patch.object(cli_agy, 'list_models', return_value=rows):
+            for level in ('medium', 'high'):
+                code, events = self.run_agy('r1.jsonl', mode='full', model='gemini-4-neon', effort=level)
+                self.assertEqual(code, 0, events)
+                argv = self.argv()[-1]
+                self.assertEqual(argv[argv.index('--model')+1], 'gemini-4-neon-' + level)
+                self.assertNotIn('--effort', argv)
+            self.assertIn('--conversation', argv)
+            self.assertEqual(cli_agy.resolve_model('gemini-4-neon-high', 'medium'), rows[0]['id'])
+            with self.assertRaises(ValueError):
+                cli_agy.resolve_model('gemini-4-neon', 'xhigh')
 
     def test_cached_exact_model_is_respected_without_suffix_guess_or_discovery(self):
         cli_agy._MODELS_CACHE.update(at=0, ttl=1, models=[{'id':'fixed-budget-model','label':'Fixed'}])
@@ -621,12 +659,12 @@ class ProviderTests(AgyTestBase):
         self.assertEqual(providers.get_provider('agy_cli')['label'], 'Antigravity CLI (agy)')
         self.assertEqual(self.argv(), [])
         # Opening the CLI category fetches the list on demand.
-        self.assertEqual([m['id'] for m in providers.models('agy_cli')], ['gemini-3.8-flash-low', 'claude-opus-5-5-medium'])
+        self.assertEqual({m['id'] for m in providers.models('agy_cli')}, {'gemini-4-neon', 'claude-opus-5-5'})
         self.assertEqual(self.argv(), [['models']])
         item = next(row for row in providers.providers() if row['id'] == 'agy_cli')
         self.assertTrue(item['models_loaded'])
         self.assertEqual(len(item['models']), 2)
-        self.assertEqual([m['id'] for m in providers.models('agy_cli', refresh=True)][0], 'gemini-3.8-flash-low')
+        self.assertEqual({m['id'] for m in providers.models('agy_cli', refresh=True)}, {'gemini-4-neon', 'claude-opus-5-5'})
         self.assertEqual(len(self.argv()), 2)
         self.assertFalse((self.registry / 'providers.json').exists())
 
@@ -666,7 +704,9 @@ class ProviderTests(AgyTestBase):
         import request_budget
         item = providers.get_provider('agy_cli')
         policy = providers.context_policy(item, 'gemini-3.8-flash-low')
-        self.assertEqual(policy['window_tokens'], 0)
+        # The CLI sizes its own context; MW only labels its long-context assumption.
+        self.assertEqual(policy['window_source'], 'assumed')
+        self.assertEqual(providers.context_window_for(item, 'gemini-3.8-flash-low'), 0)
         metrics = request_budget.check({'model': 'gemini-3.8-flash-low', 'messages': []}, item, 32000)
         self.assertIn('request_chars', metrics)
         with self.assertRaises(providers.MicuError):

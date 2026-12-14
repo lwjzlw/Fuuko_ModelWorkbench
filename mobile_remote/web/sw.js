@@ -1,6 +1,6 @@
 'use strict';
-const CACHE = 'mw-remote-shell-v1.9.1';
-const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'icon.svg', 'manifest.webmanifest', 'markdown.js', 'markdown.css', 'vendor/katex/katex.min.js', 'vendor/katex/katex.min.css'];
+const CACHE = 'mw-remote-shell-v1.13.0';
+const SHELL = ['./', 'index.html', 'app.js', 'cli-receipts.js', 'style.css', 'icon.svg', 'manifest.webmanifest', 'markdown.js', 'markdown.css', 'vendor/katex/katex.min.js', 'vendor/katex/katex.min.css'];
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL))));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('mw-remote-shell-') && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim())));
 self.addEventListener('message', event => { if (event.data?.type === 'SKIP_WAITING') self.skipWaiting(); });

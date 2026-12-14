@@ -13,15 +13,18 @@ import mw_paths  # noqa: E402,F401  (module folders under src/)
 import cli_codex as cli
 
 FAKE = r'''
-import json, os, sys
+import json, os, sys, time, threading
 scenario=os.environ.get('MW_TEST_CODEX_SCENARIO','ok')
+turns=0
+turn_id='turn-one'
+stop_output=threading.Event()
 def out(value): print(json.dumps(value),flush=True)
 def note(method,params): out({'method':method,'params':params})
 def finish():
  note('item/agentMessage/delta',{'delta':'fixture answer'})
  note('item/completed',{'item':{'id':'a1','type':'agentMessage','text':'fixture answer'}})
  note('thread/tokenUsage/updated',{'tokenUsage':{'last':{'inputTokens':11,'cachedInputTokens':3,'outputTokens':4}}})
- note('turn/completed',{'turn':{'id':'turn-one','status':'failed' if scenario=='failed' else 'completed','error':{'message':'synthetic failure'} if scenario=='failed' else None}})
+ note('turn/completed',{'turn':{'id':turn_id,'status':'failed' if scenario=='failed' else 'completed','error':{'message':'synthetic failure'} if scenario=='failed' else None}})
 for line in sys.stdin:
  value=json.loads(line)
  with open(os.environ['MW_TEST_CODEX_LOG'],'a',encoding='utf-8') as f: f.write(json.dumps(value)+'\n')
@@ -39,14 +42,42 @@ for line in sys.stdin:
   skill={'name':'fixture','enabled':True,'scope':'repo','path':'/fixture/SKILL.md'}
   skills=[skill,skill] if scenario=='ambiguous' else [skill,dict(skill,name='disabled',enabled=False)]
   result={'data':[{'cwd':value['params']['cwds'][0],'skills':skills,'errors':[]}]}
- if method in ('turn/start','review/start'): result={'turn':{'id':'turn-one'}}
+ if method in ('turn/start','review/start'):
+  turns+=1
+  turn_id='turn-one' if turns==1 else 'turn-'+str(turns)
+  result={'turn':{'id':turn_id}}
+ if method=='turn/steer':
+  if scenario in ('race','unknown'):
+   out({'id':value['id'],'error':{'code':-32600,'message':'no active turn to steer' if scenario=='race' else 'unrecognized rejection'}})
+   finish()
+   continue
+  result={'turnId':turn_id}
  out({'id':value['id'],'result':result})
  if method in ('turn/start','review/start'):
-  note('turn/started',{'turn':{'id':'turn-one'}})
-  if scenario=='approval': out({'id':'approval-one','method':'item/commandExecution/requestApproval','params':{'command':'echo synthetic','cwd':'fixture'}})
+  note('turn/started',{'turn':{'id':turn_id}})
+  if turns>1: finish()
+  elif scenario in ('image','image_only','image_stream'):
+   item={'type':'imageGeneration','id':'img-1','status':'inProgress','result':''}
+   note('item/started',{'threadId':'thread-one','item':item})
+   item.update(status='completed',result='A'*(5*1024*1024),savedPath='/fixture/image.png',failure=None)
+   note('item/completed',{'threadId':'thread-one','item':item})
+   if scenario=='image': finish()
+   else:
+    if scenario=='image_stream': note('item/agentMessage/delta',{'delta':'绘制完成'})
+    note('turn/completed',{'turn':{'id':'turn-one','status':'completed'}})
+  elif scenario=='approval': out({'id':'approval-one','method':'item/commandExecution/requestApproval','params':{'command':'echo synthetic','cwd':'fixture'}})
   elif scenario=='question': out({'id':'question-one','method':'item/tool/requestUserInput','params':{'questions':[{'id':'q1','question':'Which?','options':[{'label':'A'},{'label':'B'}]}]}})
-  elif scenario!='steer': finish()
- elif method=='turn/steer': finish()
+  elif scenario=='busy':
+   def stream():
+    for _ in range(75):
+     if stop_output.wait(.008): return
+     note('item/commandExecution/outputDelta',{'itemId':'cmd','delta':'progress'})
+    finish()
+   threading.Thread(target=stream,daemon=True).start()
+  elif scenario not in ('steer','race','unknown'): finish()
+ elif method=='turn/steer':
+  stop_output.set()
+  finish()
  elif method=='thread/compact/start': note('thread/compacted',{'threadId':'thread-one'})
 '''
 
@@ -58,7 +89,8 @@ class Inbox:
     def take(self):
         waiting = sum(e['type'] == 'tool' and e.get('name') == 'ask_user' and e.get('status') == 'waiting' for e in self.events)
         if self.answers and waiting > self.released:
-            self.queue.append(self.answers.pop(0))
+            card = [e for e in self.events if e['type']=='tool' and e.get('status')=='waiting'][-1]
+            self.queue.append({'kind':'answer','question_id':card['call_id'],**self.answers.pop(0)})
             self.released += 1
         values, self.queue = self.queue, []
         return values
@@ -108,6 +140,54 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(self.run_cli(),0)
         self.assertEqual(sum(e.get('method')=='thread/start' for e in self.records()),2)
 
+    def test_saved_full_access_policy_on_start_resume_and_restricted_modes(self):
+        options = cli.save_options(self.request['data_dir'], {
+            'sandbox': 'danger-full-access', 'approval': 'never',
+        })
+        for mode, method, sandbox in (
+            ('full', 'thread/start', 'danger-full-access'),
+            ('full', 'thread/resume', 'danger-full-access'),
+            ('read', 'thread/resume', 'read-only'),
+            ('chat', 'thread/resume', 'read-only'),
+        ):
+            with self.subTest(mode=mode, method=method):
+                self.request['mode'] = mode
+                for interactive in (False, True):
+                    command = cli.build_command(['codex'], self.item, options, mode, interactive=interactive)
+                    self.assertIn('sandbox_mode=' + json.dumps(sandbox), command)
+                    self.assertIn('approval_policy="never"', command)
+                self.assertEqual(self.run_cli(), 0, self.events)
+                threads = [r for r in self.records() if r.get('method') in ('thread/start', 'thread/resume')]
+                self.assertEqual(threads[-1]['method'], method)
+                self.assertEqual(threads[-1]['params']['sandbox'], sandbox)
+                self.assertEqual(threads[-1]['params']['approvalPolicy'], 'never')
+
+    def test_large_completed_image_keeps_path_and_final_answer(self):
+        image_text = 'Codex 已生成图片。\n/fixture/image.png'
+        for scenario, expected in [('image', 'fixture answer'), ('image_only', image_text),
+                                   ('image_stream', '绘制完成\n\n' + image_text)]:
+            with self.subTest(scenario=scenario), patch.dict(os.environ, {'MW_TEST_CODEX_SCENARIO':scenario}):
+                self.events.clear()
+                self.assertEqual(self.run_cli(), 0)
+                receipts = [e for e in self.events if e.get('name') == 'codex_imageGeneration']
+                self.assertEqual([e['status'] for e in receipts], ['running', 'complete'])
+                self.assertEqual(receipts[-1]['result']['savedPath'], '/fixture/image.png')
+                self.assertNotIn('result', receipts[-1]['arguments'])
+                self.assertNotIn('result', receipts[-1]['result'])
+                self.assertEqual(self.events[-1]['text'], expected)
+
+    def test_image_receipt_preserves_inline_only_and_failure_details(self):
+        state = cli.Turn(self.emit, None)
+        state.thread_id = 'parent'
+        image = {'type':'imageGeneration','id':'img-1','status':'completed','result':'aW1hZ2U='}
+        for item in (image, dict(image, status='failed', savedPath='/failed', failure={'message':'error'})):
+            state.notify('item/completed', {'threadId':'parent','item':item})
+            self.assertEqual(self.events[-1]['result'], item)
+        state.bind_child('child', 'parent')
+        state.notify('item/completed', {'threadId':'child','item':dict(image, savedPath='/child.png')})
+        self.assertEqual(self.events[-1]['result']['savedPath'], '/child.png')
+        self.assertEqual(state.image_paths, [])
+
     def test_failed_terminal_never_result(self):
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'failed'}): self.assertEqual(self.run_cli(),1)
         self.assertFalse(any(e['type']=='result' for e in self.events))
@@ -137,7 +217,8 @@ class CodexTests(unittest.TestCase):
         response=next(e for e in self.records() if e.get('id')=='approval-one')
         self.assertEqual(response['result']['decision'],'decline')
 
-    def test_question_response_routed(self):
+    def test_user_question_still_routed_with_prompt_free_full_access(self):
+        cli.save_options(self.request['data_dir'], {'sandbox': 'danger-full-access', 'approval': 'never'})
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'question'}):
             self.assertEqual(self.run_cli(inbox=Inbox(answers=[{'id':'human2','text':'B'}])),0)
         response=next(e for e in self.records() if e.get('id')=='question-one')
@@ -150,9 +231,10 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(self.run_cli(inbox=inbox), 0, self.events)
         response = next(e for e in self.records() if e.get('id') == 'approval-one')
         self.assertEqual(response['result']['decision'], 'decline')
-        self.assertIn(old, inbox.queue)
+        later = [e['params']['input'] for e in self.records() if e.get('method')=='turn/start'][1:]
+        self.assertEqual(later, [[{'type':'text','text':'允许'}]])
         self.assertTrue(any(e['type'] == 'input_ack' and e['ids'] == ['fresh-denial'] for e in self.events))
-        self.assertFalse(any(e['type'] == 'input_ack' and 'old-note' in e['ids'] for e in self.events))
+        self.assertEqual(sum(e['type']=='input_ack' and e['ids']==['old-note'] for e in self.events),1)
 
     def test_steering_ack_only_after_rpc_success(self):
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'steer'}):
@@ -170,6 +252,137 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(self.run_cli(),0)
         review=next(e for e in self.records() if e.get('method')=='review/start')
         self.assertEqual(review['params']['target'],{'type':'custom','instructions':'boundary changes'})
+
+    def test_only_the_promoted_queue_entry_steers_then_remaining_notes_start_same_thread(self):
+        notes = [{'id':'hold','kind':'note','text':'after completion','send_now':False},
+                 {'id':'promote','kind':'note','text':'right now','send_now':False},
+                 {'id':'flush','kind':'flush','text':'','send_now':True,'input_id':'promote'},
+                 {'id':'stale','kind':'answer','question_id':'expired-card','text':'unrelated'}]
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'steer'}):
+            self.assertEqual(self.run_cli(inbox=Inbox(notes)),0,self.events)
+        calls = [r for r in self.records() if r.get('method') in ('turn/steer','turn/start')]
+        self.assertEqual([r['method'] for r in calls],['turn/start','turn/steer','turn/start'])
+        self.assertEqual([r['params']['threadId'] for r in calls],['thread-one']*3)
+        self.assertEqual([r['params']['input'][0]['text'] for r in calls[1:]],['right now','after completion'])
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['promote'],['hold']])
+        self.assertEqual(self.events[-1]['usage']['input_tokens'],22)
+        self.assertEqual(self.events[-1]['steps'],2)
+
+    def test_busy_protocol_stream_delivers_without_waiting_for_idle(self):
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'busy'}):
+            self.assertEqual(self.run_cli(inbox=Inbox([{'id':'now','text':'continue','send_now':True}])),0)
+        self.assertEqual([r['method'] for r in self.records() if r.get('method')=='turn/steer'],['turn/steer'])
+
+    def test_explicit_no_active_turn_rejection_delivers_once_in_the_next_turn(self):
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'race'}):
+            self.assertEqual(self.run_cli(inbox=Inbox([{'id':'now','text':'late note','send_now':True}])),0)
+        self.assertEqual([r['method'] for r in self.records() if r.get('method') in ('turn/steer','turn/start')],
+                         ['turn/start','turn/steer','turn/start'])
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['now']])
+
+    def test_other_rejections_do_not_ack_or_repeat_an_uncertain_steer(self):
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'unknown'}):
+            self.assertEqual(self.run_cli(inbox=Inbox([{'id':'now','text':'once','send_now':True}])),1)
+        self.assertFalse(any(e['type']=='input_ack' for e in self.events))
+        self.assertEqual(sum(r.get('method')=='turn/start' for r in self.records()),1)
+
+    def test_command_deltas_and_typed_tool_errors_are_correlated_by_item(self):
+        turn=cli.Turn(self.emit,None)
+        turn.thread_id='main'
+        for item,src in [('first','stdout one'),('second','stderr two')]:
+            turn.notify('item/commandExecution/outputDelta',{'threadId':'main','itemId':item,'delta':src})
+        for item,exit_code in [('second',9),('first',0)]:
+            turn.notify('item/completed',{'threadId':'main','item':{'id':item,'type':'commandExecution','command':'fixture','exitCode':exit_code}})
+        self.assertEqual([event['status'] for event in self.events[:2]], ['running', 'running'])
+        first, second = self.events[-2:]
+        self.assertEqual((first['call_id'],first['status'],first['result']['aggregatedOutput'],first['result']['error_summary']),
+                         ('second','error','stderr two','退出码 9'))
+        self.assertEqual((second['call_id'],second['status'],second['result']['aggregatedOutput']),('first','complete','stdout one'))
+        turn.notify('item/completed',{'item':{'id':'mcp','type':'mcpToolCall','tool':'read','result':{'isError':True,'content':[{'type':'text','text':'missing'}]}}})
+        self.assertEqual((self.events[-1]['status'],self.events[-1]['result']['error_summary']),('error','missing'))
+        turn.notify('item/completed',{'item':{'id':'native-receipt','type':'functionCallOutput','name':'read','output':'native output'}})
+        self.assertEqual(self.events[-1]['result']['output'],'native output')
+
+    def test_live_command_output_keeps_parameters_and_terminal_state(self):
+        turn = cli.Turn(self.emit, None)
+        turn.thread_id = 'main'
+        item = {'id': 'cmd', 'type': 'commandExecution', 'command': 'python fixture.py', 'cwd': '/fixture'}
+        turn.notify('item/started', {'threadId': 'main', 'item': item})
+        turn.notify('item/commandExecution/outputDelta', {'threadId': 'main', 'itemId': 'cmd', 'delta': 'live output'})
+        live = self.events[-1]
+        self.assertEqual((live['call_id'], live['status'], live['arguments']['command']), ('cmd', 'running', 'python fixture.py'))
+        self.assertEqual(live['result']['aggregatedOutput'], 'live output')
+        turn.notify('item/completed', {'threadId': 'main', 'item': {**item, 'exitCode': 0, 'aggregatedOutput': 'complete output'}})
+        count = len(self.events)
+        for method in ('item/commandExecution/outputDelta', 'item/mcpToolCall/progress'):
+            turn.notify(method, {'threadId': 'main', 'itemId': 'cmd', 'delta': 'late', 'message': 'late'})
+        turn.notify('item/started', {'threadId': 'main', 'item': item})
+        self.assertEqual(len(self.events), count)
+        self.assertEqual(self.events[-1]['result']['aggregatedOutput'], 'complete output')
+
+    def test_live_output_preview_has_explicit_truncation_marker(self):
+        turn = cli.Turn(self.emit, None)
+        turn.thread_id = 'main'
+        turn.notify('item/commandExecution/outputDelta', {'threadId': 'main', 'itemId': 'cmd', 'delta': 'X' * 5000})
+        self.assertTrue(self.events[-1]['result']['aggregatedOutput'].endswith('…（已截断）'))
+        turn.notify('item/completed', {'threadId': 'main', 'item': {'id': 'cmd', 'type': 'commandExecution', 'exitCode': 0}})
+        self.assertTrue(self.events[-1]['result']['aggregatedOutput'].endswith('…（已截断）'))
+
+    def test_live_file_patch_and_mcp_progress_are_correlated_with_tool_receipts(self):
+        turn = cli.Turn(self.emit, None)
+        turn.thread_id = 'main'
+        changes = [{'path': '/fixture/file.py', 'kind': {'type': 'update'}, 'diff': '-old\n+new'}]
+        turn.notify('item/started', {'threadId': 'main', 'item': {'id': 'patch', 'type': 'fileChange', 'changes': []}})
+        turn.notify('item/fileChange/patchUpdated', {'threadId': 'main', 'itemId': 'patch', 'changes': changes})
+        self.assertEqual(self.events[-1]['arguments']['changes'], changes)
+        turn.notify('item/fileChange/outputDelta', {'threadId': 'main', 'itemId': 'patch', 'delta': 'patch applied'})
+        self.assertEqual((self.events[-1]['call_id'], self.events[-1]['result']['aggregatedOutput']), ('patch', 'patch applied'))
+        turn.notify('item/completed', {'threadId': 'main', 'item': {'id': 'patch', 'type': 'fileChange', 'status': 'completed'}})
+        self.assertEqual(self.events[-1]['arguments']['changes'], changes)
+        turn.notify('item/started', {'threadId': 'main', 'item': {'id': 'mcp', 'type': 'mcpToolCall', 'server': 'fixture', 'tool': 'lookup'}})
+        turn.notify('item/mcpToolCall/progress', {'threadId': 'main', 'itemId': 'mcp', 'message': 'Found 3 items'})
+        self.assertEqual((self.events[-1]['arguments']['server'], self.events[-1]['result']['text']), ('fixture', 'Found 3 items'))
+
+    def test_child_public_text_and_plan_are_kept_outside_parent_final(self):
+        turn = cli.Turn(self.emit, None)
+        turn.thread_id = 'main'
+        turn.bind_child('reader', 'main', 'spawn', 'Reader')
+        for phase in ('commentary', 'final_answer'):
+            turn.notify('item/completed', {'threadId': 'reader', 'item': {'id': phase, 'type': 'agentMessage', 'phase': phase, 'text': 'child ' + phase}})
+        turn.notify('item/completed', {'threadId': 'reader', 'item': {'id': 'plan', 'type': 'plan', 'text': 'public proposed plan'}})
+        self.assertEqual(len(self.events), 3)
+        self.assertTrue(all(event['type'] == 'text' and event['segment']['final'] is False for event in self.events))
+        self.assertTrue(all(event['agent_id'] == 'reader' and event['parent_call_id'] == 'spawn' and event['text'].startswith('子代理 Reader\n\n') for event in self.events))
+        self.assertEqual(turn.final, [])
+        self.assertFalse(turn.done)
+
+    def test_structured_plan_updates_reuse_turn_identity_and_normalize_status(self):
+        turn = cli.Turn(self.emit, None)
+        turn.thread_id = 'main'
+        params = {'threadId': 'main', 'turnId': 'turn1', 'explanation': 'fixture plan', 'plan': [
+            {'step': 'Read', 'status': 'completed'}, {'step': 'Edit', 'status': 'inProgress'}, {'step': 'Check', 'status': 'pending'}]}
+        turn.notify('turn/plan/updated', params)
+        turn.notify('turn/plan/updated', {**params, 'explanation': 'updated plan'})
+        self.assertEqual([event['call_id'] for event in self.events], ['plan-turn1', 'plan-turn1'])
+        self.assertTrue(all(event['name'] == 'cli_plan' and event['status'] == 'complete' and event['result'] == {'ok': True} for event in self.events))
+        self.assertEqual([step['status'] for step in self.events[-1]['arguments']['todos']], ['completed', 'in_progress', 'pending'])
+        self.assertEqual(self.events[-1]['arguments']['explanation'], 'updated plan')
+
+    def test_permissions_respect_native_offered_decisions_and_decline_stale_turn(self):
+        from unittest.mock import Mock
+        host=Mock(mode='full',approval='ask')
+        host.ask.return_value='允许'
+        turn=cli.Turn(self.emit,host)
+        turn.thread_id='main'
+        turn.turn_id='current'
+        method='item/commandExecution/requestApproval'
+        params={'threadId':'main','turnId':'current','itemId':'exec','command':'fixture','availableDecisions':['acceptForSession','cancel']}
+        self.assertEqual(turn.approval(method,params),{'result':{'decision':'cancel'}})
+        self.assertIn('error',turn.approval(method,dict(params,turnId='stale')))
+        host.ask.assert_not_called()
+        self.assertEqual(turn.approval(method,dict(params,availableDecisions=['accept','decline'])),{'result':{'decision':'accept'}})
+        self.assertEqual(host.ask.call_args.kwargs,{'interaction_kind':'permission'})
+        self.assertEqual(host.ask.call_args.args[2],{'related_call_id':'exec'})
 
     def test_protocol_and_unbound_compaction_fail_before_process(self):
         self.item.update(base_url='https://fixture.invalid',cli_api_protocol='anthropic')
@@ -190,6 +403,22 @@ class CodexTests(unittest.TestCase):
         command=cli.build_command(['codex'],self.item,cli.default_options(),'full',gateway)
         self.assertNotIn('ephemeral',' '.join(command))
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',command)
+
+    def test_gateway_passes_the_known_model_window(self):
+        # Codex knows only its own families; a gateway model needs model_context_window (2026-12-06).
+        from types import SimpleNamespace
+        gateway=SimpleNamespace(url='http://127.0.0.1:9999',token='ephemeral')
+        self.item.update(base_url='https://fixture.invalid',cli_api_protocol='responses')
+        def window(model, gateway=gateway, **item):
+            command=cli.build_command(['codex'],{**self.item,**item},cli.default_options(),'full',gateway,model=model)
+            values=[part.split('=',1)[1] for part in command if part.startswith('model_context_window=')]
+            return int(values[0]) if values else None
+        self.assertEqual(window('gpt-6.2-sol'),922000)
+        self.assertEqual(window('grok-4.7'),500000)
+        self.assertEqual(window('claude-opus-5-5',context_window_tokens=200000),200000)  # source declaration first
+        self.assertIsNone(window('fixture-model'))   # unknown: Codex keeps its own default
+        self.assertIsNone(window('gpt-6.2-sol',gateway=None))   # native login: Codex knows its models
+        self.assertIsNone(window(''))
 
     def test_model_discovery_is_catalog_only(self):
         rows=cli.list_models(refresh=True,timeout=3)
@@ -267,6 +496,23 @@ class CodexTests(unittest.TestCase):
         start=next(e for e in self.records() if e.get('method')=='thread/start')['params']
         self.assertEqual(start['sandbox'],'read-only')
         self.assertEqual(start['approvalPolicy'],'never')
+
+    def test_api_source_service_tier_passed_to_gateway(self):
+        self.item.update(base_url='https://fixture.invalid', cli_api_protocol='responses',
+                         options={'service_tier': 'ultrafast'},
+                         model_overrides={'other-model': {'options': {'service_tier': 'priority'}}})
+        captured = {}
+        real_gateway = cli.Gateway
+        def make_gateway(*args, **kwargs):
+            captured['service_tier'] = kwargs.get('service_tier')
+            return real_gateway(*args, **kwargs)
+        with patch.object(cli, 'Gateway', side_effect=make_gateway), \
+                patch('cli_adapter_common.source_key', return_value='ephemeral-upstream'):
+            self.assertEqual(self.run_cli(), 0, self.events)
+        resolver = captured.get('service_tier')
+        self.assertTrue(callable(resolver))
+        self.assertEqual(resolver('gpt-6.2-astra'), 'ultrafast')
+        self.assertEqual(resolver('other-model'), 'priority')
 
 
 if __name__=='__main__': unittest.main()

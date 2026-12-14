@@ -8,8 +8,9 @@ Executors differ:
   Chat Completions ``reasoning_effort``); saved source options stay untouched.
 - Claude Code / Codex / Kimi Code / DSH receive the level as a one-turn override
   of their CLI option (or, for DSH, of the source option it translates).
-- agy encodes the tier in the model ID (``gemini-4-neon-high``); its control
-  switches between sibling variants instead of sending a flag.
+- agy encodes the tier in the model ID (``gemini-4-neon-high``). The picker
+  exposes the family and the level separately, and the CLI adapter resolves
+  the exact advertised ID before submitting a prompt.
 
 Every candidate level of the executor is offered (families known to lack
 adjustable reasoning only offer levels with explicit evidence); untested ones are
@@ -37,10 +38,11 @@ CATALOG_NAME = 'effort_catalog.json'
 CATALOG_LIMIT = 4000
 
 EXECUTORS = {'anthropic': 'anthropic', 'responses': 'responses', 'chat_completions': 'chat_completions',
-             'cli_claude': 'claude', 'cli_codex': 'codex', 'cli_kimi': 'kimi', 'cli_dsh': 'dsh', 'cli_agy': 'agy'}
+             'cli_claude': 'claude', 'cli_codex': 'codex', 'cli_kimi': 'kimi', 'cli_dsh': 'dsh', 'cli_agy': 'agy',
+             'cli_qoder': 'qoder'}
 EXECUTOR_LABELS = {'anthropic': 'Anthropic 接口', 'responses': 'OpenAI Responses 接口',
                    'chat_completions': 'Chat Completions 接口', 'claude': 'Claude Code', 'codex': 'Codex',
-                   'kimi': 'Kimi Code', 'dsh': 'DSH', 'agy': 'agy'}
+                   'kimi': 'Kimi Code', 'dsh': 'DSH', 'agy': 'agy', 'qoder': 'Qoder'}
 # Every level a probe may try per executor; only CORE is offered before a probe.
 CANDIDATES = {
     'anthropic': ('low', 'medium', 'high', 'xhigh', 'max'),
@@ -50,6 +52,7 @@ CANDIDATES = {
     'chat_completions': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
     'dsh': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
     'kimi': ('none', 'low', 'medium', 'high', 'max'),
+    'qoder': ('none', 'low', 'medium', 'high', 'xhigh', 'max'),
 }
 # Model families that expose no adjustable reasoning (or are not chat models).
 _NO_REASONING = re.compile(
@@ -184,16 +187,61 @@ def reasoning_tokens(usage):
 
 # ------------------------------------------------------------------ capability
 
-def agy_variants(model, models):
-    """Sibling tier variants of an agy model ID, in level order; [] for untiered/fixed models."""
-    base, _, tier = (model or '').rpartition('-')
-    if not base or tier not in AGY_TIERS:
-        return []
-    siblings = {m.rpartition('-')[2]: m for m in models or []
-                if isinstance(m, str) and m.rpartition('-')[0] == base and m.rpartition('-')[2] in AGY_TIERS}
-    if len(siblings) < 2 or model not in siblings.values():
-        return []
-    return [(tier_name, siblings[tier_name]) for tier_name in AGY_TIERS if tier_name in siblings]
+def agy_model_family(model):
+    """Only Gemini and Claude are advertised with encoded effort by this adapter."""
+    if isinstance(model, str) and model.startswith(('gemini-', 'claude-')):
+        family, _, level = model.rpartition('-')
+        if level in AGY_TIERS:
+            return family
+    return model
+
+
+def fold_model_variants(item, rows):
+    """Build one picker row per agy family, retaining its native IDs and declaration order."""
+    if executor(item) != 'agy':
+        return rows
+    groups = {}
+    for row in rows:
+        model = row['id']
+        family = agy_model_family(model)
+        if family != model:
+            groups.setdefault(family, {})[model.rpartition('-')[2]] = row
+    if not groups:
+        return rows
+    result, seen = [], set()
+    for row in rows:
+        family = agy_model_family(row['id'])
+        group = groups.get(family)
+        if not group:
+            result.append(row)
+            continue
+        if family in seen:
+            continue
+        seen.add(family)
+        variants = {level: group[level]['id'] for level in AGY_TIERS if level in group}
+        preferred = next((level for level, member in group.items()
+                          if member['id'] == item.get('model') or member.get('default')), next(iter(group)))
+        primary = group[preferred]
+        title = re.sub(r'\s*\((?:low|medium|high|xhigh|max)\)\s*$', '', primary.get('label', ''), flags=re.I)
+        if not title or title == primary['id']:
+            title = family
+        combined = {**primary, 'id': family, 'label': title, 'effort_variants': variants,
+                    'supported_reasoning_efforts': list(variants), 'default_reasoning_effort': preferred}
+        if combined.get('capability_source') == 'name_inference':
+            import providers
+            combined.update({k: v for k, v in providers.model_metadata(family).items()
+                             if k in ('capabilities', 'image_input_source')})
+        result.append(combined)
+    return result
+
+
+def agy_selection(item, model, models):
+    rows = [({'id': m} if isinstance(m, str) else m) for m in models or []]
+    family = agy_model_family(model)
+    row = next((r for r in fold_model_variants(item, rows) if r['id'] == family), {})
+    variants = row.get('effort_variants', {})
+    default = model.rpartition('-')[2] if family != model else row.get('default_reasoning_effort', '')
+    return variants, default
 
 
 def supports_reasoning(model):
@@ -201,11 +249,15 @@ def supports_reasoning(model):
 
 
 def native_declared_levels(item, model, models):
-    if executor(item) not in ('claude', 'codex') or (item.get('auth') or {}).get('mode') != 'cli' or item.get('base_url'):
+    ex = executor(item)
+    cli_login = (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')
+    if ex != 'qoder' and not (ex in ('claude', 'codex') and cli_login):
         return None
     row = next((r for r in models or [] if isinstance(r, dict) and r.get('id') == model), {})
     levels = row.get('supported_reasoning_efforts')
-    return [level for level in LEVELS if level in levels] if isinstance(levels, list) else None
+    if isinstance(levels, list):
+        return [level for level in LEVELS if level in levels]
+    return [] if ex == 'qoder' else None
 
 
 def capability(item, model, *, catalog=None, default='', models=None):
@@ -218,20 +270,23 @@ def capability(item, model, *, catalog=None, default='', models=None):
     base = {'provider': provider, 'model': model, 'executor': ex, 'executor_label': EXECUTOR_LABELS.get(ex, ''),
             'default': default if default in LEVELS else '', 'default_label': label(default) if default in LEVELS else ''}
     if ex == 'agy':
-        variants = agy_variants(model, models)
+        variants, selected = agy_selection(item, model, models)
         if not variants:
             return {**base, 'mode': 'none', 'options': [], 'current': '',
                     'note': 'agy 的推理强度由模型变体决定；此模型没有可切换的档位。'}
-        current = model.rpartition('-')[2]
-        return {**base, 'mode': 'variant', 'current': current,
-                'options': [{'value': tier, 'label': label(tier), 'model': variant, 'status': 'verified'}
-                            for tier, variant in variants],
-                'note': 'agy 按模型变体切换强度，选择后本对话改用对应模型。'}
+        return {**base, 'mode': 'level', 'current': '', 'default': selected, 'default_label': label(selected),
+                'options': [{'value': tier, 'label': label(tier), 'status': 'declared'} for tier in variants],
+                'note': '档位来自本机 agy 模型目录。工作台按所选档位调用对应的 CLI 模型 ID。'}
     if ex not in CANDIDATES:
         return {**base, 'mode': 'none', 'options': [], 'current': '', 'note': '此来源不支持调整推理强度。'}
     probed = entry(catalog or {}, provider, model)
     declared = native_declared_levels(item, model, models)
     if declared is not None:
+        if ex == 'qoder' and default not in declared:
+            row = next((r for r in models or [] if isinstance(r, dict) and r.get('id') == model), {})
+            native_default = row.get('default_reasoning_effort', '')
+            default = native_default if native_default in declared else ''
+            base.update(default=default, default_label=label(default) if default else '')
         options = []
         for level in declared:
             result = (probed.get(level) or {}).get('ok')
@@ -344,9 +399,12 @@ def apply_api(item, effort):
 
 
 def cli_options(options, effort, executor_name):
-    """One-turn CLI option override; '' keeps the saved CLI setting."""
+    """One-turn override. Empty keeps MW's setting, 'model' uses the CLI/model default."""
     if not effort:
         return options
     result = dict(options or {})
-    result['effort'] = 'off' if executor_name == 'kimi' and effort == 'none' else effort
+    if effort == 'model':
+        result['effort'] = ''
+    else:
+        result['effort'] = 'off' if executor_name == 'kimi' and effort == 'none' else effort
     return result

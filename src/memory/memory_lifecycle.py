@@ -127,11 +127,11 @@ def metadata(value=None, base=None):
         raise ValueError('记忆有效期结束必须晚于开始。')
     for key in ('supersedes', 'conflicts_with'):
         items = result[key]
-        if (not isinstance(items, list) or len(items) > 20 or len(set(x for x in items if isinstance(x, str))) != len(items)
+        if (not isinstance(items, list) or len(set(x for x in items if isinstance(x, str))) != len(items)
                 or any(not isinstance(x, str) or not re.fullmatch(r'note_[a-f0-9]{32}', x) for x in items)):
             raise ValueError('记忆关系标识无效。')
     revisions = result['related_revisions']
-    if (not isinstance(revisions, dict) or len(revisions) > 40
+    if (not isinstance(revisions, dict)
             or any(not isinstance(key, str) or not re.fullmatch(r'note_[a-f0-9]{32}', key)
                    or type(rev) is not int or rev < 1 for key, rev in revisions.items())):
         raise ValueError('关联记忆版本无效。')
@@ -178,7 +178,7 @@ def relations(db, row, values, accepting=False, versions=True):
         if identity == row['id']: raise ValueError('记忆替代关系不能形成循环。')
         if identity in seen: continue
         seen.add(identity)
-        current = db.execute('SELECT supersedes FROM recall_documents WHERE id=?', (identity,)).fetchone()
+        current = targets.get(identity) or db.execute('SELECT supersedes FROM recall_documents WHERE id=?', (identity,)).fetchone()
         if current: pending.extend(json.loads(current['supersedes']))
     return targets
 
@@ -199,15 +199,28 @@ def validate_origin(db, row):
         if chat is None or chat['archived']: raise ValueError('自动记忆来源不可用或不是人工对话。')
     if row['message_id'] and not any(ref.get('message_id') == row['message_id'] for ref in refs):
         refs = [*refs, {'message_id': row['message_id']}]
+    # Several quotes can point at one long message. Check every quote but fetch,
+    # hash and redact the underlying message only once, without retaining all bodies.
+    grouped = {}
     for ref in refs:
+        message_id = ref.get('message_id')
+        if not isinstance(message_id, str): raise ValueError('自动记忆来源格式无效。')
+        grouped.setdefault(message_id, []).append(ref)
+    human_filter = human_chat_clause(db)+human_message_clause(db) if grouped else ''
+    for message_id, group in grouped.items():
         source = db.execute('SELECT m.*,c.project_id FROM messages m JOIN chats c ON c.id=m.chat_id '
-            'WHERE m.id=? AND c.archived=0'+human_chat_clause(db)+human_message_clause(db), (ref.get('message_id'),)).fetchone()
-        if (source is None or source['status'] != 'complete' or source['chat_id'] != ref.get('chat_id',row['chat_id'])
-                or (row['scope'] == 'model' and any(source[key] != row[key] for key in ('project_id','provider','model')))
-                or (ref.get('time') and source['updated_at'] != ref['time'])
-                or (ref.get('sha256') and source_hash(source['content']) != ref['sha256'])
-                or (ref.get('quote') and ref['quote'] not in SECRET_PATTERN.sub('[疑似凭据已隐藏]', source['content']))):
+            'WHERE m.id=? AND c.archived=0'+human_filter, (message_id,)).fetchone()
+        if (source is None or source['status'] != 'complete'
+                or (row['scope'] == 'model' and any(source[key] != row[key] for key in ('project_id','provider','model')))):
             raise ValueError('自动记忆来源已变化，不能直接接受。')
+        digest = source_hash(source['content']) if any(ref.get('sha256') for ref in group) else None
+        visible = SECRET_PATTERN.sub('[疑似凭据已隐藏]', source['content']) if any(ref.get('quote') for ref in group) else ''
+        for ref in group:
+            if (source['chat_id'] != ref.get('chat_id',row['chat_id'])
+                    or (ref.get('time') and source['updated_at'] != ref['time'])
+                    or (ref.get('sha256') and digest != ref['sha256'])
+                    or (ref.get('quote') and ref['quote'] not in visible)):
+                raise ValueError('自动记忆来源已变化，不能直接接受。')
 
 
 def activation_checks(db, row, values):
@@ -216,19 +229,20 @@ def activation_checks(db, row, values):
     if any(values[key] and values[key] <= stamp for key in ('valid_until', 'review_after')):
         raise ValueError('记忆已过有效期或复核时间，请先纠正元数据。')
     validate_origin(db, row)
+    supersedes = set(values['supersedes'])
     for identity in values['supersedes']:
         if (targets[identity]['lifecycle_status'] in ('superseded', 'retracted')
                 and targets[identity]['superseded_by'] != row['id']):
             raise ValueError('拟替代条目已失效，请重新核对关系。')
     for identity in values['conflicts_with']:
-        if identity not in values['supersedes'] and targets[identity]['lifecycle_status'] == 'active' and not targets[identity]['archived']:
+        if identity not in supersedes and targets[identity]['lifecycle_status'] == 'active' and not targets[identity]['archived']:
             raise ValueError('存在未解决的活动记忆冲突。')
     for other in db.execute("SELECT * FROM recall_documents WHERE kind='note' AND id!=?", (row['id'],)):
         if not same_scope(row, other): continue
         if row['id'] in json.loads(other['supersedes']) and other['lifecycle_status'] != 'retracted':
             raise ValueError('此条目已有替代者，不能恢复旧事实。')
         if (values['subject'] and other['subject'] == values['subject'] and other['lifecycle_status'] == 'active'
-                and not other['archived'] and other['content'] != row['content'] and other['id'] not in values['supersedes']):
+                and not other['archived'] and other['content'] != row['content'] and other['id'] not in supersedes):
             raise ValueError('同主题已有不同的活动条目，请明确替代或核对冲突。')
     return targets
 

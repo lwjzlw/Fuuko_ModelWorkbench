@@ -43,15 +43,190 @@ class WorkGraphTests(unittest.TestCase):
     def nodes(self, **query):
         return {tuple(self.graph.node(n['id'])['node']['path']): n for n in self.graph.graph(**query)['nodes']}
 
+    def test_create_note_is_atomic_and_reuse_never_overwrites(self):
+        added = self.graph.create({'path': '工程 / 分析', 'note': '保留这条说明'})
+        self.assertTrue(added['created'])
+        self.assertEqual(added['node']['note'], '保留这条说明')
+        for lookup in ({'path': '工程／分析。'}, {'parent_id': added['node']['parent_id'], 'title': '分析'}):
+            found = self.graph.create({**lookup, 'note': '过期界面填写的新备注'})
+            self.assertFalse(found['created'])
+            self.assertEqual(found['node'], added['node'])
+        with self.assertRaises(OrganizationError):
+            self.graph.create({'path': '错误/不应写入', 'note': []})
+        self.assertNotIn(('错误',), self.nodes())
+
+    def test_conflicting_revisions_and_invalid_completed_edit_leave_state_intact(self):
+        source = self.graph.create({'title': '来源'})['node']
+        target = self.graph.create({'title': '目标'})['node']
+        done = self.graph.accept({'id': target['id'], 'revision': target['revision']})['node']
+        for revision in (None, True, '1', 0):
+            with self.assertRaises(OrganizationError) as caught:
+                self.graph.update({'id': source['id'], 'revision': revision, 'note': '过时改动'})
+            self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(OrganizationError) as caught:
+            self.graph.merge({'id': source['id'], 'revision': source['revision'], 'into': done['id'],
+                              'into_revision': target['revision']})
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(OrganizationError):
+            self.graph.update({'id': done['id'], 'revision': done['revision'], 'result': '   '})
+        self.assertEqual(self.nodes()[('目标',)]['result'], done['result'])
+        self.assertEqual(self.nodes()[('来源',)]['revision'], source['revision'])
+
+    def test_merge_preserves_both_plans_notes_and_moved_child_revision(self):
+        a = self.graph.create({'title': '第一项', 'note': '首次核验'})['node']
+        b = self.graph.create({'title': '第二项', 'note': '复查结果'})['node']
+        child = self.graph.create({'title': '子项', 'parent_id': b['id']})['node']
+        self.graph.pin({'id': child['id'], 'dx': 30, 'dy': 40})
+        first = [{'title': '同名步骤', 'status': 'done'}]
+        second = [{'title': '同名步骤', 'status': 'blocked'}, {'title': '检查', 'status': 'active'}]
+        a = self.graph.plan({'id': a['id'], 'revision': a['revision'], 'steps': first})['node']
+        b = self.graph.plan({'id': b['id'], 'revision': b['revision'], 'steps': second})['node']
+        self.graph.merge({'id': b['id'], 'revision': b['revision'], 'into': a['id'], 'into_revision': a['revision']})
+        nodes = self.nodes()
+        merged = nodes[('第一项',)]
+        self.assertEqual(merged['steps'], first + second)
+        self.assertEqual(merged['progress'], {'done': 1, 'total': 3})
+        self.assertIn('首次核验', merged['note'])
+        self.assertIn('复查结果', merged['note'])
+        moved = nodes[('第一项', '子项')]
+        self.assertIsNone(moved['pin'])
+        self.assertGreater(moved['revision'], child['revision'])
+        with self.assertRaises(OrganizationError):
+            self.graph.move({'id': child['id'], 'revision': child['revision'], 'parent_id': None})
+
+    def test_merge_into_ancestor_retains_same_named_child_and_recoverable_deletions(self):
+        parent = self.graph.create({'title': '父'})['node']
+        source = self.graph.create({'path': '父/同名'})['node']
+        child = self.graph.create({'path': '父/同名/同名'})['node']
+        hidden = self.graph.create({'path': '父/同名/已删'})['node']
+        self.graph.remove({'id': hidden['id'], 'revision': hidden['revision']})
+        chat = self.chat(self.a)
+        self.closeout(self.a, chat, work_node=child['id'], pending=['核验'])
+        self.graph.merge({'id': source['id'], 'revision': source['revision'], 'into': parent['id']})
+        self.assertEqual(self.nodes()[('父', '同名')]['id'], child['id'])
+        self.assertEqual(self.graph.for_chat(chat['id'])['node']['path'], ['父', '同名'])
+        removed, = self.graph.removed()['nodes']
+        self.assertEqual(removed['path'], ['父', '已删'])
+        self.graph.restore({'id': removed['id'], 'revision': removed['revision']})
+        self.assertIn(('父', '已删'), self.nodes())
+
+    def test_deleted_ancestor_cannot_receive_chat_or_structure_changes(self):
+        root = self.graph.create({'title': '根'})['node']
+        leaf = self.graph.create({'path': '根/中/底'})['node']
+        live = self.graph.create({'title': '独立'})['node']
+        chat = self.chat(self.a)
+        self.graph.link_chat({'chat_id': chat['id'], 'node_id': leaf['id']})
+        removed = self.graph.remove({'id': root['id'], 'revision': root['revision']})['node']
+        self.assertIsNone(self.graph.for_chat(chat['id'])['node'])
+        self.assertIsNone(self.graph.chat_summary(chat['id']))
+        for action, body in (
+            (self.graph.move, {'id': live['id'], 'revision': live['revision'], 'parent_id': leaf['id']}),
+            (self.graph.merge, {'id': live['id'], 'revision': live['revision'], 'into': leaf['id']}),
+            (self.graph.create, {'parent_id': leaf['id'], 'title': '不可见'}),
+            (self.graph.link_chat, {'chat_id': chat['id'], 'node_id': leaf['id']}),
+            (self.graph.plan, {'id': leaf['id'], 'revision': leaf['revision'], 'steps': []}),
+        ):
+            with self.subTest(action=action.__name__), self.assertRaises(OrganizationError):
+                action(body)
+        self.graph.restore({'id': root['id'], 'revision': removed['revision']})
+        self.assertEqual(self.graph.for_chat(chat['id'])['node']['id'], leaf['id'])
+        self.assertIn(('独立',), self.nodes())
+
+    def test_restore_only_returns_real_lifts_even_with_same_name_and_repeated_moves(self):
+        parent = self.graph.create({'title': '数据'})['node']
+        same = self.graph.create({'path': '数据/数据'})['node']
+        moved = self.graph.create({'path': '数据/另项'})['node']
+        other = self.graph.create({'title': '其他'})['node']
+        gone = self.graph.remove({'id': parent['id'], 'revision': parent['revision'], 'keep_children': True})
+        restore = {'id': parent['id'], 'revision': gone['node']['revision']}
+        with self.assertRaises(OrganizationError):
+            self.graph.restore({**restore, 'children': [parent['id']]})
+        for destination in (other['id'], None):
+            current = self.graph.node(moved['id'])['node']
+            self.graph.move({'id': current['id'], 'revision': current['revision'], 'parent_id': destination})
+        restored = self.graph.restore({**restore, 'children': [other['id'], *gone['moved_children']]})
+        self.assertEqual(restored['moved_back'], [same['id']])
+        self.assertEqual(set(self.nodes()), {('数据',), ('数据', '数据'), ('另项',), ('其他',)})
+
+    def test_removed_list_waits_for_all_ancestors(self):
+        root = self.graph.create({'title': '根'})['node']
+        leaf = self.graph.create({'path': '根/分支/末端'})['node']
+        self.graph.remove({'id': leaf['id'], 'revision': leaf['revision']})
+        gone = self.graph.remove({'id': root['id'], 'revision': root['revision']})['node']
+        self.assertEqual([n['id'] for n in self.graph.removed()['nodes']], [root['id']])
+        self.graph.restore({'id': root['id'], 'revision': gone['revision']})
+        self.assertEqual([n['id'] for n in self.graph.removed()['nodes']], [leaf['id']])
+
+    def test_refile_and_merge_retire_only_overridden_suggestions(self):
+        chat = self.chat(self.a)
+        self.closeout(self.a, chat, work_path='原位置', next_action='旧建议')
+        self.closeout(self.a, chat, work_path='补充')
+        nodes = self.nodes()
+        target, source = nodes[('原位置',)], nodes[('补充',)]
+        result = self.graph.refile({'closeout_id': source['latest']['id'], 'node_id': target['id']})['node']
+        self.assertEqual(result['next_action'], '')
+        self.closeout(self.a, chat, work_path='原位置', next_action='再次建议')
+        self.closeout(self.a, chat, work_path='补充')
+        source = self.nodes()[('补充',)]
+        result = self.graph.merge({'id': source['id'], 'revision': source['revision'], 'into': target['id']})['node']
+        self.assertEqual(result['next_action'], '')
+
+    def test_same_target_refile_preserves_acceptance_and_revision(self):
+        chat = self.chat(self.a)
+        self.closeout(self.a, chat, work_path='已审', pending=['等确认'])
+        current = self.nodes()[('已审',)]
+        accepted = self.graph.accept({'id': current['id'], 'revision': current['revision']})['node']
+        twice = self.graph.refile({'node_id': current['id'], 'closeout_id': current['latest']['id']})['node']
+        self.assertEqual(twice, accepted)
+
     def test_paths_grow_the_tree_and_reuse_existing_nodes(self):
         with self.store.organization.connection(True) as db:
             leaf = self.graph.resolve(db, '工作台 / 界面 / 工作地图')
             again = self.graph.resolve(db, '工作台／界面 > 工作地图 ')
             self.assertEqual(leaf['id'], again['id'])
             self.assertEqual(self.graph.path_of(db, leaf['id']), ['工作台', '界面', '工作地图'])
+        self.assertEqual(work_graph.split_path('/'.join(['层'] * 10)), ['层'] * 10)
         with self.assertRaises(OrganizationError):
-            work_graph.split_path('/'.join(['层'] * (work_graph.MAX_DEPTH + 1)))
+            work_graph.split_path('工作/\x00')
+        self.assertEqual(work_graph.split_path('层' * 700), ['层' * 700])
         self.assertEqual(len(self.graph.graph()['nodes']), 3)
+
+    def test_long_content_survives_merge_reassignment_acceptance_and_turn_preview(self):
+        prefix = '长标题' * 220
+        original = self.graph.create({'title': prefix + '甲', 'note': '甲' * 2200})['node']
+        target = self.graph.create({'path': prefix + '乙', 'note': '乙' * 2400})['node']
+        merged = self.graph.merge({'id': original['id'], 'revision': original['revision'], 'into': target['id']})['node']
+        self.assertEqual(merged['note'], '乙' * 2400 + '\n\n' + '甲' * 2200)
+        current = self.chat(self.a)
+        wait = '核对' * 1350
+        next_step = '下一项' * 1500
+        report = self.closeout(self.a, current, work_node=target['id'], pending=[wait], next_action=next_step)
+        node = self.graph.node(target['id'])['node']
+        self.assertEqual((node['waiting_on'], node['next_action']), (wait, next_step))
+        other = self.graph.create({'title': '另一项'})['node']
+        self.graph.refile({'closeout_id': report['id'], 'node_id': other['id']})
+        node = self.graph.node(target['id'])['node']
+        self.assertEqual((node['waiting_on'], node['next_action']), ('', ''))
+        result = '结果' * 11000
+        accepted = self.graph.accept({'id': target['id'], 'revision': node['revision'], 'result': result})
+        self.assertEqual(accepted['node']['result'], '[用户验收] ' + result)
+        plan = [{'title': str(i)+'已完成'*80, 'status': 'done'} for i in range(90)]
+        plan.append({'title': '最后一项', 'status': 'active'})
+        native = self.native(self.b, self.chat(self.b))
+        plugin_session.organize(native, {'work_path': '核对进度', 'plan': plan})
+        self.assertIn('最后一项', self.graph.turn_context(native))
+        self.assertEqual(self.nodes()[('核对进度',)]['steps'], plan)
+
+    def test_delete_checks_full_subtree_even_if_project_filter_hides_children(self):
+        self.closeout(self.a, self.chat(self.a), work_path='同一工作')
+        old = self.nodes()[('同一工作',)]
+        self.closeout(self.b, self.chat(self.b), work_path='同一工作/隐藏的下级')
+        self.assertEqual(len(self.graph.graph(self.a['id'])['nodes']), 1)
+        info = self.graph.node(old['id'])['node']
+        self.assertEqual(info['descendants'], 1)
+        with self.assertRaises(OrganizationError):
+            self.graph.remove({'id': info['id'], 'revision': info['revision'], 'expected_below': 0})
+        self.assertIn(('同一工作', '隐藏的下级'), self.nodes())
 
     def test_closeouts_file_by_content_across_projects(self):
         first, second = self.chat(self.a), self.chat(self.b)

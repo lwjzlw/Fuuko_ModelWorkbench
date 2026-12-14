@@ -799,13 +799,13 @@
     ],
     [
      "edit_file",
-     "93d0cb1275de7146",
-     559
+     "4527946008f9387e",
+     940
     ],
     [
      "run_command",
-     "5d1cebcfb5c517a2",
-     925
+     "a7174cb32a21360a",
+     1068
     ],
     [
      "command_session",
@@ -864,8 +864,8 @@
     ]
    ],
    "count": 17,
-   "chars": 8202,
-   "sha256": "2d56ac9c34c13508"
+   "chars": 8726,
+   "sha256": "f8fe84cee9bad0a8"
   },
   "full/chat_completions": {
    "tools": [
@@ -891,13 +891,13 @@
     ],
     [
      "edit_file",
-     "386f7628c628b4e8",
-     591
+     "bce66139aabd2507",
+     972
     ],
     [
      "run_command",
-     "21abce47a1ee1bc7",
-     957
+     "858e79b079e756bf",
+     1100
     ],
     [
      "command_session",
@@ -956,8 +956,8 @@
     ]
    ],
    "count": 17,
-   "chars": 8746,
-   "sha256": "6f2e5ee5ac88a421"
+   "chars": 9270,
+   "sha256": "f5164ebd35374281"
   },
   "full/responses": {
    "tools": [
@@ -983,13 +983,13 @@
     ],
     [
      "edit_file",
-     "8fc70314745421b4",
-     577
+     "8b52970188df2a53",
+     958
     ],
     [
      "run_command",
-     "1ae561a295b35043",
-     943
+     "322e62a54f9e0931",
+     1086
     ],
     [
      "command_session",
@@ -1048,8 +1048,8 @@
     ]
    ],
    "count": 17,
-   "chars": 8508,
-   "sha256": "0e2a4283b01e85da"
+   "chars": 9032,
+   "sha256": "802b24d1653dc35a"
   },
   "full+chat/anthropic": {
    "tools": [
@@ -1090,13 +1090,13 @@
     ],
     [
      "edit_file",
-     "93d0cb1275de7146",
-     559
+     "4527946008f9387e",
+     940
     ],
     [
      "run_command",
-     "5d1cebcfb5c517a2",
-     925
+     "a7174cb32a21360a",
+     1068
     ],
     [
      "command_session",
@@ -1175,8 +1175,8 @@
     ]
    ],
    "count": 24,
-   "chars": 13657,
-   "sha256": "c01bc7f1e08e232a"
+   "chars": 14181,
+   "sha256": "60e36c2e55453278"
   },
   "full+chat/chat_completions": {
    "tools": [
@@ -1217,13 +1217,13 @@
     ],
     [
      "edit_file",
-     "386f7628c628b4e8",
-     591
+     "bce66139aabd2507",
+     972
     ],
     [
      "run_command",
-     "21abce47a1ee1bc7",
-     957
+     "858e79b079e756bf",
+     1100
     ],
     [
      "command_session",
@@ -1302,8 +1302,8 @@
     ]
    ],
    "count": 24,
-   "chars": 14425,
-   "sha256": "706bb054da0b2e51"
+   "chars": 14949,
+   "sha256": "972a20d84dfe8ab7"
   },
   "full+chat/responses": {
    "tools": [
@@ -1344,13 +1344,13 @@
     ],
     [
      "edit_file",
-     "8fc70314745421b4",
-     577
+     "8b52970188df2a53",
+     958
     ],
     [
      "run_command",
-     "1ae561a295b35043",
-     943
+     "322e62a54f9e0931",
+     1086
     ],
     [
      "command_session",
@@ -1429,11 +1429,12 @@
     ]
    ],
    "count": 24,
-   "chars": 14089,
-   "sha256": "864c9dafa6d06b6e"
+   "chars": 14613,
+   "sha256": "2a25a68260da9398"
   }
  },
  "plugin_specs": {
+  "project_team/project_team": "a33eab367f8dac04",
   "composition/music_score_example": "d129423871ad20b8",
   "composition/music_score_review": "3a4394e7d4cff6c6",
   "composition/music_score_theory": "ff726616e3541265",
@@ -1473,18 +1474,19 @@
   "bilibili/bilibili_popular": "5fdf0c65fe3b449d",
   "deepseek_web/deepseek_search": "2fdb69980bc5a3b1",
   "deepseek_web/deepseek_fetch": "bb657ac96a4bdd4d",
+  "laozhang_image/laozhang_generate_image": "f5617abc24e45845",
   "web_video/hyperframes_status": "2123cc178958732f",
   "web_video/hyperframes_check": "e272dd6110f68abd",
   "web_video/hyperframes_snapshot": "80ffd704850061b4",
   "web_video/hyperframes_render": "a2278fb44153ef9f",
-  "session/session_organize": "9fc6055a521871cb",
+  "session/session_organize": "f7727517c7f3d8a6",
   "session/session_inventory": "026b5a96f59f0e7e",
   "session/session_handoff_status": "c3a4084311e5bb03",
   "session/session_classification_preview": "89d6308cccd96bd7",
   "session/session_classification_apply": "e3f32865c686c1d7",
   "session/session_closeout": "be29afe0bd7c93d2",
   "session/temp_collect": "3d4a645fec27c6d7",
-  "preview/page_screenshot": "41fcd169583ca49a",
+  "preview/page_screenshot": "c2a250b773730d47",
   "vision/view_image": "cf85a72bbb131b62",
   "vision/video_frames": "4ecba77e37e02aef",
   "vision/audio_view": "13da39be3116e919",

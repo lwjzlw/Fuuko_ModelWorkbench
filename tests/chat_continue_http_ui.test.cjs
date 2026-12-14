@@ -16,13 +16,13 @@ async function main(){
   browser=await chromium.launch({channel:'msedge',headless:true});const page=await browser.newPage({viewport:{width:1280,height:860}});page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',route=>new URL(route.request().url()).origin===base?route.continue():route.abort());
   await page.goto(base+'/#token='+session.token+'&chat='+source.id);await page.waitForFunction(id=>state.chat?.id===id,source.id);
-  await page.locator('#promptInput').fill('来源对话的草稿');await page.locator('#continueChat').click();
-  const dialog=page.getByRole('dialog',{name:'在新对话中接续'});await dialog.waitFor();
+  await page.locator('#promptInput').fill('来源对话的草稿');await env.menuClick(page,'#continueChat');
+  const dialog=page.getByRole('dialog',{name:'另开关联对话'});await dialog.waitFor();
   assert.equal(await page.locator('#continueChatProject').inputValue(),sourceProject.id);
   const selectable=await page.locator('#continueChatProject option').evaluateAll(options=>options.map(option=>option.value));
   assert(selectable.includes(sourceProject.id)&&selectable.includes(targetProject.id));assert(!selectable.includes(archived.id));
   await dialog.getByRole('button',{name:'取消',exact:true}).click();assert.equal((await api('/api/chats?project_id='+targetProject.id)).chats.length,0);
-  await page.locator('#continueChat').click();await page.locator('#continueChatProject').selectOption(targetProject.id);
+  await env.menuClick(page,'#continueChat');await page.locator('#continueChatProject').selectOption(targetProject.id);
   assert((await dialog.locator('.field-hint').innerText()).includes(targetProject.path));
   await page.screenshot({path:path.join(output,'destination-picker.png')});
   await page.setViewportSize({width:390,height:820});assert(await dialog.evaluate(e=>e.scrollWidth<=e.clientWidth+1));

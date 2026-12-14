@@ -430,8 +430,6 @@ class BridgeClient:
     which then terminates the whole owned process tree and refuses reuse.
     """
 
-    MAX_LINE_BYTES = 4 * 1024 * 1024
-
     def __init__(self, node: str | None = None, *, max_output_bytes: int = 65536,
                  default_timeout_ms: int = 30000, stop_grace_ms: int = 500, start_timeout: float = 15.0,
                  net_mode: str = "live", net_fixtures: str | os.PathLike | None = None):
@@ -483,18 +481,13 @@ class BridgeClient:
             raise BridgeError("start_failed", "bridge did not become ready: " + "".join(self._stderr)[-500:])
 
     def _read_stdout(self):
-        while True:
-            raw = self.proc.stdout.readline(self.MAX_LINE_BYTES + 1)
-            if not raw:
-                break
-            if len(raw) > self.MAX_LINE_BYTES and not raw.endswith(b"\n"):
-                self.poisoned = "bridge emitted an oversized protocol line"
-                self.tree.kill_tree()
-                break
+        for raw in self.proc.stdout:
             try:
                 msg = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
+            finally:
+                del raw
             if msg.get("id") is None:
                 if (msg.get("result") or {}).get("ready"):
                     self._ready.set()
@@ -503,11 +496,12 @@ class BridgeClient:
                         self._orphans.put_nowait(msg)
                     except queue.Full:
                         pass
-                continue
-            with self._lock:
-                slot = self._pending.pop(msg["id"], None)
-            if slot is not None:
-                slot.put(msg)
+            else:
+                with self._lock:
+                    slot = self._pending.pop(msg["id"], None)
+                if slot is not None:
+                    slot.put(msg)
+            del msg
         with self._lock:
             for slot in self._pending.values():
                 slot.put({"ok": False, "error": {"code": "bridge_exited", "message": self.poisoned or "bridge process exited"}})

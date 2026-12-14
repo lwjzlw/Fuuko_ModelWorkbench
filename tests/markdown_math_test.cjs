@@ -29,7 +29,7 @@ render('截面 $\\sigma(E)$ 与 \\(\\alpha\\) 以及 $$E=mc^2$$ 和 \\[x^2\\] �
 assert.deepStrictEqual(h.calls.map(c => [c.tex, c.display]), [['\\sigma(E)', false], ['\\alpha', false], ['E=mc^2', true], ['x^2', true]]);
 assert(h.calls.every(c => c.trust === false), 'trust must stay off');
 
-// Real sample from neutron_simulation (inside a table cell).
+// Example inside a table cell.
 const table = render('| # | 内容 |\n|---|---|\n| 3 | PTFE 中 $^{16}\\mathrm{O}$ 在 6 MeV 附近 |\n| 4 | 绝对值 $|x|<1$ 不拆格 |');
 assert.deepStrictEqual(h.calls.map(c => c.tex), ['^{16}\\mathrm{O}', '|x|<1']);
 assert.strictEqual(all(table, n => n.tag === 'td').length, 4);

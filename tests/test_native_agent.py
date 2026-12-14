@@ -281,7 +281,13 @@ class NativeAgentTests(unittest.TestCase):
         state_event=next(item for item in events if item['type']=='native_state')
         self.assertEqual(events[-2]['type'],'native_state')
         public=[event for event in events if event['type']!='native_state']
-        self.assertNotIn('PRIVATE_NATIVE_REASONING',json.dumps(public))
+        # Provider reasoning may reach the UI only as a display-only thought segment, never as answer text.
+        thoughts=[event for event in public if event['type']=='text' and (event.get('segment') or {}).get('kind')=='thought']
+        self.assertEqual([event['text'] for event in thoughts],['PRIVATE_NATIVE_REASONING','PRIVATE_FINAL_REASONING'])
+        self.assertTrue(all(event['segment']['final'] is False for event in thoughts))
+        others=[event for event in public if event not in thoughts]
+        self.assertNotIn('PRIVATE_NATIVE_REASONING',json.dumps(others))
+        self.assertNotIn('PRIVATE_FINAL_REASONING',json.dumps(others))
         self.save_native_turn(state_event['state'])
         self.store.add_message(self.request['chat_id'],'user','Next user turn.')
         context=self.store.build_context(self.request['chat_id'],'fixture','model-a')
@@ -389,9 +395,8 @@ class NativeAgentTests(unittest.TestCase):
         next_message = self.store.add_message(self.request['chat_id'],'user','New picture.')
         second = self.attachment()
         self.store.attach_message(next_message['id'],[second['id']])
-        with mock.patch.dict(sys.modules,{'attachments':SimpleNamespace(load_blocks=self.fixture_blocks,checked_path=attachment_module.checked_path)}), \
-             mock.patch.object(store_module,'MAX_CONTEXT_IMAGE_BYTES',second['size']):
-            context = self.store.build_context(self.request['chat_id'],'fixture','model-a')
+        with mock.patch.dict(sys.modules,{'attachments':SimpleNamespace(load_blocks=self.fixture_blocks,checked_path=attachment_module.checked_path)}):
+            context = self.store.build_context(self.request['chat_id'],'fixture','model-a',limit_chars=6000)
         self.assertEqual(len(context['messages']),1)
         self.assertEqual(context['messages'][0]['content'][0]['text'],'New picture.')
         self.assertEqual(context['native_turns'],[])
@@ -416,29 +421,35 @@ class NativeAgentTests(unittest.TestCase):
     def test_attachment_metadata_bounds_and_missing_payload_fail_explicitly(self):
         picture = self.attachment()
         for change in ({'name':'../bad.png'},{'mime':'image/png\nInjected'},{'size':picture['size']+1},
-                       {'path':str(self.project/'outside.png')},{'extracted_text':'x'*22001}):
+                       {'path':str(self.project/'outside.png')}):
             with self.subTest(change=list(change)):
                 with self.assertRaises(ValueError): self.store.save_attachment({**picture,'id':uuid.uuid4().hex,**change})
         with self.assertRaises(ValueError): self.store.attach_message(self.request['source_message_id'],[picture['id']]*2)
         records = [picture]+[self.attachment() for _ in range(8)]
-        with self.assertRaises(ValueError): self.store.attach_message(self.request['source_message_id'],[r['id'] for r in records])
-        with mock.patch.object(store_module,'MAX_MESSAGE_ATTACHMENT_BYTES',1):
-            with self.assertRaises(ValueError): self.store.attach_message(self.request['source_message_id'],[picture['id']])
-        self.store.attach_message(self.request['source_message_id'],[picture['id']])
+        self.store.attach_message(self.request['source_message_id'],[r['id'] for r in records])
+        text = 'x' * 22001
+        record = {**picture,'id':uuid.uuid4().hex,'extracted_text':text}
+        self.assertEqual(self.store.save_attachment(record)['id'],record['id'])
+        self.assertEqual(self.store.get_attachment(record['id'])['extracted_text'],text)
         with mock.patch.dict(sys.modules,{'attachments':SimpleNamespace(load_blocks=lambda record:[],checked_path=attachment_module.checked_path)}):
             with self.assertRaises(ValueError): self.store.build_context(self.request['chat_id'],'fixture','model-a')
 
-    def test_worker_multimodal_validation_rejects_unsafe_or_oversized_shapes(self):
+    def test_worker_multimodal_validation_checks_structure_without_local_capacity_gates(self):
         image = {'type':'image','mime':'image/png','data':base64.b64encode(b'fixture').decode()}
         good = [{'type':'text','text':'Analyze attached image.'},image]
         self.assertEqual(worker.checked_request({**self.request,'messages':[{'role':'user','content':good}]})['messages'][0]['content'],good)
         for bad in ([{**image,'data':'not base64!'}],[{**image,'mime':'image/svg+xml'}],
-                    [{'type':'image','url':'https://synthetic.invalid/image.png'}],[image]*9):
+                    [{'type':'image','url':'https://synthetic.invalid/image.png'}]):
             with self.subTest(shape=str(bad)[:60]):
                 with self.assertRaises(native_tools.ToolError): worker.checked_request({**self.request,'messages':[{'role':'user','content':bad}]})
         with self.assertRaises(native_tools.ToolError):
             worker.checked_request({**self.request,'messages':[{'role':'user','content':'a'},{'role':'assistant','content':good},{'role':'user','content':'b'}]})
-        self.assertEqual(worker.MAX_INPUT,40*1024*1024)
+        many = [image] * 129
+        self.assertEqual(worker.checked_request({**self.request,'messages':[{'role':'user','content':many}]})['messages'][0]['content'], many)
+        large = {**image, 'data': base64.b64encode(b'x' * (10 * 1024 * 1024 + 1)).decode()}
+        self.assertEqual(worker.checked_request({**self.request,'messages':[{'role':'user','content':[large]}]})['messages'][0]['content'], [large])
+        full_text = [{'type': 'text', 'text': 'x' * 120001}] * 33
+        self.assertEqual(worker.note_blocks(full_text), full_text)
         tools = native_tools.NativeTools({**self.request,'chat_id':'','source_message_id':'',
             'messages':[{'role':'user','content':good}]})
         self.assertEqual(tools.user_sources,['Analyze attached image.'])

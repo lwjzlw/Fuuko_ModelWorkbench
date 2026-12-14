@@ -128,6 +128,15 @@ class PreviewPackTests(unittest.TestCase):
         with patch.object(plugin_preview, 'find_browser', return_value=None):
             self.assertNotIn('page_screenshot', native_tools.NativeTools(self.request()).plugins.bindings)
 
+    def test_multiple_page_screenshots_are_all_queued(self):
+        with patch.object(plugin_preview, 'find_browsers', return_value=['browser.exe']), \
+                patch.object(plugin_preview, '_render_screenshot',
+                    return_value=(base64.b64decode(PNG), [{'browser': 'browser.exe'}])):
+            tools = native_tools.NativeTools(self.request())
+            for _ in range(5):
+                plugin_preview.screenshot(tools, {'target': 'page.html'})
+        self.assertEqual(len(tools.take_images()), 5)
+
     def test_read_mode_rejects_urls_and_arguments_are_bounded(self):
         with patch.object(plugin_preview, 'find_browser', return_value='browser.exe'):
             tools = native_tools.NativeTools(self.request(mode='read'))

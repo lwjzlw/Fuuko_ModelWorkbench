@@ -1,0 +1,155 @@
+/* The main header has one actions menu, even when the right dock is open. */
+.topbar{container-type:inline-size;flex-wrap:wrap;height:auto;min-height:56px;row-gap:0;padding-block:3px}
+.topbar .model-picker-trigger{max-width:35%;min-width:0}
+.topbar .conversation-bar{min-width:0;min-height:24px;flex:1 1 0;justify-content:flex-start;flex-wrap:nowrap;gap:8px;padding:0 0 0 16px!important;border:0;border-left:1px solid var(--line)}
+.topbar .conversation-title{min-width:0}
+.topbar .conversation-title .project-crumb{max-width:min(150px,13cqw)}
+.topbar .conversation-bar>.org-current{max-width:32%;flex:0 1 auto}
+.topbar .goal-chip{max-width:30%;margin:0}
+.topbar .conversation-tools:has(#providerGroup:empty){display:none}
+.topbar .topbar-actions{margin-left:auto}
+.topbar .mw-menu-trigger{width:34px;height:34px}
+@container (width < 700px){
+  .conversation-title :is(.project-crumb,.crumb-slash){display:none}
+  .topbar .conversation-bar{padding-left:10px!important}
+}
+@container (width < 510px){
+  .topbar .model-picker-trigger{max-width:64%}
+  .topbar .conversation-bar{order:4;flex:0 0 100%;border:0;padding:0 6px 7px!important}
+  .topbar .conversation-bar:has(#chatLinkActions[hidden]):not(:has(.goal-chip:not([hidden]),.org-current:not([hidden]))){display:none}
+}
+.mw-menu{overflow:auto;max-height:calc(100dvh - 16px);overscroll-behavior:contain;scrollbar-width:thin}
+.mw-menu .mw-menu-item{white-space:normal}
+.mw-menu .mw-menu-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.mw-menu .mw-menu-item:is(#openProject,#shutdownApp){position:relative;margin-top:7px!important}
+.mw-menu .mw-menu-item:is(#openProject,#shutdownApp)::before{content:"";position:absolute;top:-4px;left:6px;right:6px;border-top:1px solid var(--line)}
+#actions-continueChat:not(:has(.mw-menu-item:nth-child(-n+3):not([hidden]))) #openProject{margin-top:0!important}
+#actions-continueChat:not(:has(.mw-menu-item:nth-child(-n+3):not([hidden]))) #openProject::before{display:none}
+#sidebar #configure{width:auto;gap:8px;padding:0 10px;font-size:13px}
+#sidebar #configure>span:last-child{position:static!important;width:auto!important;height:auto!important;clip:auto!important;clip-path:none!important;overflow:visible!important}
+#sidebar .local-status.connected #connectionState{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#sidebar .local-status .mw-menu-trigger{margin-left:auto}
+#sidebar .local-status.connected .status-dot{display:none}
+.message:not(.has-selection) .remember-selection{display:none}
+#modelKindNote[hidden],#paletteNote:empty,.auto-memory-status:empty{display:none}
+#pluginsDialog[open],#paletteDialog[open]{width:min(490px,calc(100vw - 24px));padding:22px 24px}
+#pluginsDialog[open]:has(#toolsPanel:not([hidden]),#connectionsPanel:not([hidden])){width:min(550px,calc(100vw - 24px))}
+#pluginsDialog .dialog-heading{gap:4px;margin-bottom:8px}
+#pluginsDialog #refreshPlugins{margin-left:auto}
+#pluginsDialog .plugins-list{border:0}
+#pluginsDialog .plugin-row{gap:12px;padding:13px 2px;align-items:center}
+#pluginsDialog .plugin-row:last-child{border-bottom:0}
+#pluginsDialog #desktopServices .plugin-row{padding-block:16px}
+#pluginsDialog #desktopServices .plugin-heading h3{font-size:15px}
+#pluginsDialog #desktopServices .plugin-description{font-size:12px;line-height:1.45;margin-top:4px}
+#pluginsDialog .plugin-heading h3{font-size:14px}
+#connectionsPanel .connection-body{margin:0;padding:0 0 14px;border:0;font-size:13px;line-height:1.5}
+#connectionsPanel .tool-service-settings>.setting-switch{display:flex;min-height:26px}
+#connectionsPanel .tool-service-settings>button{justify-self:end}
+#connectionsPanel .extensions-section,#paletteColors{margin:0;padding:0;border-top:0;border-bottom:1px solid var(--line)}
+#connectionsPanel .extensions-section:last-child{border-bottom:0}
+#connectionsPanel .extensions-section>summary,#paletteColors>summary{min-height:48px;color:var(--fg);font-size:14px;font-weight:500}
+#connectionsPanel .extensions-section>summary>span{color:var(--text-3);font-weight:400;text-align:right;overflow-wrap:anywhere;max-width:60%}
+#connectionsPanel .extensions-section>summary:focus-visible,#paletteColors>summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#paletteDialog .palette-modes{grid-template-columns:1fr 1fr}
+#paletteDialog .palette-mode{font-size:13px;color:var(--fg);padding:9px;gap:8px}
+#paletteDialog .palette-chip{width:20px;height:20px}
+#paletteDialog .palette-section{border:0;margin:0}
+#paletteDialog .read-options button{align-items:center;justify-content:center;min-height:36px;padding:6px 3px}
+#paletteDialog .field-label{margin:12px 0 6px}
+#paletteDialog .palette-preview{border-radius:50%;width:17px;height:17px;border:1px solid var(--line);background:linear-gradient(135deg,var(--bg) 47%,var(--accent) 50%)}
+#paletteDialog .color-row{display:flex;align-items:end;gap:16px}
+#paletteDialog .color-row>div{flex:1;min-width:0}
+#paletteDialog .color-row input{width:30px;height:28px;padding:0 2px;cursor:pointer;background:transparent;border:1px solid var(--line);border-radius:5px}
+#paletteDialog .palette-swatches{display:grid;grid-template-columns:repeat(10,1fr);gap:7px}
+#paletteDialog .palette-swatches button{width:min(100%,28px);height:auto;aspect-ratio:1}
+#paletteDialog .palette-footer{margin-bottom:12px}
+#memoryPanel .auto-memory-section{margin-bottom:12px}
+#memoryPanel .memory-scope{margin-block:14px}
+#memoryPanel .auto-memory-controls{gap:12px}
+.auto-memory-run{display:flex;align-items:center;gap:10px}
+.auto-memory-run button{margin-left:auto;white-space:nowrap;font-size:12px;padding:6px 10px}
+#memoryPanel .auto-memory-controls label,.setting-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--fg);cursor:pointer;font-size:14px}
+#paletteDialog .setting-switch{padding-top:16px}
+.setting-switch input,.auto-memory-controls input{order:1}
+input.setting-toggle[type=checkbox]{margin:0;flex:none;appearance:none;width:36px;height:21px;position:relative;border:1px solid color-mix(in srgb,var(--fg) 35%,var(--bg));border-radius:20px;background:color-mix(in srgb,var(--fg) 16%,var(--bg));cursor:pointer}
+input.setting-toggle:checked{background:var(--accent);border-color:var(--accent)}
+input.setting-toggle::after{content:"";position:absolute;left:2px;top:2px;width:15px;height:15px;border-radius:50%;background:var(--bg);box-shadow:0 1px 2px #0002}
+input.setting-toggle:checked::after{background:var(--accent-text);transform:translateX(15px)}
+input.setting-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+input.setting-toggle:disabled{opacity:.55;cursor:default}
+@media(max-width:480px){
+  #pluginsDialog[open],#paletteDialog[open]{padding:18px 16px}
+  #paletteDialog .palette-swatches{grid-template-columns:repeat(5,1fr)}
+  #pluginsDialog .plugin-row{gap:9px}
+  #pluginsDialog #desktopServices .inline-icon{width:32px;height:32px}
+}
+
+#conversationMaintenance{border-top:1px solid var(--line);padding-top:3px}
+#conversationMaintenance>summary{cursor:pointer;padding:12px 6px;color:var(--text-3);font-size:13px}
+#conversationMaintenance>summary::marker{font-size:11px}
+#conversationMaintenance .maintenance-action{display:inline-flex;align-items:center;justify-content:flex-start;width:50%;gap:9px;
+  padding:10px 8px;color:var(--fg);background:transparent;border:0;border-radius:7px;font:inherit;font-size:13px;white-space:nowrap}
+#conversationMaintenance .maintenance-action:not(:disabled):hover{background:var(--hover)}
+#conversationMaintenance .maintenance-action:disabled{opacity:.46;cursor:default}
+#conversationMaintenance .maintenance-action .button-label{display:inline}
+#conversationMaintenance svg{width:16px;height:16px}
+@media(max-width:340px){#conversationMaintenance .maintenance-action{width:100%}}
+/* Show model diagnostics on demand. Keep failures and restrictions in view. */
+#modelDialog .model-kind-tabs{margin-top:10px}
+#modelDialog .model-filter-row{flex-wrap:wrap;row-gap:5px}
+#modelDialog #modelSourceFilter{min-width:60px;flex:0 1 auto}
+#modelDialog #manageProviders{margin-left:0}
+#modelDialog #modelDetails[aria-pressed=true]{color:var(--fg);font-weight:600}
+#modelDialog:has(#modelDetails[aria-pressed=false]) #modelCatalog :is(.model-tag:not(.default,.recommended,.unavailable,.health-problem),.model-test:not(.running,.fail,.ok)){display:none}
+#modelDialog .model-option-flags:not(:has(.model-tag,.model-test)){min-width:0}
+#providerCompact{display:none}
+/* Native model sources and CLI preferences */
+#providerDialog [hidden],#cliDialog [hidden]{display:none!important}
+#providerDialog .provider-settings-layout{align-items:start}
+#providerDialog #providerList{max-height:min(61vh,570px);overflow:auto}
+#providerDialog .provider-source-row{min-width:0}
+#providerDialog .provider-source-row strong,#providerDialog .provider-source-row span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#providerDialog #providerIdentity{margin-bottom:14px}
+#providerDialog .provider-form-grid>label,#cliDialog .cli-field{min-width:0}
+#providerDialog .provider-form-grid input,#providerDialog .provider-form-grid select,#cliDialog .cli-field>.text-input{min-width:0;padding:9px 10px;font-size:13px}
+#providerDialog .provider-advanced,#cliSettingsPage details{margin:0;border-top:1px solid var(--line);padding:11px 0;font-size:13px;color:var(--fg)}
+#providerDialog summary,#cliSettingsPage summary{font-weight:500;cursor:pointer}
+#providerDialog .field-hint,#cliDialog .field-hint{color:var(--muted);line-height:1.55;overflow-wrap:anywhere}
+#providerDialog #providerConnection>.provider-form-grid{margin-top:12px}
+#providerDialog #providerTemplateField{margin-bottom:14px}
+#providerDialog #providerConnection #providerTransport{margin-top:12px;border:0}
+#providerDialog #providerConnection #deleteProvider{padding:5px 0;border:0;background:none;font-size:12px}
+#providerDialog #providerOpenCliSettings{font-size:14px;padding:10px 0}
+#providerDialog #providerHarnessFields,#providerDialog #providerHarness>.provider-form-grid{gap:10px 12px}
+#providerDialog #providerHarnessReset{font-size:12px;margin-top:12px;color:var(--muted)}
+#providerDialog .dialog-footer,#cliDialog .dialog-footer{margin-top:8px}
+#cliDialog .cli-settings-body{max-height:none;overflow:visible;display:block;padding:0}
+#cliDialog .cli-common{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:end;margin-bottom:14px}
+#cliDialog .cli-common:empty{display:none}
+#cliDialog .cli-field-head{line-height:1.5;overflow-wrap:anywhere}
+#cliDialog .cli-common .cli-bool{grid-column:1/-1}
+#cliDialog .cli-group-title{border:0;padding:0;color:var(--muted);font-weight:500}
+#cliDialog .cli-advanced .cli-field{margin-top:12px}
+#cliDialog .cli-default-actions{justify-content:start;gap:14px;margin-top:10px}
+#cliDialog .cli-tabs>button{font-size:14px}
+#cliDialog .cli-source-row{margin:0 0 10px}
+#cliDialog .cli-source-row>button,#cliDialog .cli-default-actions>button{font-size:13px}
+#cliDialog #cliManagedNote{white-space:pre-wrap;overflow-wrap:anywhere}
+#cliDialog .cli-info-output{overflow-wrap:anywhere}
+#cliSessionsDialog .cli-session-item{border:0;border-radius:0;border-bottom:1px solid var(--line);padding:10px 0}
+#cliSessionsDialog .cli-session-item>button{font-size:13px;padding:6px}
+#cliSessionsDialog .cli-session-preview{-webkit-line-clamp:1}
+@media(max-width:760px){
+  #providerDialog #providerList{display:none}
+  #providerDialog .provider-list-pane{display:flex;align-items:center;min-width:0;gap:8px}
+  #providerDialog #providerCompact{display:block;flex:1;min-width:0;width:0;font-size:13px;padding:7px}
+  #modelDialog #modelSourceFilter{max-width:34%}
+  #providerDialog .provider-settings-layout{grid-template-columns:minmax(0,1fr);gap:14px}
+  #providerDialog #addProvider{flex:none;width:auto;margin:0;font-size:12px;padding:5px}
+  #providerDialog #providerIdentity,#providerDialog #providerHarness .provider-form-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  #providerDialog #providerIdentity>label,#providerDialog #providerHarnessFields>label{grid-column:auto}
+  #providerDialog .provider-form-grid input,#providerDialog .provider-form-grid select{font-size:12px;padding:8px 4px}
+  #cliDialog .cli-common{grid-template-columns:minmax(0,1fr)}
+  #cliDialog .cli-source-row>select{flex:1}
+}

@@ -1,5 +1,6 @@
 """Isolated API-source reuse, capability routing, command and gateway contracts."""
 import copy
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,9 +11,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import providers
 import cli_registry
 import cli_claude
+import cli_adapter_common as common
 import cli_gateway
 import server
 from store import Store
@@ -30,10 +35,10 @@ class ExpansionTests(unittest.TestCase):
         patch.object(providers, '_dpapi', side_effect=lambda value, encrypt=False: value).start()
         patch.object(providers, '_builtin_cli', return_value=None).start()
         self.source = providers.save_provider({'id':'source_api','label':'Registered API','protocol':'anthropic',
-            'base_url':'https://synthetic.invalid/v1','auth':{'mode':'anthropic'},'model':'fixture-model',
-            'models':['fixture-model']}, key='synthetic-secret')
+            'base_url':'https://synthetic.invalid/v1','auth':{'mode':'anthropic'},'model':'claude-opus-5-5',
+            'models':['claude-opus-5-5']}, key='synthetic-secret')
         self.alias = providers.save_provider({'id':'source_cli','label':'CLI reuse','protocol':'cli_claude',
-            'api_source_id':'source_api','model':'fixture-model'})
+            'api_source_id':'source_api','model':'claude-opus-5-5'})
 
     def test_reuse_does_not_duplicate_credentials_and_tracks_endpoint(self):
         self.assertFalse((providers._DATA/'credentials/source_cli.dpapi').exists())
@@ -54,10 +59,10 @@ class ExpansionTests(unittest.TestCase):
 
     def test_catalog_does_not_export_credential_or_auth_fields(self):
         data = cli_registry.catalog()
-        self.assertEqual({r['id'] for r in data['types']}, {'agy','claude','codex','dsh','kimi'})
+        self.assertEqual({r['id'] for r in data['types']}, {'agy','claude','codex','dsh','kimi','qoder'})
         self.assertNotIn('synthetic-secret', json.dumps(data))
         self.assertNotIn('auth', data['api_sources'][0])
-        self.assertEqual(data['api_sources'][0]['models'][0]['id'], 'fixture-model')
+        self.assertEqual(data['api_sources'][0]['models'][0]['id'], 'claude-opus-5-5')
 
     def test_cli_references_do_not_duplicate_quota_accounts(self):
         import quota
@@ -183,3 +188,93 @@ class AuthGatewayTests(unittest.TestCase):
                     if auth['mode']=='none': self.assertNotIn('fixture-secret',str(headers))
         finally:
             upstream.shutdown();upstream.server_close();thread.join(3)
+
+    def test_gateway_service_tier_injection_and_compression(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                seen.append({'path': self.path, 'headers': {k.lower(): v for k, v in self.headers.items()}, 'body': body})
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            item_no_tier = {'id': 'src_none', 'protocol': 'responses', 'options': {}, 'model_overrides': {}}
+            self.assertIsNone(common.service_tier_resolver(item_no_tier))
+
+            item = {'id': 'src_tier', 'protocol': 'responses', 'options': {},
+                    'model_overrides': {'gpt-6.2-astra': {'options': {'service_tier': 'ultrafast'}},
+                                        'gpt-6.1-sol': {'options': {'service_tier': 'priority'}}}}
+            resolver = common.service_tier_resolver(item)
+            self.assertTrue(callable(resolver))
+
+            with cli_gateway.Gateway('http://127.0.0.1:' + str(upstream.server_port), 'fixture-secret',
+                                     service_tier=resolver) as gateway:
+                host_port = int(gateway.url.rsplit(':', 1)[1])
+
+                def post(path, raw_body, extra_headers=None):
+                    conn = http.client.HTTPConnection('127.0.0.1', host_port, timeout=5)
+                    hdrs = {'Authorization': 'Bearer ' + gateway.token, 'Content-Type': 'application/json',
+                            **(extra_headers or {})}
+                    conn.request('POST', path, raw_body, hdrs)
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    return seen[-1]
+
+                # Per-model override injection on /v1/responses and /v1/chat/completions
+                res1 = post('/v1/responses', json.dumps({'model': 'gpt-6.2-astra', 'input': 'hi'}).encode('utf-8'))
+                self.assertEqual(res1['headers']['authorization'], 'Bearer fixture-secret')
+                self.assertNotIn(gateway.token, str(res1['headers']))
+                self.assertEqual(json.loads(res1['body']), {'model': 'gpt-6.2-astra', 'input': 'hi', 'service_tier': 'ultrafast'})
+
+                res2 = post('/v1/chat/completions', json.dumps({'model': 'gpt-6.1-sol', 'messages': []}).encode('utf-8'))
+                self.assertEqual(json.loads(res2['body']), {'model': 'gpt-6.1-sol', 'messages': [], 'service_tier': 'priority'})
+
+                # Model without tier configured stays untouched
+                untouched_bytes = b'{"model":"gpt-5.6-sol","input":"keep"}'
+                res3 = post('/v1/responses', untouched_bytes)
+                self.assertEqual(res3['body'], untouched_bytes)
+
+                # Other paths (e.g. /v1/messages) are untouched
+                msg_bytes = b'{"model":"gpt-6.2-astra","messages":[]}'
+                res4 = post('/v1/messages', msg_bytes)
+                self.assertEqual(res4['body'], msg_bytes)
+
+                # gzip request body is decompressed, injected, and content-encoding stripped
+                gz_body = gzip.compress(json.dumps({'model': 'gpt-6.2-astra', 'stream': True}).encode('utf-8'))
+                res5 = post('/v1/responses', gz_body, {'Content-Encoding': 'gzip'})
+                self.assertNotIn('content-encoding', res5['headers'])
+                self.assertEqual(json.loads(res5['body']), {'model': 'gpt-6.2-astra', 'stream': True, 'service_tier': 'ultrafast'})
+
+                # zstd request body when supported
+                if cli_gateway._zstd is not None:
+                    zst_body = cli_gateway._zstd.compress(json.dumps({'model': 'gpt-6.2-astra', 'input': 'z'}).encode('utf-8'))
+                    res6 = post('/v1/responses', zst_body, {'Content-Encoding': 'zstd'})
+                    self.assertNotIn('content-encoding', res6['headers'])
+                    self.assertEqual(json.loads(res6['body']), {'model': 'gpt-6.2-astra', 'input': 'z', 'service_tier': 'ultrafast'})
+
+            # service_tier=None keeps body byte-for-byte untouched
+            with cli_gateway.Gateway('http://127.0.0.1:' + str(upstream.server_port), 'fixture-secret',
+                                     service_tier=None) as gateway:
+                conn = http.client.HTTPConnection('127.0.0.1', int(gateway.url.rsplit(':', 1)[1]), timeout=5)
+                raw_exact = b'{"model": "gpt-6.2-astra",   "input": "exact"}'
+                conn.request('POST', '/v1/responses', raw_exact, {'Authorization': 'Bearer ' + gateway.token})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(seen[-1]['body'], raw_exact)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            thread.join(3)

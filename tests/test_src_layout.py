@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402
 
-ENTRY = {'server', 'worker', 'mw', 'start', 'cli_session', 'status_tool', 'status_archive', 'mw_paths'}
+ENTRY = {'server', 'worker', 'mw', 'start', 'cli_session', 'status_tool', 'status_archive', 'mw_paths',
+         'mw_toolbox_mcp'}  # stdio MCP launched by path (2026-12-09)
 try:
     import local_plugins
     ENTRY |= set(getattr(local_plugins, 'ENTRY_SCRIPTS', ()))

@@ -31,6 +31,45 @@ class MaintenanceTests(unittest.TestCase):
             'evidence':[{'message_id':self.message['id'],'quote':self.message['content']}],'merge_ids':merges or []}]}
     def get(self,identity):return self.memory.get(self.project,'fixture','model',identity)
 
+    def test_many_proposals_and_consolidated_evidence_round_trip(self):
+        import memory_worker
+        quotes=['经确认的项目事项第%03d项。'%i for i in range(42)]
+        message=self.store.add_message(self.chat,'user',''.join(quotes),'fixture','model')
+        source={'message_id':message['id'],'time':message['updated_at'],'content':message['content'],'role':'user'}
+        batch={**self.batch,'source':[source]}
+        refs=[{'message_id':message['id'],'quote':quote} for quote in quotes]
+        plan={'notes':[{'title':quote,'content':quote,'evidence':[ref]} for quote,ref in zip(quotes,refs)]}
+        request={'provider':'fixture','model':'model','data_dir':str(self.root),
+                 'payload':{'source':[source],'existing':[],'date':'2026-12-14'}}
+        reply={'status':'completed','text':json.dumps(plan,ensure_ascii=False)}
+        with patch.object(memory_worker.transport,'configure'),patch.object(memory_worker.transport,'chat',return_value=reply):
+            result=memory_worker.run(request)
+        changes=self.memory.apply_maintenance(batch,result['plan'],{})
+        self.assertEqual(len(changes),42)
+        ids=[entry['id'] for entry in changes]
+        proposed=self.plan(ids[0],ids[1:])
+        proposed['notes'][0]['evidence']=refs[:8]
+        merged=self.memory.apply_maintenance(batch,proposed,self.snapshot())[0]
+        item=self.get(merged['id'])
+        self.assertEqual(len(item['source_refs']),42)
+        self.assertEqual({ref['quote'] for ref in item['source_refs']},set(quotes))
+        self.assertEqual(set(item['supersedes']),set(ids))
+        accepted=self.memory.transition_note(self.project,'fixture','model',item['id'],'accept',item['revision'])
+        self.assertEqual(accepted['status'],'active')
+        self.assertEqual(len(accepted['related_revisions']),42)
+        staged=self.memory.save_note(self.project,'fixture','model','model','补充时间','新增确认事项','更正',
+            actor='model',chat_id=self.chat,message_id=self.message['id'],note_id=item['id'])
+        self.assertEqual(len(staged['source_refs']),43)
+
+    def test_late_forgery_and_empty_evidence_still_rollback(self):
+        refs=self.plan()['notes'][0]['evidence']
+        for bad in ([],refs*35+[{'message_id':self.message['id'],'quote':'并不存在的原文内容。'}]):
+            plan=self.plan()
+            plan['notes'].extend(dict(plan['notes'][0],title='提案'+str(i)) for i in range(10))
+            plan['notes'][-1]['evidence']=bad
+            with self.assertRaises(ValueError):self.memory.apply_maintenance(self.batch,plan,{})
+            self.assertEqual(self.snapshot(),{})
+
     def test_create_merge_keeps_evidence_revisions_and_restore(self):
         old=self.note();duplicate=self.note('重复时间')
         changes=self.memory.apply_maintenance(self.batch,self.plan(old['id'],[duplicate['id']]),self.snapshot())

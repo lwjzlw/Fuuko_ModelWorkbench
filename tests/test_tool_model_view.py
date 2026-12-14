@@ -3,6 +3,7 @@ import copy
 import json
 import unittest
 
+import mw_paths
 from tool_model_view import model_view, result_view
 
 
@@ -36,6 +37,15 @@ class ToolModelViewTests(unittest.TestCase):
         del result['warning']
         self.assertEqual(result_view('edit_file', result),
                          {'path':'a.py', 'sha256':'new', 'syntax_check':'passed'})
+
+    def test_structured_syntax_failure_and_skip_keep_recovery_backup(self):
+        for ok in (False, None):
+            result = {'path': 'value.json', 'sha256': 'new', 'backup': 'copy',
+                      'syntax_check': {'ok': ok, 'message': 'failure or unavailable'}}
+            self.assertEqual(result_view('edit_file', result), result)
+        result = {'path': 'value.json', 'sha256': 'new', 'backup': 'copy',
+                  'syntax_check': {'ok': True, 'message': 'valid'}}
+        self.assertNotIn('backup', result_view('edit_file', result))
 
     def test_command_failure_or_incomplete_capture_is_not_suppressed(self):
         result = {'stdout':'', 'stderr':'failure', 'exit_code':1, 'timed_out':False,

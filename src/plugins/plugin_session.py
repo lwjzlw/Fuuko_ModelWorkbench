@@ -23,7 +23,7 @@ INDEX_MARKER = '<!-- mw-temp-collect-index:v1 -->'
 
 SPECS = {'session': [
     {'name': 'session_organize',
-     'description': ('查询当前标题来源/revision、正式 formal_item/formal_items 与旧短标签候选。'
+     'description': ('查询工作树 work_node、进度与计划 plan、已有路径 work_paths、标题版本及正式工作项。'
                      'formal_action=create/link/update 接入正式工作项；link/update 必须 item_id+revision，fields 仅 create/update。'
                      'work_item 仍是旧短标签，不是正式归属。所有来源标题均可修改；已有标题必须传查询到的 title_revision，版本冲突先重查。'
                      '整批数据库变更事务提交，不移动文件，不把登记/执行完成等同验收。'),
@@ -43,7 +43,9 @@ SPECS = {'session': [
              'description': '正式字段；done 必须给出结果，不等于用户验收。workstream 是所属工作线名称（大项目里把目标归到工作线）'},
          'work_path': {'type': 'string', 'description': '这项工作在工作树中的位置（按工作内容，不按项目/会话），如“工作台/界面/工作地图”；不存在的节点会自动长出。查询结果的 work_paths 列出已有路径，优先复用'},
          'work_node': {'type': 'string', 'description': '已有工作节点 ID（与 work_path 二选一）'},
-         'plan': {'type': 'array', 'maxItems': 40, 'items': {'type': 'object', 'properties': {
+         'work_revision': {'type': 'integer', 'description': '替换计划时传 work_node.revision，可防止覆盖并行更新。'},
+         'plan_offset': {'type': 'integer', 'description': '长计划只读翻页，传上次的 next_plan_offset。'},
+         'plan': {'type': 'array', 'items': {'type': 'object', 'properties': {
              'title': {'type': 'string'}, 'status': {'type': 'string', 'enum': ['pending', 'active', 'done', 'blocked']}},
              'required': ['title'], 'additionalProperties': False},
              'description': '这项工作的步骤清单（整体替换），写在 work_path 指向的工作节点上（未给出时用本会话当前的工作节点）；多步任务开始时写，阶段完成时更新'}},
@@ -151,24 +153,24 @@ def organize(native, arguments):
     store, chat_id = native.store, native.chat_id
     from session_lifecycle import organize as lifecycle_organize
     plan = arguments.get('plan') if isinstance(arguments, dict) else None
-    work = {k: arguments.get(k) for k in ('work_path', 'work_node') if isinstance(arguments, dict) and arguments.get(k)}
-    if isinstance(arguments, dict) and set(arguments) & {'plan', 'work_path', 'work_node'}:
-        arguments = {k: v for k, v in arguments.items() if k not in ('plan', 'work_path', 'work_node')}
-        if not getattr(native, 'assistant_message_id', ''):
+    fields = {'plan', 'work_path', 'work_node', 'work_revision', 'plan_offset'}
+    work = {k: v for k, v in arguments.items() if k in fields} if isinstance(arguments, dict) else {}
+    if work:
+        arguments = {k: v for k, v in arguments.items() if k not in fields}
+        if 'plan_offset' in work and (len(work) > 1 or type(work['plan_offset']) is not int or work['plan_offset'] < 0):
+            raise ValueError('plan_offset 须为非负整数，限查询计划时使用。')
+        if 'work_revision' in work and ('plan' not in work or type(work['work_revision']) is not int or work['work_revision'] < 1):
+            raise ValueError('work_revision 需要 plan 和有效的工作节点版本。')
+        if any(not isinstance(work[k], str) or not work[k].strip() for k in ('work_path', 'work_node') if k in work):
+            raise ValueError('工作路径和节点 ID 不能为空。')
+        if work.keys() - {'plan_offset'} and not getattr(native, 'assistant_message_id', ''):
             raise ValueError('更新工作计划需要当前助手消息来源。')
-    result = lifecycle_organize(native, arguments)
     graph = getattr(store, 'work_graph', None)
+    result = lifecycle_organize(native, arguments, work=work if graph is not None else None)
     if graph is not None:
-        project_id = getattr(native, 'project_id', '') or store.chat_header(chat_id)['project_id']
-        if plan is not None:
-            result['work_plan'] = graph.set_plan_for_chat(project_id, chat_id, plan, work.get('work_path'), work.get('work_node'))
-            result.setdefault('changed', []).append('work_plan')
-        elif work:
-            result['work_node'] = graph.focus_chat(project_id, chat_id, work.get('work_path'), work.get('work_node'))
-            result.setdefault('changed', []).append('work_node')
-        result.setdefault('work_node', graph.chat_summary(chat_id))
-        result['work_paths'] = graph.known_paths()
-        plan = None if 'work_plan' in result else plan
+        native._work_snapshot = result['work_node']
+        result['work_paths'] = graph.known_paths(project_id=native.project_id)
+        plan = None
     if plan is not None:
         item = (result.get('formal_item') or {}).get('id')
         if not item:

@@ -22,7 +22,7 @@ function micu(status) {
     total: null, windows: [], extra: [], note: '', error: '密钥被拒绝（HTTP 403）：blocked', site: '米醋API'};
   return {id: 'claude', status: 'ok', kind: 'balance', site: '米醋API', scope: 'account',
     balance: {amount: 105.7223, unit: 'CNY'}, used: {amount: 594.2777, unit: 'CNY'},
-    total: {amount: 700, unit: 'CNY'}, windows: [], extra: [], note: '站点按人民币显示', error: ''};
+    total: {amount: 700, unit: 'CNY'}, windows: [], extra: [], note: '人民币计价。', error: ''};
 }
 function payload(errorRound) {
   return {updated_at: '2026-11-03T13:36:32+08:00', accounts: [
@@ -35,25 +35,27 @@ function payload(errorRound) {
         total: null, windows: [], extra: ['其中 充值 ¥35.85'], note: '', error: ''}),
     account(['zq'], ['智桥 ZhiBridge'], 'www.zhiqiao.ai', 'relay',
       {id: 'zq', status: 'ok', kind: 'token_only', balance: null, used: {amount: 14.2453, unit: 'USD'},
-        total: null, windows: [], extra: [], note: '该站只向 API 密钥开放令牌级统计，账户余额需登录站点查看。', error: ''}),
+        total: null, windows: [], extra: [], note: '仅开放令牌用量，余额看站点。', error: ''}),
     account(['openai'], ['GPT 官方'], 'api.openai.com', 'openai',
       {id: 'openai', status: 'ok', kind: 'balance', scope: 'account', balance: {amount: 13.75, unit: 'USD'},
         used: {amount: 4.25, unit: 'USD'}, total: {amount: 18, unit: 'USD'}, windows: [], extra: [],
-        used_label: '已用', note: '官方额度接口返回的是账户可用额度（美元）。', error: ''}),
+        used_label: '已用', note: '', error: ''}),
     account(['openai_admin'], ['GPT 官方 Admin'], 'api.openai.com', 'openai',
       {id: 'openai_admin', status: 'ok', kind: 'spend', scope: 'account', balance: null,
         used: {amount: 0.8, unit: 'USD'}, total: null, windows: [],
-        extra: ['官方没有向该密钥返回账户剩余额度'], used_label: '近 30 天已用',
-        note: '官方只向组织 Admin 密钥开放花费统计；剩余额度请登录 platform.openai.com/settings/billing 查看。',
+        extra: [], used_label: '近 30 天已用',
+        note: 'Admin 密钥只能看花费。',
+        link: 'https://platform.openai.com/settings/organization/billing/overview',
         error: ''}),
     account(['openai_project'], ['OpenAI 官方'], 'api.openai.com', 'openai',
       {id: 'openai_project', status: 'unsupported', kind: 'web_only', scope: 'account', balance: null,
         used: null, total: null, windows: [], extra: [],
-        note: '官方不向普通 API 密钥开放余额，实际余额以官方账单页为准。', error: '',
+        note: '普通密钥不能查余额。', error: '',
         link: 'https://platform.openai.com/settings/organization/billing/overview',
         estimate: {balance: {amount: 87.5, unit: 'USD'}, used: {amount: 12.5, unit: 'USD'},
           total: {amount: 100, unit: 'USD'}, since: '2026-10-08T00:00:00+08:00',
-          reset_at: '2026-11-08T00:00:00+08:00', requests: 42, note: '估算说明。',
+          reset_at: '2026-11-08T00:00:00+08:00', requests: 42,
+          note: '按官方标价估算，仅含本工作台请求；以官方账单为准。',
           unpriced: ['gpt-mystery（1 次）']}}),
     account(['r-sale'], ['4Router · ccMax-sale'], 'api.4router.net:443', 'relay',
       {id:'r-sale',status:'ok',kind:'balance',balance:{amount:34,unit:'USD'},used:null,total:null,windows:[],extra:[],note:'独立账户乙',error:''}),
@@ -62,7 +64,7 @@ function payload(errorRound) {
     account(['kimi_code'], ['Kimi Code 订阅'], 'api.kimi.com', 'kimi_code',
       {id: 'kimi_code', status: 'ok', kind: 'windows', balance: null, used: null, total: null, extra: [],
         windows: [{group: '', name: '本月总量', remaining: 0.5438, reset_at: '2026-11-20T00:00:00Z'}],
-        note: '与 Kimi CLI 的 /usage 相同的数据源。', error: ''}),
+        note: '同 Kimi CLI /usage。', error: ''}),
     account(['agy_cli'], ['Antigravity CLI (agy)'], '', 'agy',
       {id: 'agy_cli', status: 'ok', kind: 'windows', balance: null, used: null, total: null, extra: [],
         windows: [{group: 'Gemini 4 Argon', name: '每周', remaining: 0, reset_at: '2026-11-06T13:40:49Z'}],
@@ -117,6 +119,9 @@ function reply(res, body, code = 200) {
       return reply(res, {});
     }
     const files = {'/': 'index.html', '/app.js': 'app.js', '/attachments.js': 'attachments.js',
+      '/cli-receipts.js': 'cli-receipts.js', '/organization.js': 'organization.js',
+      '/work_map.js': 'work_map.js', '/shell.js': 'shell.js', '/handoff.js': 'handoff.js',
+      '/memory_lifecycle.js': 'memory_lifecycle.js', '/project_team.js': 'project_team.js',
       '/style.css': 'style.css', '/logo.png': 'logo.png'};
     if (!files[route]) { res.writeHead(404); return res.end(); }
     const mime = route.endsWith('.js') ? 'text/javascript' : route.endsWith('.css') ? 'text/css'
@@ -174,12 +179,16 @@ function reply(res, body, code = 200) {
   assert(text.includes('余额仅网页可见'), text);
   assert.equal(await page.locator('.quota-card-title strong', {hasText: /^OpenAI$/}).count(), 1, 'host-only groups get a readable site name');
   const billing = page.locator('.quota-card a.web-link');
-  assert.equal(await billing.count(), 1);
-  assert.equal(await billing.getAttribute('href'), 'https://platform.openai.com/settings/organization/billing/overview');
-  assert.equal(await billing.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await billing.count(), 2);
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await billing.nth(i).getAttribute('href'), 'https://platform.openai.com/settings/organization/billing/overview');
+    assert.equal(await billing.nth(i).getAttribute('rel'), 'noopener noreferrer');
+  }
   assert(text.includes('剩 54%'), text);
   assert(text.includes('本机估算') && text.includes('≈$87.50'), text);
-  assert(text.includes('本期已用 $12.50 / 每月 $100.00') && text.includes('记录 42 次请求'), text);
+  assert(text.includes('本期已用 $12.50 / 每月 $100.00') && text.includes('按官方标价估算') && !text.includes('记录 42 次请求'), text);
+  assert(!text.includes('普通密钥不能查余额'), 'the estimate card says web-only once via the badge');
+  assert(text.includes('人民币计价'), 'relay unit note is short');
   assert(text.includes('剩 88%') && text.includes('gpt-mystery（1 次）'), text);
   assert(text.includes('剩 0%'), text);
   assert.equal(await page.locator('.quota-window[data-level="low"]').count(), 1);
@@ -266,7 +275,7 @@ function reply(res, body, code = 200) {
   await page.waitForFunction(() => document.querySelectorAll('.quota-card').length === 7);
   await page.waitForTimeout(150);
   assert.equal(posts.length, before, 'reopening with a cache does not probe upstream');
-  assert.equal(await page.locator('#quotaStatus').innerText(), '打开时显示上次结果，点击刷新才向来源查询；收起的卡片不随全部刷新查询。');
+  assert.equal(await page.locator('#quotaStatus').innerText(), '打开显示上次结果，刷新才查询。');
   evidence.checks.push('已有缓存时重开面板不联网');
   await page.route('**/api/quota', route => route.fulfill({status: 503, contentType: 'application/json', body: JSON.stringify({error: '模拟网络异常'})}));
   await page.locator('#refreshQuota').click(); await page.waitForFunction(() => !quotaState.pending.size);

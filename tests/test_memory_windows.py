@@ -131,7 +131,7 @@ class MemoryWindowTests(unittest.TestCase):
         self.addCleanup(auto.stop)
         batch=auto._batch(force=True)
         with self.store._connection() as db:db.execute("UPDATE chats SET origin='delegation' WHERE id=?",(self.chat,))
-        self.assertEqual(auto._claim(batch,'2026-10-27',20)[1],'source_changed')
+        self.assertEqual(auto._claim(batch,'2026-10-27')[1],'source_changed')
         self.assertIsNone(auto._batch(force=True))
         with self.assertRaisesRegex(ValueError,'来源'):
             self.memory.apply_maintenance(batch,{'notes':[]},{})

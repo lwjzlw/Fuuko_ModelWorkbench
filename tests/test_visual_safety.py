@@ -26,7 +26,7 @@ import plugin_vision
 import providers
 import transport
 from native_tools import NativeTools, ToolError
-from store import MAX_NATIVE_BYTES, validate_native_state
+from store import validate_native_state
 from test_harness_transport import record
 from test_plugin_preview import call_reply, done_reply, TOOLS, NOTE, PNG, wire_images
 
@@ -199,12 +199,13 @@ class ImageDeliverySafetyTests(unittest.TestCase):
         self.assertIn(NOTE, json.dumps(checkpoint, ensure_ascii=False))
         self.assertEqual(trace, original)
 
-    def test_archive_overflow_reports_delivery_failure_then_accepts_smaller_image(self):
+    def test_explicit_archive_capacity_reports_delivery_failure_then_accepts_smaller_image(self):
         encoded = base64.b64encode(large_png()).decode('ascii')
         for protocol in PROTOCOLS:
             with self.subTest(protocol=protocol):
                 session, wires = self.session(protocol,
                     [call_reply(protocol, 1), call_reply(protocol, 2), done_reply(protocol)])
+                session._services.archive_limits = lambda: (8 * 1024 * 1024, 10000)
                 session.step()
                 original = receipt('call-1')
                 session.step(tool_results=[{'id': 'call-1', 'content': original}],
@@ -220,7 +221,7 @@ class ImageDeliverySafetyTests(unittest.TestCase):
                 self.assertEqual(wire_images(wires[2]), 1)
                 native = session.export_native_state()
                 validate_native_state(native)
-                self.assertLess(len(json.dumps(native).encode('utf-8')), MAX_NATIVE_BYTES)
+                self.assertLess(len(json.dumps(native).encode('utf-8')), 8 * 1024 * 1024)
                 from context_state import native_receipts
                 self.assertEqual(native_receipts(native)[0]['result'], original)
 

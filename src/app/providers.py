@@ -40,11 +40,22 @@ DEFAULT_CONTEXT_CHARS, MIN_CONTEXT_CHARS, MAX_CONTEXT_CHARS = 150000, 20000, 100
 # This is a user-declared window, never inferred from a model name. Zero is unknown.
 MAX_CONTEXT_WINDOW_TOKENS = 10000000
 MODEL_OVERRIDE_FIELDS = {'options', 'max_output_tokens', 'context_chars', 'context_window_tokens'}
-# Exact IDs only, verified 2026-11-02. These are reference capabilities, NOT a
-# measurement of a relay/account's capacity. Input-only limits (Gemini) must
-# not have output deducted twice. Unknown aliases and special-purpose models
-# stay unknown; the source's explicit overrides always take precedence.
-# Full evidence: work/model-context-capabilities-20261102/remote/ and local/.
+SERVICE_TIERS = ('auto', 'default', 'flex', 'priority', 'ultrafast')
+# Unregistered chat models (2026-12-06). The former 150,000-character fallback left
+# 1M-class models with roughly 40K effective tokens: checkpoints every few steps, and two
+# GPT-6.2 sessions thrashed on readbacks. This workbench runs long-context models, so an
+# unknown window is assumed to be the smallest common long-context window. A larger real
+# window is merely under-used; a larger assumption could make a provider reject requests
+# whose overflow wording the shared transport cannot recognise (Gemini, Qwen, GLM) and so
+# cannot recover from. An explicit context_chars setting keeps the legacy character budget.
+ASSUMED_CONTEXT_WINDOW_TOKENS = 128000
+ASSUMED_CONTEXT_REFERENCE = '未登记官方窗口，按长上下文模型保守假定 128K'
+# Exact IDs only. These are reference capabilities, NOT a measurement of a
+# relay/account's capacity. Input-kind entries are maximum input tokens (no output
+# deducted); total-kind entries share the window with the output reserve. Aliases
+# stay unknown unless the vendor states the limit for that exact ID; the source's
+# explicit overrides always take precedence.
+# Evidence: work/model-context-capabilities-20261102/ and work/20261206-context-windows/.
 KNOWN_CONTEXT_CAPABILITIES = {}
 
 
@@ -63,15 +74,45 @@ _register_context((
     'claude-opus-4-5', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929',
     'claude-sonnet-4-5', 'claude-haiku-4-5-20251001', 'claude-haiku-4-5',
 ), 200000, 'total', 'https://platform.claude.com/docs/en/build-with-claude/context-windows')
+# Retired on Anthropic's platform but still listed by relays (Sub2API Claude-Kiro):
+# "Other Claude models have a 200k-token context window" (verified 2026-12-06).
+_register_context((
+    'claude-opus-4-1-20250805', 'claude-opus-4-20250514', 'claude-sonnet-4-20250514',
+    'claude-3-7-sonnet-20250219', 'claude-3-5-haiku-20241022', 'claude-3-5-sonnet-20241022',
+    'claude-3-5-sonnet-20240620',
+), 200000, 'total', 'https://platform.claude.com/docs/en/models/overview')
 _register_context(('deepseek-flash', 'deepseek-v4-pro'), 1000000, 'total',
                   'https://api-docs.deepseek.com/quick_start/pricing/')
 for _grok in ('grok-4.5', 'grok-4.6', 'grok-4.7'):
-    _register_context((_grok,), 500000, 'total', 'https://docs.x.ai/developers/models/' + _grok)
-for _gpt in ('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-6-astra',
-             # Verified 2026-11-04 on each model page: 1,050,000 window, 128,000 output.
-             'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5', 'gpt-5.4'):
-    _register_context((_gpt,), 1050000, 'total', 'https://developers.openai.com/api/docs/models/' + _gpt)
-_register_context(('gpt-5.4-mini',), 400000, 'total', 'https://developers.openai.com/api/docs/models/gpt-5.4-mini')
+    # Re-verified 2026-12-06 (docs moved from docs.x.ai): "500,000 tokens".
+    _register_context((_grok,), 500000, 'total', 'https://docs.grok.com/developers/models/' + _grok)
+
+
+def _register_openai(models, tokens, kind):
+    """Each ID with the model page that lists it (a dated snapshot uses its base page)."""
+    for model in models:
+        page = model if isinstance(model, str) else model[0]
+        for name in (model,) if isinstance(model, str) else model:
+            _register_context((name,), tokens, kind, 'https://developers.openai.com/api/docs/models/' + page)
+
+
+# OpenAI, verified on every model page 2026-12-06. Where a page shows "Maximum input
+# tokens", that ceiling plus the 128,000 maximum output fills the whole window, so the
+# input-kind entry is exact; the former 1,050,000/400,000 totals overstated the input by
+# 96,000 / 96,000 tokens once the default output reserve was deducted.
+_register_openai(('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+                  'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra'), 922000, 'input')
+_register_openai((('gpt-5.4-mini', 'gpt-5.4-mini-2026-03-17'), ('gpt-5.4-nano', 'gpt-5.4-nano-2026-03-17'),
+                  'gpt-5.3-codex', ('gpt-5', 'gpt-5-2025-08-07'), ('gpt-5-mini', 'gpt-5-mini-2025-08-07'),
+                  ('gpt-5-nano', 'gpt-5-nano-2025-08-07'), 'chat-latest'), 272000, 'input')
+_register_openai((('gpt-5.5', 'gpt-5.5-2026-04-23'), ('gpt-5.5-pro', 'gpt-5.5-pro-2026-04-23'),
+                  ('gpt-5.4', 'gpt-5.4-2026-03-05'), ('gpt-5.4-pro', 'gpt-5.4-pro-2026-03-05')), 1050000, 'total')
+_register_openai((('gpt-5.2', 'gpt-5.2-2025-12-11'), ('gpt-5.2-pro', 'gpt-5.2-pro-2025-12-11'),
+                  ('gpt-5.1', 'gpt-5.1-2025-11-13'), ('gpt-5-pro', 'gpt-5-pro-2025-10-06')), 400000, 'total')
+_register_openai((('o3', 'o3-2025-04-16'),), 200000, 'total')
+_register_openai((('gpt-4.1', 'gpt-4.1-2025-04-14'), ('gpt-4.1-mini', 'gpt-4.1-mini-2025-04-14')), 1047576, 'total')
+_register_openai((('gpt-4o', 'gpt-4o-2024-08-06', 'gpt-4o-2024-11-20'), ('gpt-4o-mini', 'gpt-4o-mini-2024-07-18')),
+                 128000, 'total')
 for _gemini in (
     'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview',
     'gemini-3.1-pro-preview', 'gemini-3.1-pro-preview-customtools',
@@ -87,10 +128,49 @@ _register_context(('k3-256k', 'kimi-for-coding-highspeed'),
                   262144, 'total', 'Kimi Code config.toml max_context_size (2026-11-02)', 'native_cli_config')
 for _gemini in ('gemini-4-argon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon'):
     _register_context((_gemini,), 1048576, 'total', 'https://aistudio.google.com/docs/models/' + _gemini)
+# Gemini API models.get inputTokenLimit for these exact IDs (2026-12-06), including the
+# -latest IDs the API itself reports. aqa is not a chat model (generateAnswer only).
+_GEMINI_API = 'Gemini API models.get inputTokenLimit (2026-12-06)'
+_register_context(('gemini-3.1-flash-lite-preview', 'gemini-flash-latest', 'gemini-flash-lite-latest',
+                   'gemini-pro-latest'), 1048576, 'input', _GEMINI_API, 'provider_api')
+_register_context(('gemma-4-26b-a4b-it', 'gemma-4-31b-it'), 262144, 'input', _GEMINI_API, 'provider_api')
+_register_context(('gemini-2.5-computer-use-preview-10-2025',), 131072, 'input', _GEMINI_API, 'provider_api')
+
+
+def _register_bailian(page, models, tokens, kind='total'):
+    _register_context(models, tokens, kind, 'https://help.aliyun.com/zh/model-studio/' + page)
+
+
+# Alibaba Cloud Model Studio (百炼) 上下文限制 tables, verified 2026-12-06. Totals are the
+# 上下文长度; with the output reserve deducted each stays under the page's 最大输入长度
+# (thinking mode included). Hosted GLM IDs are shared with relays that list the same IDs.
+_register_bailian('qwen4-max', ('qwen4-max',), 1000000)
+_register_bailian('qwen3-8-max', ('qwen3.8-max', 'qwen3.8-max-0902'), 1000000)
+_register_bailian('qwen3-7-max', ('qwen3.7-max', 'qwen3.7-max-2026-05-20', 'qwen3.7-max-2026-06-08',
+                                  'qwen3.7-max-preview', 'qwen3.7-max-2026-05-17'), 1000000)
+_register_bailian('qwen3-7-plus', ('qwen3.7-plus', 'qwen3.7-plus-2026-05-26'), 1000000)
+_register_bailian('qwen3-6-plus', ('qwen3.6-plus', 'qwen3.6-plus-2026-04-02'), 1000000)
+_register_bailian('qwen3-5-plus', ('qwen3.5-plus', 'qwen3.5-plus-2026-04-20', 'qwen3.5-plus-2026-02-15'), 1000000)
+_register_bailian('qwen3-8-flash', ('qwen3.8-flash',), 1000000)
+_register_bailian('qwen-plus', ('qwen-plus', 'qwen-plus-latest', 'qwen-plus-2025-12-01'), 1000000)
+_register_bailian('qwen-plus', ('qwen-plus-2025-07-14', 'qwen-plus-2025-04-28'), 98304, 'input')
+_register_bailian('qwen-plus', ('qwen-plus-2025-01-25',), 131072)
+_register_bailian('qwen-flash', ('qwen-flash', 'qwen-flash-2025-07-28'), 1000000)
+_register_bailian('qwen-long', ('qwen-long',), 10000000)
+_register_bailian('glm-5-2', ('glm-5.2',), 1048576)
+_register_bailian('glm-5-3', ('glm-5.3',), 1048576)
+_register_bailian('glm-5-4', ('glm-5.4',), 1048576)
+_register_bailian('glm-5-1', ('glm-5.1',), 169984, 'input')  # 202,745 total; thinking-mode input ceiling
 KNOWN_CONTEXT_WINDOWS = {name: value['tokens'] for name, value in KNOWN_CONTEXT_CAPABILITIES.items()}
+
+
 def context_window_for(item, model=''):
-    """Declared window first, then the documented window of the exact model; 0 is unknown."""
-    return context_policy(item, model)['window_tokens']
+    """Declared window first, then the documented window of the exact model; 0 is unknown.
+
+    Never the long-context assumption: callers with their own fallback keep it.
+    """
+    policy = context_policy(item, model)
+    return 0 if policy['window_source'] == 'assumed' else policy['window_tokens']
 
 
 def context_policy(item, model='', output_tokens=None):
@@ -98,8 +178,9 @@ def context_policy(item, model='', output_tokens=None):
 
     A declared window is a total input+output budget. Official input-only
     limits remain distinct. Explicit source/model token limits precede reference
-    capabilities. Legacy characters are a fallback only when no window is known.
-    This information never asserts relay validation.
+    capabilities. A source/model that only configures legacy context_chars keeps
+    that character budget; otherwise an unknown window is the long-context
+    assumption (window_source 'assumed'). This never asserts relay validation.
     """
     item = item if isinstance(item, dict) else {}
     name = model or item.get('model', '')
@@ -108,25 +189,56 @@ def context_policy(item, model='', output_tokens=None):
     reference = KNOWN_CONTEXT_CAPABILITIES.get(name, {}) if isinstance(name, str) else {}
     window = declared or reference.get('tokens', 0)
     kind = 'total' if declared else reference.get('kind', 'unknown')
+    source = 'configured' if declared else reference.get('source', 'unknown')
+    note = 'source/model override' if declared else reference.get('reference', '')
+    configured = effective.get('context_chars', 0)
+    if not window and not configured:
+        window, kind, source, note = ASSUMED_CONTEXT_WINDOW_TOKENS, 'total', 'assumed', ASSUMED_CONTEXT_REFERENCE
     output = output_budget(effective) if output_tokens is None else output_tokens
     if type(output) is not int or output < 0:
         raise ValueError('输出预留必须为非负 token 整数。')
     available = max(0, window - (output if kind == 'total' else 0)) if window else 0
-    configured = effective.get('context_chars', 0)
-    chars = None if window else configured or DEFAULT_CONTEXT_CHARS
+    chars = None if window else configured
     return {'model': name, 'window_tokens': window, 'window_kind': kind,
-            'window_source': 'configured' if declared else reference.get('source', 'unknown'),
-            'reference': 'source/model override' if declared else reference.get('reference', ''),
+            'window_source': source, 'reference': note,
             'reserved_output_tokens': output, 'available_input_tokens': available,
             'budget_mode': 'tokens' if window else 'characters',
             'soft_input_token_limit': (available * 85 + 99) // 100 if window else None,
             'context_chars': chars,
-            'context_chars_source': 'not_used' if window else 'configured' if configured else 'fallback',
+            'context_chars_source': 'not_used' if window else 'configured',
             'output_reserve_exhausts_window': bool(window and kind == 'total' and output >= window)}
 
 def context_budget(item, model=''):
-    """Legacy unknown-window character fallback; known models return None."""
+    """Character budget only for sources that configure context_chars without a window; else None."""
     return context_policy(item, model)['context_chars']
+
+
+# CLI shells that receive MW's window (DSH contextWindow, Kimi max_context_size, Codex
+# model_context_window). Claude Code and the built-in login CLIs size their own context.
+WINDOW_CLI_PROTOCOLS = ('cli_dsh', 'cli_kimi', 'cli_codex')
+
+
+def context_windows():
+    """The window MW applies to each catalog model of every source that uses it.
+
+    For the model picker and audits; numbers and enums only, no keys or URLs.
+    """
+    out = {}
+    for item in providers():
+        kind = source_kind(item)
+        if kind == 'cli' or kind == 'cli_api' and item.get('protocol') not in WINDOW_CLI_PROTOCOLS:
+            continue
+        rows = {}
+        for row in item.get('models') or []:
+            name = row.get('id') if isinstance(row, dict) else row
+            if not isinstance(name, str) or not name:
+                continue
+            policy = context_policy(item, name)
+            rows[name] = {'tokens': policy['window_tokens'], 'kind': policy['window_kind'],
+                          'source': policy['window_source'], 'budget_mode': policy['budget_mode'],
+                          'available_input_tokens': policy['available_input_tokens']}
+        out[item['id']] = rows
+    return out
 
 def output_budget(item):
     """Effective max output tokens for one model call from a normalized source."""
@@ -140,18 +252,23 @@ def effective_provider(item, model):
     defaults as a unit. Endpoint, auth, provider identity and binding stay intact.
     Unknown models inherit source defaults; no window or effort is guessed.
     """
-    result = copy.deepcopy(item)
+    # Workflow choices do not change transport options or the endpoint fingerprint.
+    result = copy.deepcopy({key: value for key, value in item.items() if key != 'harness'})
     override = result.get('model_overrides', {}).get(model, {})
     for field in MODEL_OVERRIDE_FIELDS - {'options'}:
         if field in override: result[field] = override[field]
     result['options'] = {**result.get('options', {}), **override.get('options', {})}
     return result
 
-def _normalize_options(options, protocol):
+def _normalize_options(options, protocol, *, strict=True):
     """Validate the explicit API option allowlist without translating protocols."""
-    allowed = {'thinking', 'reasoning', 'reasoning_effort', 'temperature', 'top_p', 'include', 'output_config'}
-    if not isinstance(options, dict) or set(options) - allowed:
-        raise ValueError('高级参数仅支持 thinking/reasoning/reasoning_effort/temperature/top_p/include/output_config。')
+    allowed = {'thinking', 'reasoning', 'reasoning_effort', 'temperature', 'top_p', 'include', 'output_config', 'service_tier'}
+    if not isinstance(options, dict):
+        raise ValueError('高级参数必须是 JSON 对象。')
+    if strict and set(options) - allowed:
+        raise ValueError('高级参数仅支持 thinking/reasoning/reasoning_effort/temperature/top_p/include/output_config/service_tier。')
+    if not strict:
+        options = {key: value for key, value in options.items() if key in allowed}
     if 'reasoning_effort' in options and (not isinstance(options['reasoning_effort'], str) or options['reasoning_effort'] not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')):
         raise ValueError('reasoning_effort 无效。')
     if 'output_config' in options:
@@ -159,6 +276,10 @@ def _normalize_options(options, protocol):
         if (protocol != 'anthropic' or not isinstance(config, dict) or set(config) != {'effort'}
                 or not isinstance(config['effort'], str) or config['effort'] not in ('low', 'medium', 'high', 'xhigh', 'max')):
             raise ValueError('output_config 仅支持 Anthropic 的 effort：low/medium/high/xhigh/max。')
+    if 'service_tier' in options:
+        tier = options['service_tier']
+        if protocol not in ('responses', 'chat_completions') or not isinstance(tier, str) or tier not in SERVICE_TIERS:
+            raise ValueError('service_tier 仅支持 OpenAI 协议的 auto/default/flex/priority/ultrafast。')
     try:
         if len(json.dumps(options, allow_nan=False)) > 10000: raise ValueError('高级参数过大。')
     except (TypeError, RecursionError): raise ValueError('高级参数必须是 JSON 数据。') from None
@@ -180,17 +301,70 @@ def _normalize_budgets(value):
         result[field] = amount
     return result
 
-def _normalize_model_overrides(value, protocol):
+def _exact_model_id(model):
+    _text(model, '精确模型名')
+    if model != model.strip() or '*' in model or any(ord(c) < 32 for c in model):
+        raise ValueError('模型专属配置必须使用精确模型名。')
+
+
+def _normalize_native_harness(value, *, strict=True):
+    """Validate sparse local preferences without letting a damaged optional field hide other sources."""
+    if not isinstance(value, dict):
+        if strict: raise ValueError('单助手工作流必须是对象。')
+        return {}
+    if not value:
+        return {}
+    from native_harness import CHOICES
+    if strict and set(value) - {'default', 'models'}:
+        raise ValueError('单助手工作流仅支持来源默认和指定模型设置。')
+
+    def policy(raw):
+        if not isinstance(raw, dict):
+            if strict: raise ValueError('单助手工作流设置必须是对象。')
+            return {}
+        result = {}
+        for key, choice in raw.items():
+            if key in CHOICES and choice in CHOICES[key]:
+                result[key] = choice
+            elif strict:
+                raise ValueError('单助手工作流的选项或取值无效。')
+        return result
+
+    defaults = policy(value.get('default', {}))
+    profiles = value.get('models', {})
+    if not isinstance(profiles, dict) or len(profiles) > 10000:
+        if strict: raise ValueError('单助手工作流须使用精确模型映射。')
+        profiles = {}
+    models = {}
+    for model, raw in profiles.items():
+        try:
+            _exact_model_id(model)
+        except ValueError:
+            if strict: raise
+            continue
+        override = policy(raw)
+        if override:
+            models[model] = override
+    return {**({'default': defaults} if defaults else {}), **({'models': models} if models else {})}
+
+
+def native_harness_for(item, model):
+    """Merge a normalized source's sparse preferences for the exact requested model."""
+    if not isinstance(item, dict) or item.get('protocol') not in PROTOCOLS:
+        return {}
+    harness = item.get('harness', {})
+    return {**harness.get('default', {}), **harness.get('models', {}).get(model, {})}
+
+
+def _normalize_model_overrides(value, protocol, *, strict=True):
     if not isinstance(value, dict) or len(value) > 10000: raise ValueError('模型专属配置必须是有限的精确模型映射。')
     result = {}
     for model, override in value.items():
-        _text(model, '精确模型名')
-        if model != model.strip() or '*' in model or any(ord(c) < 32 for c in model):
-            raise ValueError('模型专属配置必须使用精确模型名。')
+        _exact_model_id(model)
         if not isinstance(override, dict) or set(override) - MODEL_OVERRIDE_FIELDS:
             raise ValueError('模型专属配置仅支持 options/max_output_tokens/context_chars/context_window_tokens。')
         result[model] = _normalize_budgets(override)
-        if 'options' in override: result[model]['options'] = _normalize_options(override['options'], protocol)
+        if 'options' in override: result[model]['options'] = _normalize_options(override['options'], protocol, strict=strict)
     return result
 
 
@@ -315,10 +489,79 @@ def _classify_catalog(catalog):
         if item['id'] in versions and item['tier_source'] == 'name_inference': item['tier'] = 'flagship' if versions[item['id']] == newest else 'balanced'
     return catalog
 
+def picker_catalog(source, catalog):
+    """Public agent options; exact request routing uses the original storage catalog."""
+    import agent_catalog
+    return agent_catalog.curated(source, catalog)
+
+
+def _directory_state(owner):
+    """Account+endpoint-specific listing evidence; never substitutes for inference health."""
+    import agent_catalog
+    path = _DATA / 'catalog-availability' / (owner['id'] + '.json')
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        doc = {}
+    binding = [owner.get(k, '') for k in ('base_url', 'protocol', 'group')]
+    if (isinstance(doc, dict) and doc.get('binding') == binding and type(doc.get('available')) is bool
+            and isinstance(doc.get('at'), str)):
+        return doc['available'], doc.get('at', '')
+    # Published /api/pricing did not list these Anthropic groups on this date.
+    # A subsequent successful group refresh or inference supersedes the observation.
+    if agent_catalog.host(owner) == '4router.net' and owner.get('group') in ('ClaudeExtern', 'ccMax-sale'):
+        return False, '2026-12-07T09:41:00+00:00'
+    return True, ''
+
+
+def _record_directory_state(owner, available):
+    from datetime import datetime, timezone
+    with _LOCK:
+        if (available and _directory_state(owner)[0]) or get_provider(owner['id']) != owner:
+            return
+        path = _DATA / 'catalog-availability' / (owner['id'] + '.json')
+        path.parent.mkdir(exist_ok=True)
+        payload = {'binding': [owner.get(k, '') for k in ('base_url', 'protocol', 'group')],
+                   'available': available, 'at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+        _atomic(path, json.dumps(payload).encode('utf-8'))
+
+
+def _picker_sources(rows, health):
+    import agent_catalog, cli_registry
+    directory = {row['id']: _directory_state(row) for row in rows if not row.get('api_source_id')}
+    cli_types = {cli_registry.kind(row) for row in rows if is_cli(row)}
+    installed = {kind: cli_registry.available(kind) for kind in cli_types}
+    account_events = {}
+    for row in rows:
+        owner = row.get('api_source_id') or row['id']
+        for mark in health.get(row['id'], {}).get('models', {}).values():
+            kind = mark.get('kind')
+            if not kind or (kind in ('auth', 'billing') and mark.get('state') == 'problem'):
+                event = (mark.get('at', ''), not bool(kind))
+                account_events[owner] = max(account_events.get(owner, ('', True)), event)
+    for row in rows:
+        owner = row.get('api_source_id') or row['id']
+        seen, allowed = account_events.get(owner, ('', True))
+        listed, listed_at = directory.get(owner, (True, ''))
+        source_errors = {}
+        for source_id in dict.fromkeys((owner, row['id'])):
+            for model, mark in health.get(source_id, {}).get('models', {}).items():
+                if model not in source_errors or mark.get('at', '') >= source_errors[model].get('at', ''):
+                    source_errors[model] = mark
+        row.update(kind=source_kind(row), picker_filtered=True,
+                   picker_unavailable=(not row.get('configured') or not allowed
+                       or (not listed and seen <= listed_at)
+                       or (is_cli(row) and not installed.get(cli_registry.kind(row)))),
+                   picker_unavailable_models=sorted(mid for mid, mark in source_errors.items()
+                       if mark.get('state') == 'problem' and mark.get('kind') == 'model_unavailable'))
+        row['models'] = picker_catalog(row, row['models'])
+    agent_catalog.set_labels(rows)
+    return rows
+
 # off = no cache fields; anthropic_5m / anthropic_1h = explicit breakpoints with that TTL.
 PROMPT_CACHE_MODES = ('off', 'anthropic_5m', 'anthropic_1h')
 
-def normalize(value):
+def normalize(value, *, strict_optional=True):
     if not isinstance(value, dict): raise ValueError('来源配置必须是对象。')
     if any(key in value for key in ('key', 'api_key', 'token', 'secret')): raise ValueError('密钥必须通过独立隐藏输入传入。')
     identity, protocol = _id(value.get('id')), value.get('protocol')
@@ -378,25 +621,49 @@ def normalize(value):
     if default and 'models' not in value: catalog.append(model_metadata({'id': default, 'default': True}))
     catalog = _classify_catalog(catalog)
     wire_protocol = cli_api_protocol if protocol in CLI_API_PROTOCOLS else protocol
-    options = _normalize_options(value.get('options', {}), wire_protocol)
-    model_overrides = _normalize_model_overrides(value.get('model_overrides', {}), wire_protocol)
-    quota_estimate = _normalize_quota_estimate(value.get('quota_estimate'))
+    options = _normalize_options(value.get('options', {}), wire_protocol, strict=strict_optional)
+    model_overrides = _normalize_model_overrides(value.get('model_overrides', {}), wire_protocol, strict=strict_optional)
+    harness = _normalize_native_harness(value.get('harness', {}), strict=strict_optional) if protocol in PROTOCOLS else {}
+    quota_estimate = _normalize_quota_estimate(value.get('quota_estimate'), strict=strict_optional)
     return {'id': identity, 'label': _text(value.get('label', identity), '来源名称'), 'vendor': _text(value.get('vendor', 'custom'), '供应商', 100),
             'protocol': protocol, 'prompt_cache': prompt_cache, 'base_url': base_url, 'model': default, 'group': _text(value.get('group', ''), '令牌分组', 256, True),
             'user_agent': agent, 'auth': auth, 'headers': dict(headers), 'models': catalog, 'capabilities': _string_list(value.get('capabilities', []), '来源能力'),
             'timeout_seconds': timeout, 'max_output_tokens': budget, 'context_chars': context_chars, 'retry_count': retry_count,
             'retry_interval_seconds': retry_interval, 'options': options,
             'context_window_tokens': context_window_tokens, 'model_overrides': model_overrides,
+            **({'harness': harness} if harness else {}),
             **({'quota_estimate': quota_estimate} if quota_estimate else {}),
             **({'cli_api_protocol': cli_api_protocol, 'api_source_id': api_source_id} if protocol in CLI_API_PROTOCOLS else {})}
 
-def _normalize_quota_estimate(value):
-    """Optional monthly grant used for a local balance estimate; None/0 disables it."""
+def _normalize_quota_estimate(value, *, strict=True):
+    """Optional local grant used for a balance estimate; None/0 disables it.
+
+    Two exclusive forms: a repeating monthly grant (``monthly_usd`` +
+    ``reset_day``) and a one-time credit such as a welcome voucher
+    (``grant_usd`` + ``grant_date``). Both only subtract the spend this
+    workbench recorded for the source; other apps and the web console are not
+    included.
+    """
     if value is None or value == {}: return None
-    if not isinstance(value, dict) or set(value) - {'monthly_usd', 'reset_day'}: raise ValueError('额度估算设置无效。')
+    if not isinstance(value, dict):
+        raise ValueError('额度估算设置无效。')
+    if strict and (set(value) - {'monthly_usd', 'reset_day', 'grant_usd', 'grant_date'}):
+        raise ValueError('额度估算设置无效。')
     amount, day = value.get('monthly_usd', 0), value.get('reset_day', 1)
+    grant, since = value.get('grant_usd', 0), value.get('grant_date', '')
     if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not 0 <= amount <= 100000: raise ValueError('每月额度须为 0 到 100000 美元。')
+    if isinstance(grant, bool) or not isinstance(grant, (int, float)) or not 0 <= grant <= 100000: raise ValueError('一次性额度须为 0 到 100000 美元。')
+    if amount > 0 and grant > 0: raise ValueError('额度估算只能选每月或一次性其中一种。')
     if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 28: raise ValueError('额度刷新日须为 1 到 28 的整数。')
+    if grant > 0:
+        if not isinstance(since, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', since):
+            raise ValueError('一次性额度的起始日期须为 YYYY-MM-DD。')
+        try:
+            from datetime import date
+            date.fromisoformat(since)
+        except ValueError:
+            raise ValueError('一次性额度的起始日期无效。') from None
+        return {'grant_usd': float(grant), 'grant_date': since}
     return {'monthly_usd': float(amount), 'reset_day': day} if amount > 0 else None
 
 def _read():
@@ -405,7 +672,7 @@ def _read():
     try:
         value = json.loads(path.read_text(encoding='utf-8-sig'))
         if not isinstance(value, dict) or value.get('schema_version') != 1 or not isinstance(value.get('providers'), list): raise ValueError()
-        items = [normalize(item) for item in value['providers']]
+        items = [normalize(item, strict_optional=False) for item in value['providers']]
         if len({item['id'] for item in items}) != len(items): raise ValueError()
         return items
     except (OSError, ValueError, TypeError): raise ValueError('来源配置文件无效，原文件未修改。') from None
@@ -436,10 +703,10 @@ def _dpapi(raw, encrypt=False):
             ctypes.memset(outgoing.pbData, 0, outgoing.cbData)
             kernel.LocalFree(outgoing.pbData)
 
-CLI_PROTOCOLS = {'cli_agy', 'cli_claude', 'cli_codex', 'cli_dsh', 'cli_kimi'}
+CLI_PROTOCOLS = {'cli_agy', 'cli_claude', 'cli_codex', 'cli_dsh', 'cli_kimi', 'cli_qoder'}
 # CLI agent + a stored workbench API source; the key only reaches a local gateway.
 CLI_API_PROTOCOLS = {'cli_claude', 'cli_codex', 'cli_dsh', 'cli_kimi'}
-BUILTIN_PROVIDER_IDS = {'agy_cli', 'claude_cli', 'codex_cli', 'kimi_cli'}
+BUILTIN_PROVIDER_IDS = {'agy_cli', 'claude_cli', 'codex_cli', 'kimi_cli', 'qoder_cli'}
 
 
 def is_cli(item):
@@ -574,8 +841,8 @@ def providers():
         builtin = _builtin_cli(identity)
         if builtin is not None and all(row['id'] != builtin['id'] for row in rows):
             rows.append({**builtin, 'configured': True, 'has_key': False})
-    for row in rows: row['kind'] = source_kind(row)
-    return rows
+    import source_health
+    return _picker_sources(rows, source_health.summary(_DATA)['providers'])
 
 def get_key(identity, expected=None):
     """Bind credential selection to the exact endpoint/auth snapshot used by a request."""
@@ -680,7 +947,9 @@ def _group_models(item):
         if not isinstance(row.get('supported_endpoint_types'), list):
             raise MicuError('models_format', '4Router 未列出分组模型的端点，已保留原目录。')
         if 'anthropic' in row['supported_endpoint_types']: ids.append(row.get('model_name'))
-    if not ids: raise MicuError('models_format', '4Router 没有列出该分组的 Anthropic 模型，已保留原目录。')
+    if not ids:
+        _record_directory_state(item, False)
+        raise MicuError('models_empty', '4Router 没有列出该分组的 Anthropic 模型，已保留原目录。')
     return ids
 
 
@@ -713,15 +982,28 @@ def _api_model_ids(item):
 
 
 def models(identity, refresh=False):
+    return model_catalogs(identity, refresh)['models']
+
+
+def model_catalogs(identity, refresh=False):
     item = get_provider(identity)
     if not isinstance(refresh, bool): raise ValueError('refresh 必须是布尔值。')
+    catalog = _model_catalog(item, refresh)
+    owner = item.get('api_source_id') or identity
+    shared = {source['id']: picker_catalog(source, catalog) for source in providers()
+              if (source.get('api_source_id') or source['id']) == owner}
+    return {'models': shared.get(identity, []), 'source_catalogs': shared}
+
+
+def _model_catalog(item, refresh):
+    identity = item['id']
     if item.get('builtin'):
         import cli_registry
         return _classify_catalog([model_metadata(row) for row in cli_registry.module(item).list_models(refresh=refresh)])
     if not refresh: return copy.deepcopy(item['models'])
     owner = item.get('api_source_id')
     if owner:
-        models(owner, refresh=True)
+        _model_catalog(get_provider(owner), refresh=True)
         current = get_provider(identity)
         if current.get('api_source_id') != owner: raise MicuError('config_changed', 'CLI 引用的 API 来源已更改，请重新刷新。')
         return current['models']
@@ -732,6 +1014,13 @@ def models(identity, refresh=False):
         ids = _group_models(item)
     else:
         ids = _api_model_ids(item)
+        if not ids:
+            _record_directory_state(item, False)
+        if not ids and item['models']:
+            # A relay group with no usable channel lists nothing (seen with 4Router
+            # ClaudeExtern answering 503 unsupported_model). Never let that erase the
+            # configured catalog, the default model or the user's selections.
+            raise MicuError('models_empty', '上游返回的模型目录为空（分组暂无可用模型或渠道故障），已保留原目录。')
     existing, catalog = {row['id']: row for row in item['models']}, {}
     for mid in ids:
         if not isinstance(mid, str): raise MicuError('models_format', '目录缺少模型 ID，已保留原目录。')
@@ -740,6 +1029,8 @@ def models(identity, refresh=False):
     result = _classify_catalog(list(catalog.values()))
     with _LOCK:
         if get_provider(identity) != item: raise MicuError('config_changed', '目录刷新期间来源配置已更改；已保留新配置，请重新刷新。')
+        if ids:
+            _record_directory_state(item, True)
         # Only replace the owning catalog. Preserve unrelated raw records, user
         # settings, historical defaults and encrypted credentials byte-for-byte.
         path = _DATA / 'providers.json'

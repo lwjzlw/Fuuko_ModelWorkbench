@@ -44,14 +44,16 @@ def launch_spec(stack, item, model, data, workspace, identity, effort=''):
             request = {'data_dir': str(data), 'workspace': workspace, 'mode': 'full'}
             extra = {'dsh_search': web.search_handler(request), 'dsh_fetch': web.fetch_handler(request)}
         gateway = stack.enter_context(Gateway(item['base_url'], common.source_key(item), auth=item.get('auth'),
-                                              headers=item.get('headers'), user_agent=item.get('user_agent'), **extra))
+                                              headers=item.get('headers'), user_agent=item.get('user_agent'),
+                                              service_tier=common.service_tier_resolver(item), **extra))
     if kind == 'agy':
+        model = adapter.resolve_model(model, effort)
         env = os.environ.copy()
         command += ['--model', model, '--mode', adapter.agy_mode('full', options)]
         command += adapter.option_flags({**options, 'print_timeout': 0}, 'full', model)
     elif kind == 'codex':
         env = adapter.child_env(data, item, gateway)
-        command = adapter.build_command(command, item, options, 'full', gateway, interactive=True) + ['-m', model]
+        command = adapter.build_command(command, item, options, 'full', gateway, interactive=True, model=model) + ['-m', model]
         if options['effort']:
             command += ['-c', 'model_reasoning_effort=' + json.dumps(options['effort'])]
     elif kind == 'claude':
@@ -234,9 +236,12 @@ class Terminals:
         if not project or not Path(project['path']).is_dir():
             raise ValueError('请选择可用的项目目录。')
         effort = body.get('effort', '')
-        if effort:
+        if effort or cli_registry.kind(item) == 'agy':
             import reasoning_effort
-            reasoning_effort.check(app.effort_capability(item['id'], model), effort)
+            cap = app.effort_capability(item['id'], model)
+            reasoning_effort.check(cap, effort)
+            if not effort and cap.get('executor') == 'agy' and cap.get('mode') == 'level':
+                effort = cap['default']
         if cli_registry.kind(item) == 'dsh':
             from cli_dsh_web import WebSession
             term = WebSession()

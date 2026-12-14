@@ -18,7 +18,8 @@ function node(tag,cls='',text=''){return {tag,className:cls,textContent:String(t
 async function run(){
   const ids={modelDialog:{open:true},testExactModel:node('button','','测试'),exactModelSource:{value:'claude'},exactModelName:{value:' claude-opus-5-5 '}};
   const calls=[],toasts=[];let renders=0;let reply={result:{ok:true,latency_ms:1234,reply:'OK',returned_model:'claude-opus-5-5-x'}};
-  const env={$:id=>ids[id],el:node,toast:t=>toasts.push(t),renderModelCatalog:()=>{renders++;},
+  let healthRefreshes=0;
+  const env={state:{providers:[]},$:id=>ids[id],el:node,toast:t=>toasts.push(t),renderModelCatalog:()=>{renders++;},refreshSourceHealth:()=>{healthRefreshes++;},
     api:async(url,body)=>{calls.push({url,body});if(reply instanceof Error)throw reply;return reply;},
     guarded:async fn=>{try{return await fn();}catch(e){env.lastError=e;}},setTimeout:()=>0};
   const names=Object.keys(env);
@@ -34,6 +35,8 @@ async function run(){
   assert.strictEqual(ok.state,'ok');assert(ok.detail.includes('上游返回模型：claude-opus-5-5-x'));assert(ok.detail.includes('回复：OK'));
   c=api.modelTestControl(model);assert.strictEqual(c.textContent,'连通 1.2s');assert(c.className.includes('ok'));
   assert(renders>=2);assert(toasts.at(-1).includes('连通'));
+  // A finished test refreshes the source health marks shown in the open picker.
+  assert.strictEqual(healthRefreshes,1);
 
   // running state ignores repeat clicks
   api.modelTests.set('claude\nclaude-opus-5-5',{state:'running'});const before=calls.length;

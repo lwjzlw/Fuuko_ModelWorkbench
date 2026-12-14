@@ -7,7 +7,7 @@
   --run:#1f8a5b;--wait:#c27a0a;
   --run-soft:color-mix(in srgb,var(--run) 10%,var(--bg));--wait-soft:color-mix(in srgb,var(--wait) 12%,var(--bg));
   --hover:color-mix(in srgb,var(--fg) 6%,var(--bg));--selected:color-mix(in srgb,var(--fg) 8.5%,var(--bg));
-  --text-2:color-mix(in srgb,var(--fg) 62%,var(--bg));--text-3:color-mix(in srgb,var(--fg) 48%,var(--bg));
+  --text-2:color-mix(in srgb,var(--fg) 62%,var(--bg));--text-3:color-mix(in srgb,var(--fg) 56%,var(--bg));
   --radius:8px;--sidebar-width:264px;
 }
 

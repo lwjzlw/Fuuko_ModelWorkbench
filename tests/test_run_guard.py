@@ -31,9 +31,9 @@ class StayAwakeTests(unittest.TestCase):
             def release(self): self.active = False; seen.append('release')
             def acquire(self): self.active = True; seen.append('acquire')
         class Inbox:
-            def wait(self):
+            def wait(self, call_id):
                 seen.append('wait:' + str(fake.active))
-                return {'id': 'a1', 'text': 'yes'}
+                return {'id': 'a1', 'kind': 'answer', 'question_id': call_id, 'text': 'yes'}
         fake = Fake()
         with mock.patch.object(worker, 'STAY_AWAKE', fake), mock.patch.object(worker, 'emit'):
             result = worker.ask_user(Inbox(), 'call-1', {'question': 'ok?'})
@@ -94,13 +94,13 @@ class ToolGuardTests(unittest.TestCase):
 
     def test_python_writes_report_syntax(self):
         good = self.tools.write_file('ok.py', 'x = 1\n')
-        self.assertEqual(good['syntax_check'], 'ok')
+        self.assertEqual(good['syntax_check']['ok'], True)
         bad = self.tools.write_file('bad.py', 'def f(:\n    pass\n')
-        self.assertEqual(bad['syntax_check'], 'failed')
+        self.assertEqual(bad['syntax_check']['ok'], False)
         self.assertIn('第 1 行', bad['warning'])
         self.assertTrue((self.project / 'bad.py').exists())  # reported, not blocked
         fixed = self.tools.edit_file('bad.py', 'def f(:', 'def f():')
-        self.assertEqual(fixed['syntax_check'], 'ok')
+        self.assertEqual(fixed['syntax_check']['ok'], True)
         self.assertNotIn('syntax_check', self.tools.write_file('notes.txt', 'def f(:'))
 
 

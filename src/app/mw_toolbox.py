@@ -13,7 +13,7 @@ MAX_INPUT = 200_000  # up to four UTF-8 bytes per Workbench argument character
 
 
 def context_value(request, options=None):
-    scope = {k: request[k] for k in ('mode', 'workspace', 'data_dir', 'project_id', 'delegation_depth', 'dev_copy')
+    scope = {k: request[k] for k in ('mode', 'workspace', 'workspace_mode', 'data_dir', 'project_id', 'delegation_depth', 'dev_copy', 'team_context', 'team_bridge')
              if k in request}
     scope.setdefault('mode', 'full')
     if scope['mode'] == 'full' and options and (options.get('full_mode') == 'plan' or options.get('sandbox') == 'read-only'):

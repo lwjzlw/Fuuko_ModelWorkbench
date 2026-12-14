@@ -63,6 +63,21 @@ elif prompt == '测试请求时间线':
     clean = store.save_request_event(request['assistant_message_id'], event)
     emit(type='request', event=clean)
     emit(type='result', text='请求时间线测试完成。', usage={})
+elif prompt == '测试来源异常':
+    # Source health (tests/source_health_browser.test.cjs): one upstream 503 the
+    # way worker.py reports it — a request error event, then a model-stage error.
+    from datetime import datetime, timezone
+    store = Store(request['data_dir'])
+    event = dict(seq=1, step=1, request_seq=1, attempt=1, stage='start',
+                 timestamp=datetime.now(timezone.utc).isoformat(), elapsed_ms=0)
+    emit(type='request', event=store.save_request_event(request['assistant_message_id'], event))
+    event.update(seq=2, stage='error', elapsed_ms=900, http_status=503, error_code='http_error',
+                 diagnostics={'reason': 'unsupported_model', 'phase': 'http_error_body'},
+                 timestamp=datetime.now(timezone.utc).isoformat())
+    emit(type='request', event=store.save_request_event(request['assistant_message_id'], event))
+    emit(type='error', code='http_error:503', stage='model', http_status=503,
+         text='HTTP 503：来源返回 HTTP 错误；未自动重试。 原因类别：unsupported_model。')
+    sys.exit(1)
 elif prompt == '测试停止':
     time.sleep(30)
 elif prompt == '测试过程':

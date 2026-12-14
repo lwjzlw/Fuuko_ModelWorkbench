@@ -18,7 +18,7 @@ server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://fixture');if(!url.pathname.startsWith('/mw/'))return json(res,404,{error:'not found'});
   const route=url.pathname.slice(4);
   if(!route.startsWith('api/')){
-   const filename=route||'index.html';if(!['index.html','app.js','style.css','sw.js','icon.svg','manifest.webmanifest','markdown.js','markdown.css','vendor/katex/katex.min.js','vendor/katex/katex.min.css'].includes(filename)&&!/^vendor\/katex\/fonts\/KaTeX_[A-Za-z0-9_-]+\.woff2$/.test(filename))return json(res,404,{});
+   const filename=route||'index.html';if(!['index.html','app.js','cli-receipts.js','style.css','sw.js','icon.svg','manifest.webmanifest','markdown.js','markdown.css','vendor/katex/katex.min.js','vendor/katex/katex.min.css'].includes(filename)&&!/^vendor\/katex\/fonts\/KaTeX_[A-Za-z0-9_-]+\.woff2$/.test(filename))return json(res,404,{});
    if(!fs.existsSync(path.join(web,filename)))return json(res,404,{});
    res.writeHead(200,{...headers,'Content-Type':filename.endsWith('.js')?'text/javascript':filename.endsWith('.css')?'text/css':filename.endsWith('.svg')?'image/svg+xml':filename.endsWith('.woff2')?'font/woff2':filename.endsWith('.webmanifest')?'application/manifest+json':'text/html'});return res.end(fs.readFileSync(path.join(web,filename)));
   }

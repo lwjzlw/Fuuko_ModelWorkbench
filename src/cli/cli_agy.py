@@ -36,7 +36,7 @@ FORBIDDEN_FLAGS = ('--dangerously-skip-permissions',)
 MODELS_TTL = 1800
 MODELS_FAILURE_TTL = 60
 MODELS_TIMEOUT = 30
-MAX_LINE = 4 * 1024 * 1024
+MAX_STDERR_DIAGNOSTIC_BYTES = 4 * 1024 * 1024
 WINDOWS_COMMAND_LIMIT = 32767  # UTF-16 code units, including the terminating NUL.
 ARG_LIMIT, ERROR_LIMIT, STDERR_TAIL = 300, 600, 400
 TIMEOUT_EXIT_GRACE = 5  # Let agy publish its own partial result before host enforcement.
@@ -316,6 +316,26 @@ def model_selects_effort(model):
                  any(row['id'] == model for row in cached_models())))
 
 
+def resolve_model(model, effort='', *, models=None):
+    """Translate a picker selection to a listed CLI ID; legacy IDs retain their encoded level."""
+    import reasoning_effort
+    if not model.startswith(('gemini-', 'claude-')):
+        return model
+    family = reasoning_effort.agy_model_family(model)
+    if family != model and effort in ('', 'model', model.rpartition('-')[2]):
+        return model
+    rows = list_models() if models is None else models
+    variants, default = reasoning_effort.agy_selection({'protocol': PROTOCOL}, model, rows)
+    if not variants:
+        if effort not in ('', 'model'):
+            raise ValueError('本机 agy 目录没有为所选模型声明该推理档位。')
+        return model
+    level = default if effort in ('', 'model') else effort
+    if level not in variants:
+        raise ValueError('所选推理档位不在本机 agy 目录中，请刷新模型列表。')
+    return variants[level]
+
+
 def option_flags(options, mode, model=''):
     """CLI flags for the saved options (excluding --mode, which build_command sets)."""
     options = options or {}
@@ -397,8 +417,10 @@ def load_conversation(data_dir, chat_id, *, model=None):
     try:
         value = json.loads(path.read_text(encoding='utf-8'))
         identity = value.get('conversation_id') if isinstance(value, dict) else None
-        if isinstance(value, dict) and model is not None and value.get('model') and value['model'] != model:
-            return None
+        if isinstance(value, dict) and model is not None and value.get('model'):
+            from reasoning_effort import agy_model_family
+            if agy_model_family(value['model']) != agy_model_family(model):
+                return None
     except (OSError, ValueError):
         return None
     return identity if isinstance(identity, str) and _CONVERSATION_ID.fullmatch(identity) else None
@@ -519,6 +541,47 @@ def import_note(item):
 def _clip(value, limit):
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     return text if len(text) <= limit else text[:limit] + '…（已截断）'
+
+
+def tool_preview(value, limit=12000):
+    """Bound structured native receipts without losing the command/path in a long tool call."""
+    remaining, nodes = limit, 180
+
+    def visit(item, depth):
+        nonlocal remaining, nodes
+        nodes -= 1
+        if depth >= 8 or remaining <= 0 or nodes < 0:
+            return '…'
+        if isinstance(item, dict):
+            public = {}
+            for key, child in item.items():
+                if remaining <= 0 or nodes <= 0:
+                    public['…'] = '已截断'
+                    break
+                key = str(key)[:120]
+                remaining -= len(key)
+                if key.lower() in {'api_key', 'apikey', 'access_token', 'refresh_token', 'authorization', 'password', 'secret'}:
+                    public[key] = '***'
+                elif key in {'data', 'blob'} and item.get('type') in ('image','audio','resource'):
+                    public[key] = '（二进制内容）'
+                else:
+                    public[key] = visit(child, depth + 1)
+            return public
+        if isinstance(item, list):
+            public = []
+            for child in item:
+                if remaining <= 0 or nodes <= 0:
+                    public.append('…')
+                    break
+                public.append(visit(child, depth + 1))
+            return public
+        if not isinstance(item, str):
+            return item
+        text = _redact_lines(item, min(4000, remaining))
+        remaining -= len(text)
+        return text
+
+    return visit(value, 0)
 
 
 def prompt_from(request, name='agy'):
@@ -667,10 +730,17 @@ class _Mapper:
                 self._usage(step.get('usage'))
         elif kind in ('tool', 'subagent'):
             info = step.get('tool_info') if isinstance(step.get('tool_info'), dict) else {}
-            name = str(step.get('tool_name') or info.get('name') or kind)[:80]
             index = step.get('step_index')
             call_id = 'agy-' + (str(index) if type(index) is int else uuid.uuid4().hex[:8])
-            arguments = {'source': 'agy', 'parameters': _clip(info.get('parameters', {}), ARG_LIMIT)}
+            previous = self.tools.get(call_id, {})
+            name = str(step.get('tool_name') or info.get('name') or previous.get('tool') or kind)[:180]
+            arguments = {'source':'agy','tool':name,'input':previous.get('input', {})}
+            if info.get('parameters') is not None:
+                raw = info['parameters']
+                if isinstance(raw, str):
+                    try: raw = json.loads(raw)
+                    except ValueError: pass
+                arguments['input'] = tool_preview(raw)
             children = []
             subagent_info = step.get('subagent_info')
             if kind == 'subagent' and isinstance(subagent_info, dict):
@@ -684,14 +754,15 @@ class _Mapper:
                             child['agent_label'] = redact(entry.get('role') or entry['type_name'], 120)
                         children.append(child)
             if state == 'ERROR':
-                error = info.get('error') if isinstance(info.get('error'), dict) else {}
+                cause = info.get('error') or step.get('error') or step.get('error_info') or info.get('output')
+                error = cause if isinstance(cause, dict) else {'message': cause}
                 status = 'error'
                 result = {'ok': False, 'error': {'code': redact(error.get('type') or 'agy_tool_error', 64),
                                                  'message': redact(error.get('message') or 'agy 工具失败。')}}
             elif state == 'DONE':
                 receipt = {'source': 'agy', 'state': state}
-                if isinstance(info.get('output'), str):
-                    receipt['output'] = _clip(_SECRET.sub(lambda m: (m.group(1) or '') + '***', info['output']), 4000)
+                if info.get('output') is not None:
+                    receipt['output'] = tool_preview(info['output'])
                 if children:
                     receipt['subagents'] = children
                 status, result = 'complete', {'ok': True, 'result': receipt}
@@ -704,7 +775,7 @@ class _Mapper:
                     event['target_agent_label'] = children[0]['agent_label']
             if result is not None:
                 event['result'] = result
-            self.tools[call_id] = status
+            self.tools[call_id] = arguments
             self.emit('tool', **event)
 
 
@@ -762,7 +833,7 @@ def _execute(command, cwd, mapper, stdin_text=None, timeout_seconds=0):
         if AUTO_MODE_WARNING.encode() in raw and not mapper.mode_fallback:
             mapper.mode_fallback = True
             mapper.emit('status', text='当前账号不支持 agy auto 模式；agy 已将本轮回退为 default 模式。这是模式提示，不表示任务失败。')
-        if len(raw) <= MAX_LINE:
+        if len(raw) <= MAX_STDERR_DIAGNOSTIC_BYTES:
             error = _structured_stderr_error(raw.decode('utf-8', 'replace'))
             if error:
                 mapper.stderr_error = error
@@ -787,6 +858,8 @@ def _execute(command, cwd, mapper, stdin_text=None, timeout_seconds=0):
             timed_out.set()
             mapper.emit('status', text='agy 已超过设置的单轮时间上限且未退出，正在结束本轮进程树；已产生的文件需核对。')
             try:
+                from ai_platform_bridge import load_platform
+                load_platform()
                 from ai_platform.tools.process import kill_tree
                 kill_tree(process.pid)
                 if process.poll() is None:
@@ -809,11 +882,9 @@ def _execute(command, cwd, mapper, stdin_text=None, timeout_seconds=0):
         writer = threading.Thread(target=write_prompt, daemon=True)
         writer.start()
     try:
-        for raw in iter(process.stdout.readline, b''):
-            if len(raw) > MAX_LINE:
-                mapper.bad_lines += 1
-                continue
+        for raw in process.stdout:
             mapper.feed(raw.decode('utf-8', 'replace'))
+            del raw
         code = process.wait()
     except BaseException:
         try:
@@ -908,7 +979,8 @@ def run(request, emit, rules='', linked=None, inbox=None, awake=None):
     if images and request.get('cli_command'):
         emit('error', code='cli_agy_image_transport', stage='input', text='当前 agy 原生命令通过 print 传输，尚未实现随命令附带图片；本次未发送，未省略图片。普通聊天支持通过 ACP 发送原图。')
         return 1
-    if request.get('delegation_depth'):
+    import cli_registry
+    if cli_registry.unsupported_delegation(request):
         emit('error', code='cli_agy_delegation', stage='execution',
              text='子任务不使用 Antigravity CLI（agy）外壳模式；请在父任务里改用 API 来源委派。')
         return 1
@@ -923,7 +995,13 @@ def run(request, emit, rules='', linked=None, inbox=None, awake=None):
         return 1
     mode = request.get('mode', 'full')
     data_dir, chat_id = request['data_dir'], request.get('chat_id', '')
-    options = load_options(data_dir)
+    import reasoning_effort
+    try:
+        model = resolve_model(model, request.get('effort', ''))
+    except ValueError as error:
+        emit('error', code='cli_agy_model', stage='input', text=str(error))
+        return 1
+    options = reasoning_effort.cli_options(load_options(data_dir), request.get('effort', ''), 'agy')
     cwd = request['workspace']
     if not Path(cwd).is_dir():
         emit('error', code='cli_agy_workspace', stage='input', text='项目目录不存在，未调用 agy。')
@@ -967,7 +1045,7 @@ def run(request, emit, rules='', linked=None, inbox=None, awake=None):
     extras = [flag for flag in option_flags(options, mode, model) if flag.startswith('--')]
     if options.get('effort') and model_selects_effort(model):
         emit('status', text='所选 agy 模型 ' + model + ' 已确定具体变体，本轮不叠加全局 effort=' +
-             options['effort'] + '；如需调整强度，请选择对应模型变体。')
+             options['effort'] + '。')
     import cli_links
     import cli_rules
     preface = cli_rules.compose(LABEL, model, cwd, mode, rules, ask=cli_rules.ASK_NONE)
@@ -1091,6 +1169,7 @@ def probe(model, timeout=MODELS_TIMEOUT):
         return {'ok': False, 'error_type': 'AgyMissing', 'error': '未找到 agy。'}
     try:
         rows = list_models(refresh=True, timeout=timeout)
+        model = resolve_model(model, models=rows)
     except ValueError as error:
         return {'ok': False, 'error_type': 'AgyModels', 'error': str(error),
                 'latency_ms': int((time.monotonic() - started) * 1000)}

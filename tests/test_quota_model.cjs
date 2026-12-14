@@ -30,6 +30,19 @@ assert.equal(micu.checkedAt, '2026-11-16T12:05:00+08:00', 'latest check time win
 assert.equal(micu.readings[0].ratio, null, 'prepaid wallets carry no percentage'); assert.equal(micu.level, 'unknown'); assert.deepEqual(model.attention, []);
 checks.push('identical account-scope balances at one site merge; aliases fold; probe ids union');
 
+// One wallet shared by two group keys: the wallet has no account used/total, so
+// identical balances still merge into one row instead of two token rows.
+model = mwQuota.build({accounts: [
+  wallet('s1', 'Sub2API · ChatGPT-Pro', 'mdkj.lol', 90.792, {used: null, total: null}),
+  wallet('s2', 'Sub2API · Claude-Kiro', 'mdkj.lol', 90.792, {used: null, total: null}),
+]});
+assert.equal(model.groups.length, 1);
+assert.equal(model.groups[0].title, 'Sub2API');
+assert.equal(model.groups[0].readings.length, 1);
+assert.equal(model.groups[0].readings[0].accounts.length, 2);
+assert.deepEqual(model.groups[0].readings[0].names, ['ChatGPT-Pro', 'Claude-Kiro']);
+checks.push('one wallet shared by two keys merges on the identical account balance');
+
 // Different wallets, token-scope figures and estimates are never merged or summed.
 model = mwQuota.build({accounts: [
   wallet('x', '4Router · Max', '4router.net', 12), wallet('y', '4Router · Sale', 'api.4router.net', 34),

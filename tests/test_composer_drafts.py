@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
@@ -43,6 +44,18 @@ class DraftStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.save_draft(self.project['id'], self.chat['id'], '   '))
         self.assertEqual(self.store.drafts(), [])
 
+    def test_large_draft_and_many_long_file_references_roundtrip(self):
+        text = '完整草稿' * 50001 + 'EXACT_TAIL'
+        files = ['D:/synthetic/' + ('segment/' * 140) + str(index) + '.txt' for index in range(33)]
+        self.store.save_draft(self.project['id'], self.chat['id'], text, files)
+        reopened = Store(Path(self.tmp.name) / 'data')
+        row = reopened.drafts()[0]
+        self.assertEqual(row['text'], text)
+        self.assertEqual(row['files'], files)
+        for invalid in ([None], [''], ['bad\x00path']):
+            with self.subTest(files=invalid), self.assertRaises(ValueError):
+                self.store.save_draft(self.project['id'], self.chat['id'], 'draft', invalid)
+
     def test_attachment_must_belong_to_project_and_metadata_is_returned(self):
         import attachments
         mine = attachments.create(self.store, self.project['id'], 'a.png', PNG)
@@ -53,6 +66,36 @@ class DraftStoreTests(unittest.TestCase):
         row = self.store.drafts()[0]
         self.assertEqual([a['id'] for a in row['attachments']], [mine['id']])
         self.assertNotIn('path', row['attachments'][0])
+
+    def test_attachment_storage_draft_and_message_have_no_local_count_or_byte_caps(self):
+        identities = []
+        text = 'WHOLE_TEXT_' * 3000 + 'EXACT_TAIL'
+        for index, size in enumerate([10 * 1024 * 1024 + 1] * 2 + [0] * 7):
+            identity = uuid.uuid4().hex
+            folder = self.store.data_dir / 'attachments' / identity
+            folder.mkdir(parents=True)
+            path = folder / 'fixture.dat'
+            with path.open('wb') as stream:
+                stream.truncate(size)
+            self.store.save_attachment({'id': identity, 'project_id': self.project['id'],
+                'name': path.name, 'path': str(path), 'mime': 'application/octet-stream',
+                'kind': 'text', 'size': size, 'extracted_text': text if index == 0 else ''})
+            identities.append(identity)
+        self.store.save_draft(self.project['id'], self.chat['id'], '', [], identities)
+        self.assertEqual(len(self.store.drafts()[0]['attachments']), 9)
+        user = self.store.add_message(self.chat['id'], 'user', 'Read all saved attachments.')
+        self.assertEqual(len(self.store.attach_message(user['id'], identities)), 9)
+        self.assertEqual(self.store.get_attachment(identities[0])['extracted_text'], text)
+        self.assertEqual(self.store.get_attachment(identities[-1])['size'], 0)
+
+    def test_image_history_has_no_local_sixty_four_image_ceiling(self):
+        import attachments
+        picture = attachments.create(self.store, self.project['id'], 'a.png', PNG)
+        for _ in range(65):
+            user = self.store.add_message(self.chat['id'], 'user', 'Synthetic picture')
+            self.store.attach_message(user['id'], [picture['id']])
+        context = self.store.build_context(self.chat['id'], 'fixture', 'm', limit_tokens=2000000)
+        self.assertEqual(len(context['messages']), 65)
 
     def test_chat_must_belong_to_project(self):
         with self.assertRaises(ValueError):

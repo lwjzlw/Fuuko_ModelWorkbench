@@ -1,6 +1,6 @@
 # 外部 CLI 使用指南
 
-Model Workbench（MW）可以直接调度电脑里已安装的五类 AI 命令行工具：**Claude Code**、**Codex**、**Antigravity（agy）**、**Kimi Code** 和 **DSH**。由 CLI 负责工具执行和原生上下文，MW 提供统一的界面窗口、来源与模型管理、规则注入、会话记录以及工具/笔记扩展。
+Model Workbench（MW）可以直接调度电脑里已安装的六类 AI 命令行工具：**Claude Code**、**Codex**、**Antigravity（agy）**、**Kimi Code**、**Qoder CLI** 和 **DSH**。由 CLI 负责工具执行和原生上下文，MW 提供统一的界面窗口、来源与模型管理、规则注入、会话记录以及工具/笔记扩展。
 
 需要了解 `mw` 命令行本身（交互式对话、发送任务、调用工作台工具）请看 [`MW_CLI.md`](MW_CLI.md)。
 
@@ -20,6 +20,7 @@ Model Workbench（MW）可以直接调度电脑里已安装的五类 AI 命令�
 | **Codex** | `cli_codex` | 支持 | 仅 OpenAI Responses | 审批、提问、运行中即时调整（steer）、图片、续接 |
 | **Antigravity（agy）** | `cli_agy` | 支持 | 暂不支持外部 API | 默认 ACP 模式支持续接、图片、运行中补充（排队或立即发送 `Send now`）；若启用 `project` / `settings` / 禁用斜杠命令等 print 覆盖，则走无交互路径（不支持补充与图片） |
 | **Kimi Code** | `cli_kimi` | 支持 | Chat Completions、Responses、Anthropic | 审批、选择问题、计划审阅、图片、续接；运行中补充支持排队或「立即发送」（打断当前轮次、保留已完成步骤并马上送出补充） |
+| **Qoder CLI（国内版）** | `cli_qoder` | 支持 | 使用本机登录 | ACP 审批、图片、排队补充、续接，模型列表从 CLI 会话获取 |
 | **DSH** | `cli_dsh` | 使用 API 接入 | Chat Completions、Responses、Anthropic | 支持续接；无头通道不提供审批回答、运行中补充或图片，需要交互或查历史工作台时可从设置打开 DSH 原生界面 |
 
 > 注：以上是 MW 聊天适配层的能力范围。多模态图片同时取决于所选模型本身是否支持；本机检测到可执行文件不代表已完成登录，需先在对应 CLI 自己的终端完成一次登录。

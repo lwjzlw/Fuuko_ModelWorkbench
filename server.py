@@ -26,7 +26,7 @@ import foreground
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.6.49'
+VERSION = '0.6.63'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
@@ -77,6 +77,14 @@ class DevCopyUnavailable(Exception):
     """No isolated copy could be created; the run must not start in the shared tree."""
 
 
+class ReferenceChoices(ValueError):
+    """Several local references need an explicit selection before opening."""
+    def __init__(self, paths, *, incomplete=False):
+        self.paths = paths
+        self.incomplete = incomplete
+        super().__init__('找到多个匹配位置，请选择要查看的文件或目录。')
+
+
 class _TimedLock:
     """Context wrapper: acquire with a deadline, raise TimeoutError otherwise."""
     def __init__(self, lock, timeout, cancelled=None):
@@ -114,7 +122,8 @@ def followup_arguments(item):
 class RunOutcome:
     """What one worker reported, filled in while its journal is read and used when the run is settled."""
     __slots__ = ('final', 'error', 'termination_code', 'native_state', 'usage_records',
-                 'auxiliary_usage_records', 'usage_steps', 'compaction_usage_steps')
+                 'auxiliary_usage_records', 'usage_steps', 'compaction_usage_steps',
+                 'request_events', 'error_stage', 'error_code', 'error_http_status')
 
     def __init__(self):
         self.final = None
@@ -125,9 +134,18 @@ class RunOutcome:
         self.auxiliary_usage_records = []
         self.usage_steps = set()
         self.compaction_usage_steps = set()
+        # Source health (2026-12-06): terminal request outcomes and the worker's
+        # own error classification; content-free, used once when the run settles.
+        self.request_events = []
+        self.error_stage = ''
+        self.error_code = ''
+        self.error_http_status = None
 
 
-class Workbench:
+from team_runtime import TeamRuntimeMixin
+
+
+class Workbench(TeamRuntimeMixin):
     RESULT_EXIT_GRACE = 30.0  # seconds a worker may keep running after its final answer
 
     def __init__(self, data_dir, *, worker=None):
@@ -154,7 +172,6 @@ class Workbench:
         self.lock = threading.RLock()
         self._open_lock = threading.Lock()
         self._open_recent = {}
-        self._open_burst = []
         self._picker_lock = threading.Lock()
         self.allowed_files = set()
         self.last_seen = time.monotonic()
@@ -177,14 +194,15 @@ class Workbench:
         from run_slots import RunSlots
         self.slots = RunSlots(self.lock, self._executing_count, self._resident_count,
                               exec_limit=EXEC_SLOTS, resident_limit=RESIDENT_RUNS)
+        self.init_project_teams()
 
     def _executing_count(self):
         # A parent blocked on delegate_task holds no execution slot.
-        return (sum(r['status'] == 'running' and not r.get('waiting_calls') for r in self.runs.values())
+        return (sum(r['status'] == 'running' and not r.get('waiting_calls') and not r.get('team_id') for r in self.runs.values())
                 + self.handoffs.active_count())
 
     def _resident_count(self):
-        return sum(r['status'] == 'running' for r in self.runs.values()) + self.handoffs.active_count()
+        return sum(r['status'] == 'running' and not r.get('team_id') for r in self.runs.values()) + self.handoffs.active_count()
 
     def _child_wait_begin(self, run, call_id):
         with self.lock:
@@ -737,19 +755,22 @@ class Workbench:
             default = reasoning_effort.source_default(item, model)
         elif executor == 'agy':
             import cli_agy
-            models = [row['id'] for row in cli_agy.cached_models() if isinstance(row, dict) and row.get('id')]
+            models = item.get('models')
             if not models:
-                # A fresh backend has no in-memory agy catalog yet; use the same listing as the model picker.
                 try:
-                    models = [row.get('id') for row in registry.models(provider) if isinstance(row, dict)]
+                    models = registry.models(provider)
                 except Exception:
-                    models = [m.get('id') if isinstance(m, dict) else m for m in item.get('models') or []]
+                    models = []
+            if reasoning_effort.agy_model_family(model) != model and not reasoning_effort.agy_selection(item, model, models)[0]:
+                # Exact IDs saved before picker filtering still support native session continuation.
+                models = cli_agy.cached_models()
         elif registry.is_cli(item):
             import cli_registry
             adapter = cli_registry.module(item)
             value = adapter.load_options(self.data_dir).get('effort', '')
             default = 'none' if value == 'off' else value if value in reasoning_effort.LEVELS else ''
-            if executor in ('claude', 'codex') and (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url'):
+            if (executor == 'qoder' or executor in ('claude', 'codex')
+                    and (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')):
                 models = adapter.list_models()
                 row = next((r for r in models if r.get('id') == model), {})
                 default = default or row.get('default_reasoning_effort', '')
@@ -847,9 +868,15 @@ class Workbench:
                 'omitted_messages': context.get('omitted_uncovered_messages', context['omitted_messages'])}
 
     def send(self, body):
+        team_settings = None
+        if body.get('mode') == 'team':
+            body, team_settings = self.prepare_team_request(body)
         provider, model = body.get('provider'), body.get('model')
         self.provider(provider, model)
         mode = body.get('mode', 'full')
+        team_mode = mode == 'team'
+        if team_mode:
+            mode = 'full'
         elevated = body.get('mode') == 'elevated'
         if mode in ('write', 'shell', 'elevated'):
             mode = 'full'
@@ -868,8 +895,8 @@ class Workbench:
         ids = body.get('attachment_ids', [])
         if not isinstance(text, str) or len(text) > 50000:
             raise ValueError('消息须少于 50000 个字符。')
-        if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
-            raise ValueError('附件列表无效；每条消息最多 8 个附件。')
+        if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError('附件列表无效。')
         if not text.strip() and not ids:
             raise ValueError('请填写消息或添加附件。')
         if not text.strip():
@@ -888,6 +915,16 @@ class Workbench:
         if project is None:
             raise ValueError('项目不存在。')
         is_cli = self._is_cli_source(provider)
+        native_policy = None
+        if not team_mode and not is_cli:
+            # Resolve the actual selection once, before reserving the turn.
+            # The same local policy is used for preflight and worker execution.
+            import providers
+            try:
+                source = providers.get_provider(provider)
+            except (ValueError, KeyError, OSError):
+                source = {}
+            native_policy = providers.native_harness_for(source, model)
         note, cli_text = None, text.strip()
         if cli_command and cli_command['name'] == 'mw-use':
             from cli_context import selected_note
@@ -897,18 +934,17 @@ class Workbench:
         records = [self.store.get_attachment(identity) for identity in ids]
         if any(item['project_id'] != project['id'] for item in records):
             raise ValueError('附件不属于当前项目，请重新添加。')
-        if sum(item['size'] for item in records) > attachments.MAX_TOTAL:
-            raise ValueError('每条消息的附件总量最多 20 MiB。')
         for item in records:
             attachments.checked_path(self.store, item)
         if any(item['kind'] == 'image' for item in records):
             import providers
             metadata = providers.model_metadata(model)
-            if 'text_only' in metadata['capabilities']:
+            if not team_mode and 'text_only' in metadata['capabilities']:
                 raise ValueError('所选模型不支持图片，请选择支持图片输入的模型。')
         if mode != 'chat' and not Path(project['path']).is_dir():
             raise ValueError('项目目录已不存在，请先检查目录。')
-        effort_cap = self.effort_capability(provider, model)
+        # Reuse only the final coordinator's capability from this send, never across turns.
+        effort_cap = (team_settings or {}).pop('_coordinator_capability', None) or self.effort_capability(provider, model)
         if effort_given:
             reasoning_effort.check(effort_cap, effort)
         else:
@@ -924,14 +960,18 @@ class Workbench:
                 raise ValueError('当前对话正在整理接续包，请等待完成或在接续面板停止。')
             if any(r['chat_id'] == chat['id'] and r['status'] == 'running' for r in self.runs.values()):
                 raise ValueError('当前对话正在生成，请先停止或等待完成。')
-            if not self.slots.can_send():
+            if not team_mode and not self.slots.can_send():
                 raise ValueError('最多同时运行 '+str(EXEC_SLOTS)+' 个任务（等待子任务的父任务不占名额），请等一个任务完成。')
-            self.store.update_chat(chat['id'], provider=provider, model=model, **({'effort': effort} if effort_given else {}))
+            if (team_mode and body.get('team_config') == {'mode': 'chat'}
+                    and self.team_selection(chat['id']) != team_settings['team_config']):
+                raise ValueError('本聊天配置已变化，请重新读取后再发送。')
+            self.store.update_chat(chat['id'], provider=provider, model=model, **({'effort': effort} if effort_given and not team_mode else {}))
             # Acceptance boundary: the human message and first-session metadata
             # commit atomically. Later attachment/context/launch failure retains
             # this accepted message (marked error), not a fake successful run.
             user = self.store.add_message(chat['id'], 'user', text.strip(), provider=provider, model=model,
                                           accept_lifecycle=True)
+            self._save_team_selection(chat['id'], team_settings.get('team_config', {'mode': 'auto'}) if team_mode else None)
             try:
                 if ids:
                     self.store.attach_message(user['id'], ids)
@@ -945,7 +985,10 @@ class Workbench:
                     import transport
                     source = next((p for p in transport.providers() if p['id'] == provider), {})
                     metadata = next((m for m in source.get('models', []) if m['id'] == model), None)
-                    transport.validate_media_input(context['messages'], model, metadata)
+                    if team_mode:
+                        transport.validate_media_input(context['messages'], model, metadata, allow_unverified=True)
+                    else:
+                        transport.validate_media_input(context['messages'], model, metadata)
             except Exception:
                 self.store.update_message(user['id'], status='error')
                 raise
@@ -964,6 +1007,12 @@ class Workbench:
                        'chat_id': chat['id'], 'project_id': project['id'],
                        'source_message_id':user['id'],'assistant_message_id':assistant['id']}
             request['source_fingerprint'] = source_fingerprint
+            if native_policy:
+                request['native_harness'] = native_policy
+            if (not effort and effort_cap.get('executor') == 'agy' and effort_cap.get('mode') == 'level'
+                    and reasoning_effort.agy_model_family(model) == model):
+                # ACP can order its rows differently. Bind the picker's advertised default for this turn.
+                request['effort'] = effort_cap['default']
             if effort:
                 request['effort'] = effort
                 self.emit(run, {'type': 'status', 'text': '本轮推理强度：' + reasoning_effort.label(effort)
@@ -971,21 +1020,47 @@ class Workbench:
             if cli_command is not None:
                 request['cli_command'] = cli_command
             if mode == 'full':
+                # Ordinary chats share the selected project. Copying its entire
+                # tree is not a prerequisite for concurrent work (2026-12-01).
+                # Child copies keep their separate review/merge contract.
+                request['workspace_mode'] = 'shared'
+                request['workspace_context'] = (
+                    '本轮直接在原项目目录工作，修改即时落盘；没有为本轮创建开发副本，也不等待结束后汇入。'
+                    '同项目可能有其他会话同时工作，按任务划分文件范围，写前重读并保留他人修改。'
+                    '只备份实际需要修改的文件，不因并行而复制整个项目。'
+                    '同一文件或共享构建输出、测试数据库、服务端口、Git索引及分支操作需要协调或串行；'
+                    '测试输出尽量使用各自独立目录，依赖变化后重新验证受影响的结果。'
+                    '命令、插件及外部编辑器的写入不受原生文件工具写锁统一保护，执行前确认影响范围。'
+                    '失败或取消不会自动撤销已落盘的修改；恢复时先核对当前版本，只撤销本轮改动。')
+                if not is_cli:
+                    request['workspace_context'] += (
+                        '原生 write_file/edit_file 在写锁内校验版本、备份被覆盖文件并写入：'
+                        '修改已有文件必须将 read_file 返回的 file_sha256 传为 expected_sha256；'
+                        '新建文件使用 write_file(create_only=true)，遇冲突重新读取再合并。')
+                request['turn_context'] = (request['turn_context'] + '\n' + request['workspace_context']).strip()
                 peers = [r for r in self.runs.values() if r is not run and r['status'] == 'running'
                          and r.get('mode') == 'full' and r.get('project_id') == project['id']
                          and not r.get('parent_run_id')]
                 if peers:
-                    # User decision 10-28: the second full chat works in a development
-                    # copy and merges back when it finishes (created in execute()).
-                    run['dev_copy_plan'] = {'source': project['path'], 'origins': [project['path']],
-                                            'shared_root': project['path'], 'target': project['path'],
-                                            'reason': 'same_project'}
-                    for peer in peers:
-                        self.emit(peer, {'type': 'status', 'text': '提示：同一项目刚开始了另一个完全访问对话，它在开发副本里改，'
-                                         '结束后按文件汇入；两边都改的文件不会互相覆盖，后汇入的一方保留在副本里。'})
+                    for peer in [run, *peers]:
+                        self.emit(peer, {'type': 'status', 'text': '同一项目有多个完全访问对话在运行，直接使用项目目录；'
+                                         '请分开负责的文件，并协调同文件修改及共享命令输出。'})
             request['delegation_enabled'] = mode == 'full'
             request['delegation_depth'] = 0
             request['delegation_protocol_version'] = 2
+            if team_mode:
+                try:
+                    request['team_settings'] = team_settings
+                    self.bind_team_request(run, request, text.strip())
+                except Exception as error:
+                    run.update(status='error', final_content='项目组未能启动：' + str(error))
+                    self.store.update_message(assistant['id'], content=run['final_content'], status='error')
+                    if run.get('team_id'):
+                        try:
+                            self.team_budget.observe(run['team_id'], run['id'], status='error')
+                        except Exception:
+                            pass  # Preserve the original launch failure.
+                    raise
             request['interactive'] = True
             # Tells the Claude Code shell that this backend accepts answers/supplements for it. Without the
             # flag (an older backend still running) it must not raise question cards nobody can answer.
@@ -1055,6 +1130,9 @@ class Workbench:
                     if run.get('dev_copy_context'):
                         request['turn_context'] = (request.get('turn_context', '') + '\n' + run['dev_copy_context']).strip()
                         context['turn_context'] = request['turn_context']
+                    elif request.get('workspace_mode') == 'shared' and request.get('workspace_context'):
+                        request['turn_context'] = (request.get('turn_context', '') + '\n' + request['workspace_context']).strip()
+                        context['turn_context'] = request['turn_context']
                     self.emit(run, {'type': 'context', 'omitted_messages': context['omitted_messages'],
                         'handoff_id': context.get('handoff_id'),
                         'handoff_covered_messages': context.get('handoff_covered_messages', 0)})
@@ -1121,6 +1199,7 @@ class Workbench:
         worker over and the next backend adopts it (adopt_runs). Without a manifest the run
         still works; it just cannot be adopted after a restart."""
         import run_journal
+        request['native_input_boundary'] = True
         manifest_path, journal_path = run_journal.paths(self.data_dir, run['id'])
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
@@ -1189,8 +1268,6 @@ class Workbench:
 
     def _run_event(self, run, request, raw, outcome, replay=False):
         """Apply one journal line (a worker event) to the run; True when the line was an event."""
-        if len(raw) > 12 * 1024 * 1024:
-            raise ValueError('结果超过工作台限制。')
         raw = raw.decode('utf-8', errors='replace')
         try:
             event = json.loads(raw)
@@ -1199,6 +1276,11 @@ class Workbench:
         if not isinstance(event, dict):
             return False
         kind = event.get('type')
+        if kind in ('usage', 'compaction_usage', 'result'):
+            self.team_usage_event(run, request, event)
+        if kind == 'team_request':
+            self.handle_team_event(run, request, event, replay=replay)
+            return True
         if kind == 'delegation_request':
             if replay:
                 self._recover_delegation_reply(request, event)
@@ -1222,8 +1304,6 @@ class Workbench:
                 outcome.native_state = state
             # Protocol state is private to the backend: never put it in UI events.
             return True
-        if len(raw) > 4 * 1024 * 1024:
-            raise ValueError('结果超过工作台限制。')
         if kind in ('usage', 'compaction_usage'):
             from usage_stats import normalize_usage, summarize_usages
             auxiliary = kind == 'compaction_usage'
@@ -1271,6 +1351,9 @@ class Workbench:
                 event = clean_event(event.get('event'))
             except (ValueError, TypeError):
                 return True
+            if event['stage'] in ('complete', 'error'):
+                outcome.request_events.append(event)
+                del outcome.request_events[:-20]
             if not run['cancel']:
                 self.emit(run, {'type': 'request', 'event': event})
             return True
@@ -1283,9 +1366,9 @@ class Workbench:
             if not run['cancel']:
                 self.emit(run, {'type': 'activity', 'event': activity})
             return True
-        if kind not in ('text', 'result', 'error', 'tool', 'status', 'memory', 'input_ack'):
+        if kind not in ('text', 'result', 'error', 'tool', 'status', 'memory', 'input_ack', 'input_boundary', 'input_delivery'):
             return True
-        if run['cancel'] and kind != 'tool':
+        if run['cancel'] and kind not in ('tool', 'input_boundary'):
             return True
         if kind == 'result':
             run['steps'] = event.get('steps')
@@ -1308,6 +1391,10 @@ class Workbench:
             code = event.get('code')
             outcome.termination_code = (code if event.get('stage') == 'execution'
                 and code in ('step_limit', 'tree_budget', 'task_timeout') else '')
+            outcome.error_stage = str(event.get('stage') or '')[:40]
+            outcome.error_code = str(code or '')[:80]
+            status = event.get('http_status')
+            outcome.error_http_status = status if type(status) is int and 100 <= status <= 599 else None
         elif kind == 'tool':
             saved = {k: event[k] for k in ('name', 'arguments', 'result', 'status', 'call_id') if k in event}
             for field in ('parent_call_id', 'agent_id', 'agent_label', 'related_call_id', 'target_agent_id', 'target_agent_label'):
@@ -1326,13 +1413,45 @@ class Workbench:
                     run['waiting'] = event.get('call_id')
                 elif run['waiting'] and event.get('call_id') == run['waiting']:
                     run['waiting'] = None
+        elif kind == 'input_boundary':
+            identity = event.get('id')
+            if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{32}', identity):
+                raise ValueError('补充截止点标识无效。')
+            with self.lock:
+                folder = self.inbox_root / run['id'] / 'input-boundary'
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / (identity + '.json')
+                if target.exists():
+                    decision = json.loads(target.read_text(encoding='utf-8'))
+                else:
+                    cancelled = run.get('cancel') is True
+                    pending = any(not item['consumed'] for item in run.get('inputs', []))
+                    decision = {'continue': pending and event.get('has_budget') is True and not cancelled,
+                                'cancelled': cancelled}
+                    temporary = target.with_suffix('.tmp')
+                    temporary.write_text(json.dumps(decision), encoding='utf-8')
+                    os.replace(temporary, target)
+                if not decision['continue']:
+                    run['input_closed'] = True
+            return True
+        elif kind == 'input_delivery':
+            ids = set(event.get('ids') or [])
+            with self.lock:
+                for item in run['inputs']:
+                    if item['id'] in ids and not item['consumed']:
+                        item.update(state=event.get('state') if event.get('state') in ('request_pending', 'delivered') else 'delivered',
+                                    request_seq=event.get('request_seq'))
+            return True
         elif kind == 'input_ack':
             ids = set(event.get('ids') or [])
             receipts = []
             with self.lock:
+                acknowledged = []
                 for item in run['inputs']:
                     if item['id'] in ids:
+                        acknowledged.append(item)
                         item['consumed'] = True
+                        item['state'] = 'acknowledged'
                         if item.get('kind') == 'note':
                             identity = 'note-' + item['id']
                             if not any(t.get('call_id') == identity for t in run['tools']):
@@ -1342,6 +1461,8 @@ class Workbench:
                                                       'send_now': item.get('send_now', False)}}}
                                 run['tools'].append(receipt)
                                 receipts.append(receipt)
+            if request.get('team_context'):
+                self._team_acknowledged_inputs(run, request, acknowledged)
             for receipt in receipts:
                 self.emit(run, {'type': 'tool', **receipt})
         self.emit(run, event)
@@ -1420,6 +1541,11 @@ class Workbench:
             note = self._close_dev_copy(run, not run['cancel'] and not error and final is not None)
             if note:
                 run['text'] = (run['text'] + '\n\n' if run['text'] else '') + note
+        # Before the final status is published: observers that see a finished run
+        # (and may remove a data directory) must not race this file write. Later
+        # local persistence failures say nothing about the upstream source.
+        self._record_source_health(request, outcome,
+                                   'cancelled' if run['cancel'] else ('error' if error else 'complete'))
         with self.lock:
             status = 'cancelled' if run['cancel'] else ('error' if error else 'complete')
             content = run['text']
@@ -1463,6 +1589,9 @@ class Workbench:
             finally:
                 run['final_content'] = content
                 run['termination_code'] = termination_code if status == 'error' else ''
+                if request.get('team_context'):
+                    run.update(error_code=outcome.error_code, error_stage=outcome.error_stage,
+                               error_http_status=outcome.error_http_status)
                 run['status'] = status
             try:
                 self.long_memory.sync(run['chat_id'])
@@ -1473,9 +1602,50 @@ class Workbench:
         if run.get('journal'):
             import run_journal
             run_journal.discard(self.data_dir, run['id'])
+        self.team_after_settle(run, request)
         close = getattr(run.get('process'), 'close', None)
         if close is not None:
             close()
+
+    def _record_source_health(self, request, outcome, status):
+        """At most one health event per finished turn; never changes the reply or its status."""
+        try:
+            import providers, source_health
+            provider, model = request.get('provider'), request.get('model')
+            if not isinstance(provider, str) or not isinstance(model, str) or not provider or not model:
+                return
+            try:
+                cli = providers.is_cli(providers.get_provider(provider))
+            except ValueError:
+                return
+            event = source_health.event_from_run(status=status, requests=list(outcome.request_events),
+                error_code=outcome.error_code, error_stage=outcome.error_stage,
+                http_status=outcome.error_http_status, error_text=outcome.error or '', cli=cli)
+            if event is not None:
+                source_health.record(self.data_dir, provider, model, ok=event['ok'], origin='actual_use',
+                                     kind=event.get('kind', ''), http_status=event.get('http_status'),
+                                     error=event.get('error', ''))
+        except Exception:
+            pass
+
+    def record_probe_health(self, provider, model, result):
+        """A connection test outcome; unclassified failures (e.g. a rejected effort) are not marked."""
+        try:
+            import source_health
+            if not isinstance(result, dict):
+                return
+            if result.get('ok') is True:
+                source_health.record(self.data_dir, provider, model, ok=True, origin='probe')
+                return
+            text = str(result.get('error') or '')
+            found = re.search(r'\bHTTP (\d{3})\b', text)
+            status = int(found.group(1)) if found else None
+            kind = source_health.classify(http_status=status, text=text)
+            if kind:
+                source_health.record(self.data_dir, provider, model, ok=False, origin='probe', kind=kind,
+                                     http_status=status, error=text)
+        except Exception:
+            pass
 
     def adopt_runs(self):
         """Take over runs an earlier backend left running (handover restart) or behind (crash).
@@ -1524,12 +1694,18 @@ class Workbench:
                    'adopted': True, 'journal': journal, 'manifest': manifest_path, 'pump_lock': threading.Lock()}
             if manifest.get('dev_copy'):
                 run['adopted_dev_copy'] = True
+            if request.get('team_context'):
+                run.update(team_context=request['team_context'], team_id=request['team_context']['team_id'], team_request=request)
             try:
                 (self.inbox_root / run_id).mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
             with self.lock:
                 self.runs[run_id] = run
+            if alive and request.get('team_context', {}).get('task_id'):
+                restored = self.teams.restore_attempt(request['team_context'])
+                if restored.get('cancel_required'):
+                    threading.Thread(target=self.cancel, args=(run_id,), daemon=True).start()
             adopted.append(manifest['message_id'])
             threading.Thread(target=self._resume, args=(run, request, process, replay_until, alive),
                              daemon=True, name='adopt-' + run_id[:8]).start()
@@ -1563,6 +1739,8 @@ class Workbench:
 
     def _handover_reason(self, run):
         """Why a running run cannot be left to the next backend ('' when it can)."""
+        if run.get('team_id') or run.get('team_context'):
+            return '项目组正在协作；结束或暂停并结算成员后再更新后台'
         if run.get('process') is None or not run.get('manifest') or run.get('pump_lock') is None:
             return '正在准备'
         if run.get('waiting_calls'):
@@ -1642,6 +1820,8 @@ class Workbench:
             run['cancel'] = True
             children = [r['id'] for r in self.runs.values() if r.get('parent_run_id') == run_id and r['status'] == 'running']
         self.delegations.cancel_parent(run_id)
+        if run.get('team_context') and not run['team_context'].get('task_id') and not run.get('team_budget_stop'):
+            self.teams.call(run['team_context'], 'cancel', {})
         for child_id in children:
             if not self.runs[child_id]['cancel']:
                 self.cancel(child_id)
@@ -1669,15 +1849,13 @@ class Workbench:
         """Validated content blocks and metadata for attachments sent with a mid-run supplement."""
         import attachments
         import providers as registry
-        if (not isinstance(attachment_ids, list) or len(attachment_ids) > attachments.MAX_COUNT
-                or any(not isinstance(item, str) for item in attachment_ids) or len(set(attachment_ids)) != len(attachment_ids)):
-            raise ValueError('补充附件最多 8 个且不能重复。')
+        if (not isinstance(attachment_ids, list) or any(not isinstance(item, str) for item in attachment_ids)
+                or len(set(attachment_ids)) != len(attachment_ids)):
+            raise ValueError('补充附件列表无效。')
         project_id = self.store.chat_header(run['chat_id'])['project_id']
         records = [self.store.get_attachment(identity) for identity in attachment_ids]
         if any(item['project_id'] != project_id for item in records):
             raise ValueError('附件不属于当前项目，请重新添加。')
-        if sum(item['size'] for item in records) > attachments.MAX_TOTAL:
-            raise ValueError('每条补充的附件总量最多 20 MiB。')
         for item in records:
             attachments.checked_path(self.store, item)
         provider = run.get('provider')
@@ -1689,7 +1867,7 @@ class Workbench:
                 if not cli_registry.capabilities(registry.get_provider(provider)).get('supports_images'):
                     raise ValueError('当前来源的工作台接入尚未实现图片传输（不代表模型不支持），补充未发送。')
             model = run.get('model') or self.store.chat_header(run['chat_id']).get('model', '')
-            if 'text_only' in registry.model_metadata(model)['capabilities']:
+            if not run.get('team_id') and 'text_only' in registry.model_metadata(model)['capabilities']:
                 raise ValueError('所选模型不支持图片，补充未发送。')
         blocks = [block for item in records for block in attachments.load_blocks(item)]
         return blocks, [self.store._attachment_metadata(item) for item in records]
@@ -1710,8 +1888,8 @@ class Workbench:
         if not flush and (not isinstance(text, str) or len(text) > 20000 or '\x00' in text
                           or not (text.strip() or attachment_ids)):
             raise ValueError('补充内容须为 1 到 20000 字的文本，或带有附件。')
-        if flush and attachment_ids:
-            raise ValueError('立即发送已有补充时不能另加附件。')
+        if flush and (text or attachment_ids):
+            raise ValueError('立即发送已有补充时不能另加正文或附件。')
         from cli_context import memory_command
         if not flush and text.strip() and memory_command(text):
             raise ValueError('请在 CLI 命令入口执行记忆命令。使用笔记开始新一轮需等当前任务结束。')
@@ -1719,8 +1897,8 @@ class Workbench:
             run = self.runs.get(body.get('run_id'))
             if not run:
                 raise ValueError('该任务已结束或工作台已重启。')
-            if run['status'] != 'running' or run['cancel']:
-                raise ValueError('任务已结束；请作为新消息发送。')
+            if run['status'] != 'running' or run['cancel'] or run.get('input_closed'):
+                raise ValueError('任务已结束或已进入最终提交；请作为新消息发送。')
             # Optional compare-and-set used by remote clients: an old phone screen
             # must not answer a different question that appeared in the meantime.
             if 'expected_waiting' in body:
@@ -1729,19 +1907,22 @@ class Workbench:
                     raise ValueError('提问编号无效。')
                 if run['waiting'] != expected:
                     raise ValueError('提问状态已变化，请同步后再回答。')
-                if expected and any(i.get('question_id') == expected for i in run['inputs']):
-                    raise ValueError('此提问已提交回答，请等待模型处理。')
+            if run['waiting'] and send_now is not None:
+                raise ValueError('请先回答当前提问，再发送补充。')
+            if run['waiting'] and any(i.get('question_id') == run['waiting'] for i in run['inputs']):
+                raise ValueError('此提问已提交回答，请等待模型处理。')
             if self._is_cli_source(run.get('provider')) and not self._accepts_cli_input(run.get('provider')):
                 raise ValueError('外部 CLI 暂不支持运行中补充；请等本轮结束后发送新消息，或先停止本轮。')
             import cli_registry
             import providers as registry
-            immediate = self._is_cli_source(run.get('provider')) and bool(
-                cli_registry.capabilities(registry.get_provider(run.get('provider'))).get('supports_send_now'))
+            caps = (cli_registry.capabilities(registry.get_provider(run.get('provider')))
+                    if self._is_cli_source(run.get('provider')) else {})
+            immediate = bool(caps.get('supports_send_now'))
             if send_now and not immediate:
                 raise ValueError('当前来源不支持 Send now。')
             if send_now is None:
                 # Supplements go to the model immediately wherever the CLI can do it; queuing is opt-in only.
-                send_now = immediate and not run['waiting']
+                send_now = caps.get('default_send_now', immediate) and not run['waiting']
             if attachment_ids and run['waiting']:
                 raise ValueError('回答提问时不能带附件；请先回答，再用补充发送附件。')
             inbox = self.inbox_root / run['id']
@@ -1751,8 +1932,6 @@ class Workbench:
                 item = next((row for row in run['inputs'] if row['id'] == flush_id), None)
                 if not item or item['consumed'] or item['kind'] != 'note' or item.get('send_now'):
                     raise ValueError('这条补充已送达或已请求立即发送，请同步后重试。')
-                if run['waiting']:
-                    raise ValueError('agy 正在等待回答，请先回答当前问题。')
                 control = {'id': uuid.uuid4().hex, 'kind': 'flush', 'text': '', 'send_now': True, 'input_id': flush_id}
                 import run_journal
                 target = run_journal.next_input_path(inbox, suffix='-flush-' + control['id'])
@@ -1765,7 +1944,7 @@ class Workbench:
             if sum(not item['consumed'] for item in run['inputs']) >= 20:
                 raise ValueError('待送达的补充过多，请等模型处理后再发。')
             blocks, metadata = self._run_input_blocks(run, attachment_ids) if attachment_ids else ([], [])
-            item = {'id': uuid.uuid4().hex, 'kind': 'answer' if run['waiting'] else 'note', 'text': text.strip(), 'consumed': False,
+            item = {'id': uuid.uuid4().hex, 'kind': 'answer' if run['waiting'] else 'note', 'text': text.strip(), 'consumed': False, 'state': 'received',
                     'send_now': bool(send_now), 'delivery': 'immediate' if send_now else 'queued'}
             if metadata:
                 item['attachments'] = metadata
@@ -1837,6 +2016,8 @@ class Workbench:
     def shutdown(self, handover=False):
         """Stop this backend. With ``handover`` (a restart for a code update) plain running turns are
         left to their workers and the next backend adopts them; everything else is stopped."""
+        with self.lock:
+            self._team_shutting_down = True
         if handover:
             self.handover_requested = True
         handover = self.handover_requested
@@ -1857,19 +2038,15 @@ class Workbench:
         if self.httpd:
             threading.Thread(target=self.httpd.shutdown, daemon=True).start()
 
-    # Program types are never launched from a reply link; source/script files open in an editor instead.
-    LAUNCH_BLOCKED = {'.exe', '.com', '.msc', '.msi', '.msp', '.scr', '.hta', '.lnk', '.url', '.cpl', '.pif', '.appref-ms', '.application'}
+    # Source and script references open in an editor for viewing.
     EDIT_INSTEAD = {'.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh', '.reg',
                     '.py', '.pyw', '.sh', '.ts', '.json', '.xml', '.yml', '.yaml', '.toml', '.ini', '.cs', '.java', '.go', '.rs'}
     # A held-down Enter or Space on an "open" button in a reply repeats the click dozens of times a
     # second. Every repeat used to launch a process and a foreground watcher, which buried the
     # desktop in windows and stole the keystrokes the user was typing into the composer.
     OPEN_REPEAT_SECONDS = 1.0   # the same path+action again within this window is one click, not two
-    OPEN_BURST = 12             # at most this many launches ...
-    OPEN_BURST_SECONDS = 5.0    # ... within this window, across all paths
-
     def _open_guard(self, key):
-        """Rate limit launches. Returns '' to proceed, 'repeat' to ignore silently, 'burst' to refuse."""
+        """Coalesce repeated clicks on the same path and action."""
         now = time.monotonic()
         with self._open_lock:
             last = self._open_recent.get(key)
@@ -1877,40 +2054,7 @@ class Workbench:
                 return 'repeat'
             self._open_recent = {k: t for k, t in self._open_recent.items() if now - t < 60}
             self._open_recent[key] = now
-            self._open_burst = [t for t in self._open_burst if now - t < self.OPEN_BURST_SECONDS]
-            if len(self._open_burst) >= self.OPEN_BURST:
-                return 'burst'
-            self._open_burst.append(now)
         return ''
-
-    @staticmethod
-    def _has_association(path):
-        """Whether Windows has a real program for this file.
-
-        Without one, os.startfile pops the modal "open with" picker, which grabs the foreground.
-        Windows reports that picker (OpenWith.exe) as the handler for unclaimed types, so that name
-        is the answer we look for. A failed lookup counts as associated: a quirk in the probe must
-        never block a legitimate open.
-        """
-        if os.name != 'nt':
-            return True
-        suffix = path.suffix
-        if not suffix:
-            return False  # startfile on an extensionless file always shows the picker
-        try:
-            import ctypes
-            query = ctypes.windll.shlwapi.AssocQueryStringW
-            size = ctypes.c_ulong(0)
-            # ASSOCF_NONE, ASSOCSTR_EXECUTABLE; a NULL buffer answers with the size needed.
-            if query(0, 2, suffix, None, None, ctypes.byref(size)) not in (0, 1) or size.value <= 1:
-                return False
-            buffer = ctypes.create_unicode_buffer(size.value)
-            if query(0, 2, suffix, None, buffer, ctypes.byref(size)) not in (0, 1):
-                return False
-            handler = buffer.value
-        except Exception:
-            return True
-        return Path(handler).name.lower() != 'openwith.exe'
 
     @staticmethod
     def _editor():
@@ -1923,51 +2067,163 @@ class Workbench:
 
     @staticmethod
     def clean_reference(value):
-        """Normalize a path as written in a reply: file:// URLs, %XX escapes, quotes, :line(:col) and #Lnn suffixes."""
+        """Normalize reply paths, including /C:/ Markdown links, file URLs and line suffixes."""
         import re, urllib.parse
-        value = value.strip().strip('"\'')
+        value = value.strip().strip('`').strip('"\'')
+        if value.startswith('<') and value.endswith('>'):
+            value = value[1:-1].strip()
         if value.lower().startswith('file:'):
-            value = urllib.parse.unquote(re.sub(r'(?i)^file:/*', '', value))
+            parsed = urllib.parse.urlsplit(value)
+            host = parsed.netloc
+            if host and host.lower() != 'localhost' and not re.fullmatch(r'[A-Za-z]:', host):
+                return '\\\\' + host + urllib.parse.unquote(parsed.path).replace('/', '\\')
+            value = (host if re.fullmatch(r'[A-Za-z]:', host) else '') + urllib.parse.unquote(parsed.path)
+            if parsed.fragment:
+                value += '#' + parsed.fragment
         elif re.search(r'%[0-9A-Fa-f]{2}', value):
             value = urllib.parse.unquote(value)
+        value = re.sub(r'^/(?=[A-Za-z]:[\\/])', '', value)
         value = re.sub(r'#L\d+(?:-L?\d+)?$', '', value)
         value = re.sub(r'(?<=[^:\\/]):\d+(?::\d+)?$', '', value)
-        value = value.rstrip('.,;:，。；：、')
+        if value not in ('.', '..'):
+            value = value.rstrip('.,;，。；：、')
+        if not re.fullmatch(r'[A-Za-z]:', value):
+            value = value.rstrip(':')
         mounted = re.fullmatch(r'/mnt/([a-zA-Z])/(.*)', value)
         if mounted:
             value = mounted[1].upper() + ':/' + mounted[2]
         return value
 
-    # Directories never searched when guessing where a bare relative reference lives.
-    SEARCH_SKIP = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.mypy_cache', '.pytest_cache', '.tox'}
+    def _reference_context(self, body, root):
+        """Public paths and working directories from the selected message's own tool ledger."""
+        chat_id, message_id = body.get('chat_id'), body.get('message_id')
+        if not message_id:
+            return [], [], ''
+        if not isinstance(chat_id, str) or not isinstance(message_id, str):
+            return [], [], ''
+        with self.store._connection() as db:
+            row = db.execute('''SELECT m.content,t.payload FROM messages m JOIN chats c ON c.id=m.chat_id
+                LEFT JOIN message_tools t ON t.message_id=m.id
+                WHERE m.id=? AND m.chat_id=? AND c.project_id=?''',
+                (message_id, chat_id, body.get('project_id'))).fetchone()
+            process = db.execute('''SELECT p.text FROM message_process p
+                JOIN messages m ON m.id=p.message_id JOIN chats c ON c.id=m.chat_id
+                WHERE p.message_id=? AND m.chat_id=? AND c.project_id=? AND p.kind='text'
+                ORDER BY p.seq''', (message_id, chat_id, body.get('project_id'))).fetchall()
+        if row is None:
+            return [], [], ''
+        try:
+            tools = json.loads(row['payload']) if row['payload'] else []
+        except (TypeError, ValueError, RecursionError):
+            tools = []
+        if not isinstance(tools, list):
+            tools = []
+        path_keys = {'path', 'file_path', 'filepath', 'absolute_path', 'absolutepath', 'targetfile', 'filename',
+                     'saved', 'saved_path', 'savedpath', 'output_path', 'outputpath', 'paths',
+                     'image_path', 'image_paths', 'relative_path', 'target_file', 'notebook_path',
+                     'directory', 'directorypath', 'searchdirectory'}
+        work_keys = {'cwd', 'workdir', 'working_directory'}
+        directories, references = [], []
+        def collect(value, paths, working):
+            pending, visited = [value], set()
+            while pending:
+                current = pending.pop()
+                if not isinstance(current, (dict, list)) or id(current) in visited:
+                    continue
+                visited.add(id(current))
+                if isinstance(current, list):
+                    pending.extend(current)
+                    continue
+                for key, item in current.items():
+                    key = str(key).lower()
+                    target = working if key in work_keys else paths if key in path_keys else None
+                    if target is not None:
+                        for entry in item if isinstance(item, list) else [item]:
+                            if isinstance(entry, str) and entry and '\x00' not in entry:
+                                target.append(entry)
+                    if isinstance(item, (dict, list)):
+                        pending.append(item)
 
-    def _hint_dirs(self, hints):
-        """Local directories mentioned in the same reply (absolute paths, command cwd), nearest first, then 1-2 parents."""
+        for tool in reversed(tools):
+            if not isinstance(tool, dict):
+                continue
+            paths, working = [], []
+            arguments = tool.get('arguments')
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    arguments = {}
+            collect(arguments, paths, working)
+            collect(tool.get('result'), paths, working)
+            directories.extend(working)
+            bases = None
+            for value in paths:
+                try:
+                    value = self.clean_reference(value)
+                except ValueError:
+                    continue
+                if not value:
+                    continue
+                path = Path(value)
+                if path.is_absolute():
+                    references.append(path)
+                elif not path.drive:
+                    if bases is None:
+                        bases = self._hint_dirs(working, parents=False) or ([root] if root else [])
+                    references.extend(base / path for base in bases)
+        content = '\n'.join([row['content'] or '', *(segment['text'] for segment in process)])
+        quoted = re.findall(r'`([^`\n]+)`|\]\(<([^>\n]+)>\)|\]\(([^)\n]+)\)', content)
+        plain = re.findall(r'(?<![A-Za-z0-9:])(?:/?[A-Za-z]:[\\/]|file:/+|/mnt/[A-Za-z]/|\\\\)[^\s`<>"\'|*?，。；、！？）)\]】]+', content)
+        for value in [next(part for part in match if part) for match in quoted] + plain:
+            path = Path(self.clean_reference(value))
+            if path.is_absolute():
+                references.append(path)
+        requested = body.get('path')
+        requested = Path(self.clean_reference(requested)) if isinstance(requested, str) else None
+        wanted = [part.lower() for part in requested.parts] if requested and not requested.is_absolute() else []
+        existing = []
+        for path in dict.fromkeys(references):
+            if wanted and '..' not in wanted and [part.lower() for part in path.parts[-len(wanted):]] != wanted:
+                continue
+            try:
+                path = path.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if path not in existing:
+                existing.append(path)
+        working = [] if wanted and '..' not in wanted and existing else self._hint_dirs(directories, parents=False)
+        return working, existing, content
+
+    def _hint_dirs(self, hints, *, parents=True):
+        """Resolve explicit directories and optionally their existing ancestors, nearest first."""
         if not isinstance(hints, list):
             return []
-        levels = [[], [], []]
-        for hint in hints[:40]:
-            if not isinstance(hint, str) or not hint or len(hint) > 1024 or '\x00' in hint:
+        levels = []
+        for hint in hints:
+            if not isinstance(hint, str) or not hint or '\x00' in hint:
                 continue
-            hint = self.clean_reference(hint)
-            if hint.startswith(('\\\\', '//')):
+            try:
+                hint = self.clean_reference(hint)
+            except ValueError:
                 continue
             candidate = Path(hint)
-            if not candidate.is_absolute() or (os.name == 'nt' and not candidate.drive.endswith(':')):
+            if not candidate.is_absolute():
                 continue
             for probe in (candidate, candidate.parent):
                 try:
                     found = probe.resolve(strict=True)
                     break
-                except OSError:
+                except (OSError, RuntimeError):
                     found = None
             if found is None:
                 continue
             if not found.is_dir():
                 found = found.parent
-            for level, directory in enumerate([found, *found.parents][:3]):
-                if directory.parent == directory:
-                    break  # never use a drive root as a base
+            ancestors = [found, *found.parents] if parents else [found]
+            for level, directory in enumerate(ancestors):
+                if level == len(levels):
+                    levels.append([])
                 levels[level].append(directory)
         ordered = []
         for directory in (d for level in levels for d in level):
@@ -1975,53 +2231,84 @@ class Workbench:
                 ordered.append(directory)
         return ordered
 
-    def _search_project(self, root, rel, max_entries=100000, max_seconds=3.0):
-        """Bounded walk of the project for files whose trailing path parts equal rel (case-insensitive)."""
-        import time
+    def _search_project(self, root, rel):
+        """Search project contents, following local links once per real directory."""
         want = [part.lower() for part in rel.parts]
-        found, seen, deadline = [], 0, time.monotonic() + max_seconds
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d.lower() not in self.SEARCH_SKIP]
-            seen += len(dirnames) + len(filenames)
-            for name in filenames + dirnames:
-                if name.lower() == want[-1]:
-                    full = Path(dirpath) / name
-                    if [part.lower() for part in full.parts[-len(want):]] == want:
-                        found.append(full)
-            if seen > max_entries or time.monotonic() > deadline or len(found) >= 20:
-                break
-        return found
+        if not want:
+            return [], True
+        found, pending, visited = [], [root], set()
+        complete = True
+        while pending:
+            directory = pending.pop()
+            try:
+                real = directory.resolve(strict=True)
+                if real in visited:
+                    continue
+                visited.add(real)
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        full = Path(entry.path)
+                        if entry.name.lower() == want[-1] and [part.lower() for part in full.parts[-len(want):]] == want:
+                            try:
+                                resolved = full.resolve(strict=True)
+                                if resolved not in found:
+                                    found.append(resolved)
+                            except (OSError, RuntimeError):
+                                complete = False
+                        try:
+                            if entry.is_dir(follow_symlinks=True):
+                                pending.append(full)
+                        except OSError:
+                            complete = False
+            except (OSError, RuntimeError):
+                complete = False
+        return found, complete
 
-    def _resolve_relative(self, value, rel, root, hints):
-        """Project root, then reply-mentioned dirs inside the project, then a project search; outside dirs last."""
+    def _resolve_relative(self, value, rel, root, hints, working=(), references=()):
+        """Resolve saved references, working directories and explicit hints before an automatic search."""
         def joined(base):
             try:
-                candidate = (base / rel).resolve(strict=True)
-            except OSError:
+                return (base / rel).resolve(strict=True)
+            except (OSError, RuntimeError):
                 return None
-            return candidate if candidate.is_relative_to(base) else None
-        inside = [d for d in hints if d.is_relative_to(root)]
-        for base in [root, *(d for d in inside if d != root)]:
-            found = joined(base)
+        def choose(matches):
+            matches = list(dict.fromkeys(matches))
+            if len(matches) > 1:
+                raise ReferenceChoices(matches)
+            return matches[0] if matches else None
+        wanted = [part.lower() for part in rel.parts]
+        if '..' not in rel.parts and wanted:
+            found = choose([path for path in references if [part.lower() for part in path.parts[-len(wanted):]] == wanted])
             if found:
                 return found
-        if not rel.parts or '..' in rel.parts:
-            raise ValueError('相对路径只能指向当前项目或回复提到的目录内：' + value)
-        matches = self._search_project(root, rel)
+        found = choose([path for base in working if (path := joined(base)) is not None])
+        if found:
+            return found
+        found = joined(root) if root else None
+        if found:
+            return found
+        groups = ([base for base in hints if base != root and base.is_relative_to(root)],
+                  [base for base in hints if not base.is_relative_to(root)]) if root else (hints,)
+        for group in groups:
+            found = choose([path for base in group if (path := joined(base)) is not None])
+            if found:
+                return found
+        bases = list(dict.fromkeys([*working, *([root] if root else []), *hints]))
+        if not root or not rel.parts or '..' in rel.parts:
+            raise ValueError('已检查给出的目录 ' + '、'.join(map(str, bases)) + '，未找到文件 ' + value)
+        matches, complete = self._search_project(root, rel)
         if len(matches) > 1:
             preferred = [m for m in matches if any(m.is_relative_to(d) for d in hints)]
             if len(preferred) != 1:
-                shown = '；'.join(str(m) for m in (preferred or matches)[:3])
-                raise ValueError('有多个同名文件，无法确定是哪一个：' + shown + '。可以让模型在回复里写完整路径。')
+                raise ReferenceChoices(preferred or matches, incomplete=not complete)
             matches = preferred
+        if matches and not complete:
+            raise ReferenceChoices(matches, incomplete=True)
         if matches:
             return matches[0].resolve()
-        # Only when the project has no such file: directories outside the project named in the same reply.
-        for base in (d for d in hints if not d.is_relative_to(root)):
-            found = joined(base)
-            if found:
-                return found
-        raise ValueError('在当前项目和回复提到的目录中都找不到该文件：' + value)
+        if not complete:
+            raise ValueError('已检查给出的目录及项目 ' + str(root) + ' 的部分内容，尚未定位文件 ' + value)
+        raise ValueError('已检查给出的目录及项目 ' + str(root) + '，未找到文件 ' + value)
 
     def open_path(self, body):
         action = body.get('action', 'open')
@@ -2031,41 +2318,45 @@ class Workbench:
         if body.get('attachment_id'):
             import attachments
             record = self.store.get_attachment(body['attachment_id'])
-            if record['project_id'] != body.get('project_id'):
-                raise ValueError('附件不属于当前项目。')
             attachment_path = attachments.checked_path(self.store, record)
         value = str(attachment_path) if attachment_path else body.get('path')
-        if not isinstance(value, str) or not value or len(value) > 4096 or '\x00' in value:
+        if not isinstance(value, str) or not value or '\x00' in value:
             raise ValueError('请提供本机文件路径。')
         value = self.clean_reference(value)
+        if not value:
+            raise ValueError('请提供本机文件路径。')
         project = next((p for p in self.store.projects() if p['id'] == body.get('project_id')), None)
-        # No shell, network share or URI scheme. Relative paths resolve inside the current project only.
-        if value.startswith(('\\\\', '//')):
-            raise ValueError('不支持打开网络共享路径。')
+        root = Path(project['path']).resolve() if project else None
         path = Path(value)
-        if not path.is_absolute():
-            if project is None or (os.name == 'nt' and path.drive):
-                raise ValueError('只能打开本机绝对路径或当前项目内的相对路径。')
-            root = Path(project['path']).resolve()
-            path = self._resolve_relative(value, path, root, self._hint_dirs(body.get('hints')))
+        if os.name == 'nt' and path.root and not path.drive and not value.startswith('\\'):
+            path = Path(value.lstrip('/'))
+        if not path.is_absolute() and not (os.name == 'nt' and path.drive):
+            try:
+                working, references, _ = self._reference_context(body, root)
+            except (ValueError, TypeError, RecursionError, sqlite3.Error):
+                working, references = [], []
+            hints = self._hint_dirs(body.get('hints'))
+            if root is None and not working and not hints:
+                raise ValueError('相对路径需要项目目录或文件所在目录。')
+            try:
+                path = self._resolve_relative(value, path, root, hints, working, references)
+            except ReferenceChoices as choices:
+                return {'ok': False, 'action': 'select', 'path': value, 'requested_action': action,
+                        'incomplete': choices.incomplete,
+                        'candidates': [{'path': str(candidate), 'label': str(candidate.relative_to(root)) if root and candidate.is_relative_to(root) else str(candidate),
+                                        'kind': 'directory' if candidate.is_dir() else 'file'} for candidate in choices.paths]}
         else:
-            if os.name == 'nt' and not path.drive.endswith(':'):
-                raise ValueError('只能打开本机绝对路径。')
             try:
                 path = path.resolve(strict=True)
-            except OSError:
+            except (OSError, RuntimeError):
                 raise ValueError('文件或目录不存在：' + value) from None
-        if os.name == 'nt' and ':' in str(path)[2:]:
-            raise ValueError('不支持备用数据流路径。')
+        if body.get('resolve_only') is True:
+            return {'ok': True, 'path': str(path), 'kind': 'directory' if path.is_dir() else 'file', 'action': 'resolve'}
         suffix = path.suffix.lower()
-        if action == 'open' and path.is_file() and suffix in self.LAUNCH_BLOCKED:
-            raise ValueError('这是程序或快捷方式，为安全起见不会直接运行；已可用“所在文件夹”定位后自行处理。')
-        # Everything below starts a process, so check the rate limit only once the request is valid.
+        # Coalesce duplicate clicks only once the requested path is valid.
         guard = self._open_guard((str(path), action))
         if guard == 'repeat':
             return {'ok': True, 'path': str(path), 'action': action, 'skipped': 'repeat'}
-        if guard == 'burst':
-            raise ValueError('打开请求太密集，已暂停几秒。如果是长按回车或空格一直在触发「打开」按钮，松开后再试。')
         if action == 'folder':
             args = ['explorer.exe', str(path)] if path.is_dir() else ['explorer.exe', '/select,', str(path)]
             state = foreground.prepare()
@@ -2077,12 +2368,62 @@ class Workbench:
             subprocess.Popen([self._editor(), str(path)], creationflags=NO_WINDOW)
             foreground.raise_later(state, foreground.names_for(path, 'open'))
             return {'ok': True, 'path': str(path), 'action': 'editor'}
-        if path.is_file() and not self._has_association(path):
-            raise ValueError('本机没有给这个类型设置打开程序，直接打开只会弹出系统的「选取应用」窗口；请用“所在文件夹”定位后自行处理。')
         state = foreground.prepare()
-        os.startfile(str(path))
+        try:
+            os.startfile(str(path))
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1155:
+                with self._open_lock:
+                    self._open_recent.pop((str(path), action), None)
+                raise
+            try:
+                subprocess.Popen(['rundll32.exe', 'shell32.dll,OpenAs_RunDLL', str(path)], creationflags=NO_WINDOW)
+            except OSError:
+                with self._open_lock:
+                    self._open_recent.pop((str(path), action), None)
+                raise
         foreground.raise_later(state, foreground.names_for(path, 'open'))
         return {'ok': True, 'path': str(path), 'action': 'open'}
+
+    def resource_image(self, body):
+        """Read a local image using its actual format; the browser handles image decoding."""
+        result = self.open_path({**body, 'resolve_only': True})
+        if not result.get('ok'):
+            raise ValueError('图片有多个匹配位置，请先选择完整路径。')
+        path = Path(result['path'])
+        if not path.is_file():
+            raise ValueError('请选择图片文件。')
+        with path.open('rb') as stream:
+            raw = stream.read()
+        signatures = ((b'\x89PNG\r\n\x1a\n', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'),
+                      (b'GIF87a', 'image/gif'), (b'GIF89a', 'image/gif'), (b'BM', 'image/bmp'),
+                      (b'\x00\x00\x01\x00', 'image/x-icon'), (b'\x00\x00\x02\x00', 'image/x-icon'),
+                      (b'II*\x00', 'image/tiff'), (b'MM\x00*', 'image/tiff'),
+                      (b'\xff\x0a', 'image/jxl'), (b'\x00\x00\x00\x0cJXL \r\n\x87\n', 'image/jxl'))
+        for signature, mime in signatures:
+            if raw.startswith(signature):
+                return raw, mime
+        if raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+            return raw, 'image/webp'
+        if raw[4:8] == b'ftyp':
+            size = int.from_bytes(raw[:4], 'big')
+            brands = [raw[8:12], *(raw[index:index + 4] for index in range(16, min(size, len(raw)), 4))]
+            if any(brand in (b'avif', b'avis') for brand in brands):
+                return raw, 'image/avif'
+            if any(brand in (b'heic', b'heix', b'hevc', b'hevx') for brand in brands):
+                return raw, 'image/heic'
+            if any(brand in (b'mif1', b'msf1') for brand in brands):
+                return raw, 'image/heif'
+        if raw.lstrip().startswith((b'<', b'\xef\xbb\xbf', b'\xff\xfe', b'\xfe\xff')):
+            import io
+            import xml.etree.ElementTree as ET
+            try:
+                first = next(ET.iterparse(io.BytesIO(raw), events=('start',)), None)
+                if first is not None and first[1].tag.rsplit('}', 1)[-1] == 'svg':
+                    return raw, 'image/svg+xml'
+            except ET.ParseError:
+                pass
+        raise ValueError('文件内容未识别为图片，可使用打开文件查看。')
 
     def pick(self, kind):
         if kind not in ('file', 'folder'):
@@ -2157,7 +2498,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('请求体长度格式无效。')
         if not lengths:
             return 0
-        if not re.fullmatch(r'[0-9]{1,20}', lengths[0].strip()):
+        if not re.fullmatch(r'[0-9]+', lengths[0].strip()):
             raise ValueError('请求体长度格式无效。')
         return int(lengths[0])
 
@@ -2251,6 +2592,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authenticate(False):
                 return
             files = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/attachments.js': 'attachments.js',
+                     '/cli-receipts.js': 'cli-receipts.js',
+                     '/project_team.js': 'project_team.js', '/project_team.css': 'project_team.css',
+                     '/settings.css': 'settings.css',
                      '/cli-terminal.html': 'cli-terminal.html', '/cli-terminal.js': 'cli-terminal.js',
                      '/vendor/xterm/xterm.js': 'vendor/xterm/xterm.js', '/vendor/xterm/addon-fit.js': 'vendor/xterm/addon-fit.js',
                      '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css',
@@ -2278,7 +2622,7 @@ class Handler(BaseHTTPRequestHandler):
             if route.path in ('/api/work-items', '/api/work-item', '/api/work-item/for-chat', '/api/work-items/unclassified', '/api/organization'):
                 from organization_store import http_get
                 data = http_get(self.app, route.path, route.query)
-            elif route.path in ('/api/work-graph', '/api/work-node', '/api/work-node/for-chat', '/api/work-graph/removed'):
+            elif route.path in ('/api/work-graph', '/api/work-graph/unfiled', '/api/work-node/history', '/api/work-node', '/api/work-node/for-chat', '/api/work-graph/removed'):
                 import work_graph
                 data = work_graph.http_get(self.app, route.path, route.query)
             elif route.path in ('/api/work-tree', '/api/work-inbox', '/api/work-goal'):
@@ -2290,6 +2634,9 @@ class Handler(BaseHTTPRequestHandler):
                 path = attachments.checked_path(self.app.store, record)
                 mime = record['mime'] if record['kind'] == 'image' else 'application/octet-stream'
                 return self.respond(200, path.read_bytes(), mime)
+            elif route.path == '/api/resource':
+                raw, mime = self.app.resource_image(q)
+                return self.respond(200, raw, mime)
             elif route.path == '/api/bootstrap':
                 sources = transport.providers()
                 import default_model
@@ -2303,6 +2650,15 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.app.effort_capability(q.get('provider'), q.get('model'))
             elif route.path == '/api/model-frequencies':
                 data = {'entries': self.app.store.model_frequencies()}
+            elif route.path == '/api/source-health':
+                # Latest probe/actual-use outcome per source and model; a newer success clears a problem.
+                import source_health
+                data = {'health': source_health.summary(self.app.data_dir)}
+            elif route.path == '/api/context-windows':
+                # Window MW applies per source/model: documented, declared, or the long-context assumption.
+                import providers as registry
+                data = {'assumed_tokens': registry.ASSUMED_CONTEXT_WINDOW_TOKENS,
+                        'providers': registry.context_windows()}
             elif route.path == '/api/ui-layout':
                 import ui_layout
                 data = {'layout': ui_layout.load(self.app.data_dir)}
@@ -2319,8 +2675,8 @@ class Handler(BaseHTTPRequestHandler):
                         # A restart for a code update keeps running turns (handover); these would still stop.
                         'handover': True, 'handover_blocked': self.app.handover_blockers() if busy else []}
             elif route.path == '/api/plugins':
-                import work_plugins
-                data = work_plugins.catalog(self.app.data_dir)
+                import selection_feature
+                data = selection_feature.catalog(self.app.data_dir)
             elif route.path == '/api/tool-services':
                 from ai_platform.tools.services import ToolServiceStore
                 data = ToolServiceStore(local_settings.tool_services_dir(self.app.data_dir)).public_status()
@@ -2382,22 +2738,28 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'chats': [c for c in self.app.store.chats(q.get('project_id')) if c.get('origin','human') != 'delegation']}
             elif route.path == '/api/delegations':
                 data = {'delegations': self.app.delegations.list_for_chat(q.get('chat_id'))}
+            elif route.path in ('/api/team', '/api/team/settings', '/api/team/routes', '/api/team/presets', '/api/team/scores'):
+                data = self.app.team_http_get(route.path, q)
             elif route.path == '/api/chat/links':
                 data = {'links': self.app.store.chat_links(q.get('chat_id')),
                         'linked_from': self.app.store.linked_from(q.get('chat_id'))}
             elif route.path == '/api/chat' and q.get('view') == 'header':
                 data = {'chat': self.app.store.chat_header(q.get('id'))}
+                data['chat']['team'] = self.app.teams.get_for_chat(q.get('id'))
+                data['chat']['team_selection'] = self.app.team_selection(q.get('id'))
             elif route.path == '/api/chat':
                 data = {'chat': self.app.store.get_chat(q.get('id'))}
                 data['chat']['delegations'] = self.app.delegations.list_for_chat(q.get('id'))
                 data['chat']['parent_delegation'] = self.app.delegations.parent_for_chat(q.get('id'))
+                data['chat']['team'] = self.app.teams.get_for_chat(q.get('id'))
+                data['chat']['team_selection'] = self.app.team_selection(q.get('id'))
                 with self.app.lock:
                     data['active_run_id'] = next((r['id'] for r in self.app.runs.values() if r['chat_id'] == q.get('id') and r['status'] == 'running'), None)
             elif route.path == '/api/memories':
                 data = self.app.store.memories(q.get('project_id'), q.get('provider'), q.get('model'))
             elif route.path == '/api/models':
                 import providers
-                data = {'models': providers.models(q.get('provider'), refresh=q.get('refresh') == '1')}
+                data = providers.model_catalogs(q.get('provider'), refresh=q.get('refresh') == '1')
             elif route.path == '/api/cli/conversations':
                 # agy's own (terminal) sessions not yet attached to a workbench chat; read-only.
                 data = {'items': _cli_module(q.get('provider')).external_conversations(self.app.data_dir)}
@@ -2441,8 +2803,6 @@ class Handler(BaseHTTPRequestHandler):
             route = urlsplit(self.path)
             if route.path == '/api/attachments':
                 import attachments
-                if length <= 0 or length > attachments.MAX_FILE:
-                    raise ValueError('附件不能为空，单个文件最多 10 MiB。')
                 if self.headers.get_content_type() != 'application/octet-stream':
                     raise ValueError('附件须使用二进制上传。')
                 q = {k: v[-1] for k, v in parse_qs(route.query).items()}
@@ -2452,7 +2812,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('附件上传不完整，请重新添加。')
                 data = attachments.create(self.app.store, q.get('project_id'), q.get('name'), raw)
                 return self.respond(200, {'attachment': data})
-            if length <= 0 or length > 1024 * 1024:
+            if length <= 0:
                 raise ValueError('请求大小无效。')
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('请求格式须为 JSON。')
@@ -2461,7 +2821,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('请求格式无效。')
             path = urlsplit(self.path).path
             store = self.app.store
-            if path in ('/api/work-items', '/api/work-item/update', '/api/work-item/chat', '/api/work-item/evidence', '/api/work-item/undo'):
+            if path in ('/api/team', '/api/team/settings', '/api/team/presets', '/api/team/selection', '/api/team/rate'):
+                data = self.app.team_http_post(path, body)
+            elif path in ('/api/work-items', '/api/work-item/update', '/api/work-item/chat', '/api/work-item/evidence', '/api/work-item/undo'):
                 from organization_store import http_post
                 data = http_post(self.app, path, body, route.query)
             elif path in ('/api/work-node', '/api/work-node/update', '/api/work-node/move', '/api/work-node/merge', '/api/work-node/accept',
@@ -2490,8 +2852,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'project': store.add_project(body.get('name'), body.get('path'),
                     kind=body.get('kind', 'regular'), parent_project_id=body.get('parent_project_id'))}
             elif path == '/api/plugins':
-                import work_plugins
-                data = work_plugins.set_enabled(self.app.data_dir,body.get('id'),body.get('enabled'))
+                import selection_feature
+                data = selection_feature.update(self.app.data_dir, body)
             elif path == '/api/tool-services':
                 from ai_platform.tools.services import ToolServiceStore
                 data = ToolServiceStore(local_settings.tool_services_dir(self.app.data_dir)).update(body)
@@ -2574,7 +2936,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'project': store.update_project(body.get('id'), **{k: body[k] for k in ('name', 'archived', 'kind', 'parent_project_id') if k in body})}
             elif path == '/api/providers':
                 import providers
-                fields = {'id', 'label', 'vendor', 'group', 'base_url', 'protocol', 'model', 'models', 'user_agent', 'auth', 'headers', 'options', 'timeout_seconds', 'max_output_tokens', 'context_chars', 'context_window_tokens', 'model_overrides', 'retry_count', 'retry_interval_seconds', 'prompt_cache', 'quota_estimate', 'api_source_id', 'cli_api_protocol'}
+                fields = {'id', 'label', 'vendor', 'group', 'base_url', 'protocol', 'model', 'models', 'user_agent', 'auth', 'headers', 'options', 'timeout_seconds', 'max_output_tokens', 'context_chars', 'context_window_tokens', 'model_overrides', 'harness', 'retry_count', 'retry_interval_seconds', 'prompt_cache', 'quota_estimate', 'api_source_id', 'cli_api_protocol'}
                 record = providers.get_provider(body['id']) if body.get('id') else {'id': 'source_' + uuid.uuid4().hex[:12]}
                 record.update({k: v for k, v in body.items() if k in fields})
                 saved = providers.save_provider(record, key=body.get('key', ''))
@@ -2640,13 +3002,15 @@ class Handler(BaseHTTPRequestHandler):
                 if effort:
                     import reasoning_effort
                     models = None
-                    if reasoning_effort.executor(item) in ('claude', 'codex') and (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url'):
+                    if (reasoning_effort.executor(item) == 'qoder' or reasoning_effort.executor(item) in ('claude', 'codex')
+                            and (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')):
                         import cli_registry
                         models = cli_registry.module(item).list_models()
                     if effort not in reasoning_effort.probe_levels(item, body['model'].strip(), models):
                         raise ValueError('此来源不按档位测试推理强度「' + reasoning_effort.label(str(effort)) + '」。')
                 result = model_probe.run_probe(self.app.data_dir, body['provider'], body['model'].strip(),
                                                timeout=model_probe.timeout_for(item), effort=effort)
+                self.app.record_probe_health(body['provider'], body['model'].strip(), result)
                 data = {'result': result}
                 if effort and (result.get('ok') is True or reasoning_effort.looks_rejected(result)):
                     # Only success or an explicit parameter rejection says anything about the level;
@@ -2677,6 +3041,8 @@ class Handler(BaseHTTPRequestHandler):
                 with self.app.lock:
                     existing = store.get_chat(body.get('id'))
                     changing_model = ('provider' in body or 'model' in body)
+                    if 'select_ordinary' in body and 'project_id' in body:
+                        raise ValueError('请分别移动对话和选择模型。')
                     if (changing_model or body.get('archived') or 'project_id' in body) and any(
                             r['chat_id'] == body.get('id') and r['status'] == 'running' for r in self.app.runs.values()):
                         raise ValueError('会话正在执行，请结束后再更换模型、归档或移动。')
@@ -2700,7 +3066,13 @@ class Handler(BaseHTTPRequestHandler):
                                 reasoning_effort.check(cap, existing['effort'])
                             except ValueError:
                                 fields['effort'] = ''
-                    data = {'chat': store.update_chat(body.get('id'), **fields)}
+                    ordinary = body.get('select_ordinary', False)
+                    if not isinstance(ordinary, bool) or (ordinary and (
+                            not changing_model or existing.get('origin') == 'delegation' or 'project_id' in body)):
+                        raise ValueError('请在主聊天中选择普通模型。')
+                    data = {'chat': store.update_chat(body.get('id'), select_ordinary=ordinary, **fields)}
+                    if ordinary:
+                        data['chat']['team_selection'] = None
             elif path == '/api/memory':
                 project, provider, model = body.get('project_id'), body.get('provider'), body.get('model')
                 scope, text = body.get('scope'), body.get('text')
@@ -2739,7 +3111,9 @@ class Handler(BaseHTTPRequestHandler):
         from transport import MicuError
         from ai_platform.contracts.tools import ToolError
         from organization_store import OrganizationError
-        if isinstance(error, OrganizationError):
+        if isinstance(error, ValueError) and getattr(error, 'code', '') in ('revision', 'team_revision', 'team_settings_conflict', 'team_presets_conflict'):
+            self.respond(409, {'error': str(error)[:1000], 'code': error.code})
+        elif isinstance(error, OrganizationError):
             self.respond(error.status, {'error': str(error)[:1000], 'code': error.code})
         elif isinstance(error, ToolError):
             self.respond(409 if error.code in ('revision','busy','service_changed') else 400,

@@ -25,7 +25,7 @@ async function api(route,body){const response=await fetch(url+route,{method:body
   async function openPanel(){await page.evaluate(async id=>await loadChat(id),ids.chat_id);await env.menuClick(page,'#openHandoff');await page.waitForFunction(()=>!document.getElementById('autoHandoffEnabled').disabled);}
   await openPanel();assert(await page.locator('#autoHandoffEnabled').isChecked());assert((await page.locator('#autoHandoffHint').textContent()).includes('85%'));
   const scopeHint=await page.locator('#autoHandoffHint').textContent();
-  assert(scopeHint.includes('仅适用于原生 API 对话'));assert(scopeHint.includes('CLI 来源由其自身的上下文机制管理'));assert(!scopeHint.includes('适用于所有对话'));
+  assert(scopeHint.includes('仅限原生 API'));assert(scopeHint.includes('下一轮生效'));assert(!scopeHint.includes('适用于所有对话'));
   evidence.checks.push('automatic handoff defaults on, displays threshold and accurately limits scope to native API');
   await page.locator('#autoHandoffEnabled').uncheck();await page.waitForFunction(()=>!document.getElementById('autoHandoffEnabled').disabled);
   const query='/api/handoff?'+new URLSearchParams({chat_id:ids.chat_id,provider:'fixture',model:'gpt-fixture'});

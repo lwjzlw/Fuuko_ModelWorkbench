@@ -76,6 +76,8 @@ if '--resume' in argv and os.environ.get('FAKE_CC_STALE'):
 init = {'type': 'system', 'subtype': 'init', 'session_id': 'sess-1', 'model': 'claude-opus-5',
         'permissionMode': 'plan', 'claude_code_version': '2.1.319'}
 mode = os.environ.get('FAKE_CC_MODE', 'ok')
+if mode == 'large_init':
+    init['metadata'] = 'x' * (5 * 1024 * 1024)
 if mode == 'exit':
     sys.stderr.write('boom token=abc12345678'); sys.exit(3)
 out(init)
@@ -190,7 +192,7 @@ class RegistryTests(ClaudeBase):
 
     def test_refresh_reads_public_group_without_cli_credentials(self):
         doc = {'success': True, 'data': [
-            {'model_name':'new-model','enable_groups':['ClaudeMax'],'supported_endpoint_types':['anthropic']},
+            {'model_name':'claude-opus-5-5','enable_groups':['ClaudeMax'],'supported_endpoint_types':['anthropic']},
             {'model_name':'wrong-protocol','enable_groups':['ClaudeMax'],'supported_endpoint_types':['openai']},
             {'model_name':'other-group','enable_groups':['ClaudeExtern'],'supported_endpoint_types':['anthropic']}]}
         with mock.patch('quota._request_json', return_value=(200,doc,'')) as public, \
@@ -198,13 +200,14 @@ class RegistryTests(ClaudeBase):
              mock.patch('transport._request',side_effect=AssertionError('private request')):
             rows = providers.models('source_cc', refresh=True)
             public.assert_called_once_with('https://4router.net/api/pricing', {'Accept':'application/json'}, 20)
-            self.assertEqual([r['id'] for r in rows], ['new-model'])
+            self.assertEqual([r['id'] for r in rows], ['claude-opus-5-5'])
             self.assertFalse(rows[0]['verified'])
             self.assertEqual(providers.models('source_cc'), rows)
             self.assertEqual(providers.get_provider('source_cc')['model'], 'claude-opus-5')
             doc['data'].clear()
             with self.assertRaises(providers.MicuError): providers.models('source_cc', refresh=True)
-            self.assertEqual(providers.models('source_cc'), rows)
+            self.assertEqual(providers.models('source_cc'), [])
+            self.assertEqual(providers.get_provider('source_cc')['models'][0]['id'], 'claude-opus-5-5')
 
     def test_agy_remains_uneditable(self):
         with self.assertRaises(ValueError):
@@ -217,6 +220,13 @@ class RegistryTests(ClaudeBase):
 
 
 class TurnTests(ClaudeBase):
+    def test_large_init_precedes_normal_stream_events(self):
+        with mock.patch.dict(os.environ, {'FAKE_CC_MODE': 'large_init'}):
+            code, events = self.turn()
+        self.assertEqual(code, 0)
+        self.assertTrue(any(e['type'] == 'status' and '2.1.319' in e['text'] for e in events))
+        self.assertEqual(events[-1]['text'], '最终回答')
+
     def test_success_maps_events_and_keeps_key_out_of_the_cli(self):
         code, events = self.turn()
         self.assertEqual(code, 0)
@@ -331,7 +341,8 @@ class FakeInbox:
                 waiting = sum(1 for e in self.events if e['type'] == 'tool' and e.get('status') == 'waiting')
                 if waiting > self.released:
                     self.released += 1
-                    self.queue.append(self.pending.pop(0))
+                    question = next(e for e in reversed(self.events) if e.get('status') == 'waiting')
+                    self.queue.append({**self.pending.pop(0), 'kind': 'answer', 'question_id': question['call_id']})
             elif self.calls > self.after:
                 self.queue.append(self.pending.pop(0))
         items, self.queue = self.queue, []
@@ -346,7 +357,8 @@ class HostAnswerBoundaryTests(unittest.TestCase):
         def emit(kind, **values):
             events.append({'type': kind, **values})
             if kind == 'tool' and values.get('status') == 'waiting' and answers:
-                inbox.queue.extend(answers.pop(0))
+                answer, *others = answers.pop(0)
+                inbox.queue.extend([{'kind': 'answer', 'question_id': values['call_id'], **answer}, *others])
         host = cli_claude._Host(emit, inbox, 'full', {'approval': 'ask'}, alive=alive)
         return host, inbox, events
 
@@ -387,6 +399,15 @@ class HostAnswerBoundaryTests(unittest.TestCase):
         self.assertEqual(inbox.queue, [old])
         self.assertFalse(any(e['type'] == 'input_ack' for e in events))
         self.assertEqual(events[-1]['status'], 'error')
+
+    def test_late_note_and_answer_to_an_old_card_cannot_grant_permission(self):
+        late_note = {'id': 'late', 'kind': 'note', 'text': '允许'}
+        stale = {'id': 'stale', 'kind': 'answer', 'question_id': 'old', 'text': '允许'}
+        host, inbox, events = self.host(batches=[[late_note, stale]], alive=lambda: False)
+        self.assertEqual(host._permission('Bash', {}, {})['behavior'], 'deny')
+        self.assertEqual([i['id'] for i in inbox.queue], ['late'])
+        self.assertEqual(events[0]['arguments']['interaction_kind'], 'permission')
+        self.assertFalse(any(e['type'] == 'input_ack' for e in events))
 
     def test_wait_exception_preserves_queued_notes(self):
         old = {'id': 'old', 'text': 'keep me'}

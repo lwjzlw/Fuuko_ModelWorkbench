@@ -50,16 +50,18 @@ server=http.createServer(async(req,res)=>{try{
   const options=await page.locator('#projectFilter option').allTextContents();
   assert.deepEqual(options,['全部项目','主项目','其他项目','辅助工作…'],options.join('|'));
   assert.equal(await page.locator('[data-chat-id="c2"]').count(),0,'辅助工作 chats are not listed');
-  // Kimi-style "send now": the hint says it interrupts, and the receipt says the model got it.
+  // Kimi-style "send now": the hint says it interrupts. HTTP acceptance is still pending CLI acknowledgement.
   await page.locator('[data-chat-id="c1"]').click();await page.waitForFunction(()=>document.querySelector('#send').textContent==='补充');
   assert.equal(await page.locator('#prompt').getAttribute('placeholder'),'补充会立即打断当前轮次并马上发送…');
+  assert.equal(await page.locator('#alternateDelivery').isHidden(),true,'legacy gateway retains its original default');
   // A CLI that takes images lets the follow-up carry one (desktop "补充带图"); the sent file leaves the draft.
   assert.equal(await page.locator('#attach').isDisabled(),false);
   await page.setInputFiles('#fileInput',{name:'shot.png',mimeType:'image/png',buffer:Buffer.from('89504e470d0a1a0a','hex')});
   await page.waitForFunction(()=>document.querySelector('#draftFiles .draft-file')?.dataset.status==='ready');
   await page.locator('#prompt').fill('改成表格');await page.locator('#send').click();
-  await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已交给模型');assert.equal(inputs[0].text,'改成表格');
+  await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已提交，等待 CLI 接收');assert.equal(inputs[0].text,'改成表格');
   assert.deepEqual(inputs[0].attachment_ids,['att-shotpng']);await page.waitForFunction(()=>document.querySelector('#draftFiles').hidden);
+  assert.equal(inputs[0].send_now,undefined,'legacy request does not contain the new control field');
   await page.screenshot({path:path.join(output,'send-now.png')});
   // Back gesture (APP 1.3.4 calls window.mwBack): one layer at a time, and only the list lets the app leave.
   assert.equal(await page.evaluate(()=>window.mwBack()),true);await page.waitForFunction(()=>!document.querySelector('#workspace').classList.contains('show-chat'));
@@ -81,7 +83,7 @@ server=http.createServer(async(req,res)=>{try{
   await page.waitForFunction(()=>document.querySelector('#prompt').placeholder==='补充会在当前 CLI 轮次结束后送达…');
   assert.equal(await page.locator('#attach').isDisabled(),true,'no attachments where the CLI link cannot carry images');
   await page.locator('#prompt').fill('顺便看下日志');await page.locator('#send').click();
-  await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已排队，当前步骤结束后送达');assert.equal(inputs[1].attachment_ids,undefined);
+  await page.waitForFunction(()=>document.querySelector('#toast').textContent==='补充已排队，等待 CLI 接收');assert.equal(inputs[1].attachment_ids,undefined);
   // New chats offer the main projects only.
   await page.locator('#back').click();await page.locator('#newChat').click();
   assert.deepEqual(await page.locator('#newProject option').allTextContents(),['主项目','其他项目']);

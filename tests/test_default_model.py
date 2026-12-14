@@ -64,6 +64,31 @@ class DefaultModelTests(unittest.TestCase):
         default_model.save(self.data, {'provider': '', 'model': ''}, SOURCES)
         self.assertEqual(json.loads((self.data / 'settings.json').read_text(encoding='utf-8')), {'default_mode': 'full'})
 
+    def test_projected_picker_preserves_saved_preferences_and_resolves_variants(self):
+        before = {'default_provider': 'old', 'default_model': 'gpt-4o-mini', 'default_model_chosen': True}
+        path = self.data / 'settings.json'
+        path.write_text(json.dumps(before), encoding='utf-8')
+        sources = [
+            {'id': 'old', 'configured': True, 'picker_filtered': True, 'picker_unavailable': True,
+             'model':'gpt-4o-mini', 'models':[]},
+            {'id': 'new', 'configured': True, 'picker_filtered': True, 'model': 'gemini-4-carbon-high',
+             'models':[{'id':'gemini-4-carbon', 'effort_variants':{'high':'gemini-4-carbon-high'}}]}]
+        self.assertEqual(default_model.effective(self.data, sources),
+                         {'provider':'new', 'model':'gemini-4-carbon', 'source':'auto'})
+        with self.assertRaisesRegex(ValueError, 'Agent'):
+            default_model.save(self.data, {'provider':'old', 'model':'gpt-4o-mini'}, sources)
+        self.assertEqual(json.loads(path.read_text()), before)
+        saved = {**before, 'default_provider':'new', 'default_model':'gemini-4-carbon-high'}
+        path.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(default_model.effective(self.data, sources),
+                         {'provider':'new', 'model':'gemini-4-carbon-high', 'source':'user'})
+
+    def test_cold_builtin_default_needs_a_declared_eligible_id(self):
+        source = {'id':'built', 'protocol':'cli_codex', 'builtin':True, 'models_loaded':False,
+                  'picker_filtered':True, 'configured':True, 'model':'gpt-6.2-sol', 'models':[]}
+        self.assertEqual(default_model.effective(self.data, [source])['model'], 'gpt-6.2-sol')
+        self.assertEqual(default_model.effective(self.data, [{**source, 'model':'gpt-4o-mini'}])['provider'], '')
+
     def test_damaged_settings_file(self):
         (self.data / 'settings.json').write_text('{broken', encoding='utf-8')
         self.assertEqual(default_model.effective(self.data, SOURCES)['source'], 'auto')

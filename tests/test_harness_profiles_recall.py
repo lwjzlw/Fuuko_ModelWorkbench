@@ -1,5 +1,6 @@
 """Offline harness profile and retrieval-quality contracts; synthetic data only."""
 import copy
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +20,58 @@ def source(protocol='anthropic', **fields):
             'auth': {'mode': 'none'}, 'model': 'exact-model', **fields}
 
 
+class NativeHarnessSettingsTests(unittest.TestCase):
+    def test_exact_override_and_source_isolation_without_transport_changes(self):
+        defaults = {'style': 'guided', 'steering': 'next_step', 'verification': 'classic', 'readback': 'advisory'}
+        builtins = {'style': 'balanced', 'steering': 'immediate', 'verification': 'targeted', 'readback': 'adaptive'}
+        harness = {'default': defaults, 'models': {'off-catalog': {'style': 'autonomous', 'verification': 'off'},
+                                                  'exact-model': builtins, 'empty': {}}}
+        for protocol in providers.PROTOCOLS:
+            raw = source(protocol, model_overrides={'off-catalog': {'max_output_tokens': 12345}})
+            legacy = providers.normalize(raw)
+            item = providers.normalize({**raw, 'harness': harness})
+            self.assertEqual(providers.normalize(item), item)
+            self.assertNotIn('empty', item['harness']['models'])
+            self.assertEqual(providers.native_harness_for(item, 'exact-model'), builtins)
+            merged = providers.native_harness_for(item, 'off-catalog')
+            self.assertEqual(merged, {**defaults, 'style': 'autonomous', 'verification': 'off'})
+            merged.clear()
+            self.assertEqual(providers.native_harness_for(item, 'off-catalog')['style'], 'autonomous')
+            self.assertEqual(providers.native_harness_for(item, 'OFF-CATALOG'), defaults)
+            self.assertEqual(providers.native_harness_for(legacy, 'exact-model'), {})
+            self.assertEqual(providers.normalize({**legacy, 'harness': {'default': {}, 'models': {}}}), legacy)
+            self.assertEqual(providers.effective_provider(item, 'off-catalog'),
+                             providers.effective_provider(legacy, 'off-catalog'))
+        self.assertEqual(providers.native_harness_for({'protocol': 'cli_codex', 'harness': harness}, 'exact-model'), {})
+        self.assertNotIn('harness', providers.normalize(source('cli_claude', harness=harness)))
+
+    def test_malformed_harness_rejected_on_save_and_tolerated_on_load(self):
+        for bad in (None, [], True, {'user_prompt': 'x'}, {'default': None}, {'models': []},
+                    {'default': {'style': 'unknown'}}, {'default': {'verification': True}},
+                    {'default': {'steering': []}}, {'default': {'readback': {}}},
+                    {'models': {'off-catalog': {'api_key': 'x'}}}, {'models': {'bad': 'classic'}},
+                    *({'models': {key: {}}} for key in ('*', 'x*', ' x', 'x ', 'x\n', '', 'x' * 257))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                providers.normalize(source(harness=bad))
+            providers.normalize(source(harness=bad), strict_optional=False)
+        partial = providers.normalize(source(harness={'default': {'style': 'guided', 'new': 3},
+            'models': {'*': {}, 'x': {'readback': 'classic', 'style': None}}}), strict_optional=False)
+        self.assertEqual(providers.native_harness_for(partial, 'x'), {'style': 'guided', 'readback': 'classic'})
+
+    def test_save_read_clear_without_touching_other_sources(self):
+        with tempfile.TemporaryDirectory(prefix='agent-pref-') as tmp, patch.object(providers, '_DATA', Path(tmp)), \
+                patch.object(providers, '_builtin_cli', return_value=None):
+            harness = {'models': {'custom/id': {'style': 'classic', 'verification': 'off'}}}
+            saved = providers.save_provider(source(harness=harness))
+            self.assertEqual(saved['harness'], harness)
+            providers.save_provider(source(id='second'))
+            self.assertEqual(providers.native_harness_for(providers.get_provider('second'), 'custom/id'), {})
+            item = providers.get_provider('synthetic')
+            self.assertEqual(item['harness'], harness)
+            providers.save_provider({**item, 'harness': {}})
+            self.assertNotIn('harness', providers.get_provider('synthetic'))
+
+
 class ModelProfileTests(unittest.TestCase):
     def test_legacy_sources_keep_unknown_window_and_existing_budgets(self):
         for protocol in providers.PROTOCOLS:
@@ -27,7 +80,12 @@ class ModelProfileTests(unittest.TestCase):
             self.assertEqual(effective, item)
             self.assertEqual(effective['context_window_tokens'], 0)
             self.assertEqual(effective['model_overrides'], {})
-            self.assertEqual(providers.context_budget(effective), 150000)
+            # 2026-12-06: no window is written into the record; the policy marks the
+            # long-context assumption instead of the former 150,000-character fallback.
+            policy = providers.context_policy(effective)
+            self.assertEqual((policy['window_source'], policy['window_tokens']),
+                             ('assumed', providers.ASSUMED_CONTEXT_WINDOW_TOKENS))
+            self.assertIsNone(providers.context_budget(effective))
             self.assertEqual(providers.output_budget(effective), 32000)
 
     def test_anthropic_effort_accepts_documented_values_only(self):
@@ -85,9 +143,41 @@ class ModelProfileTests(unittest.TestCase):
             model_overrides={'exact-model': {'context_window_tokens': 0, 'context_chars': 0, 'max_output_tokens': 0}}))
         effective = providers.effective_provider(item, 'exact-model')
         self.assertEqual(effective['context_window_tokens'], 0)
-        self.assertEqual(providers.context_budget(effective), providers.DEFAULT_CONTEXT_CHARS)
+        # Reset to automatic: the assumption is labelled as such, never reported as a known window.
+        self.assertEqual(providers.context_policy(effective)['window_source'], 'assumed')
+        self.assertEqual(providers.context_window_for(effective), 0)
+        self.assertIsNone(providers.context_budget(effective))
         self.assertEqual(providers.output_budget(effective), providers.DEFAULT_MAX_OUTPUT_TOKENS)
         self.assertEqual(providers.normalize(item), item)
+
+    def test_service_tier_validation_and_non_strict_read_tolerance(self):
+        for protocol in ('responses', 'chat_completions'):
+            for tier in providers.SERVICE_TIERS:
+                item = providers.normalize(source(protocol, options={'service_tier': tier},
+                    model_overrides={'exact-model': {'options': {'service_tier': tier}}}))
+                self.assertEqual(item['options'], {'service_tier': tier})
+                self.assertEqual(providers.effective_provider(item, 'exact-model')['options'], {'service_tier': tier})
+        for bad_tier in ('fast', 'standard', '', None, 123, True):
+            with self.subTest(bad_tier=bad_tier), self.assertRaises(ValueError):
+                providers.normalize(source('responses', options={'service_tier': bad_tier}))
+        with self.assertRaises(ValueError):
+            providers.normalize(source('anthropic', options={'service_tier': 'ultrafast'}))
+        with self.assertRaises(ValueError):
+            providers.normalize(source('anthropic', model_overrides={'exact-model': {'options': {'service_tier': 'ultrafast'}}}))
+        with tempfile.TemporaryDirectory(prefix='opts-read-') as tmp, patch.object(providers, '_DATA', Path(tmp)), \
+                patch.object(providers, '_builtin_cli', return_value=None):
+            record = providers.normalize(source('responses', options={'service_tier': 'ultrafast'},
+                model_overrides={'exact-model': {'options': {'reasoning': {'effort': 'high'}}}}))
+            raw_record = copy.deepcopy(record)
+            raw_record['options']['future_option'] = {'x': 1}
+            raw_record['model_overrides']['exact-model']['options']['future_model_opt'] = True
+            (Path(tmp) / 'providers.json').write_text(
+                json.dumps({'schema_version': 1, 'providers': [raw_record]}), encoding='utf-8')
+            loaded = providers.get_provider('synthetic')
+            self.assertEqual(loaded['options'], {'service_tier': 'ultrafast'})
+            self.assertEqual(loaded['model_overrides']['exact-model']['options'], {'reasoning': {'effort': 'high'}})
+            with self.assertRaises(ValueError):
+                providers.save_provider(raw_record)
 
 
 class RetrievalQualityTests(unittest.TestCase):

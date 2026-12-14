@@ -47,7 +47,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 (async()=>{
   // Static wiring: entry buttons, link strip, picker dialog, updateView hook and theme-safe CSS.
   for(const id of ['continueChat','linkOldChat','chatLinks','chatLinkActions','linkChatDialog','linkChatSearch','linkChatList'])assert(html.includes(`id="${id}"`),'index.html missing #'+id);
-  assert(html.includes('在新对话中接续')&&html.includes('关联旧对话'));
+  assert(html.includes('另开关联对话')&&html.includes('关联旧对话'));
   assert(/function updateView\(\)\{[^\n]*renderChatLinks\(\)/.test(source),'updateView must render chat links');
   assert(css.includes('.chat-link-chip')&&!/\.chat-link[^{]*\{[^}]*#[0-9a-f]{3,6}/i.test(css),'chat link styles must use theme variables');
 

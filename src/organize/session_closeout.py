@@ -7,11 +7,14 @@ import uuid
 CATEGORIES = ('code', 'config', 'mixed', 'analysis', 'artifact')
 FIELDS = {'action','category','summary','changes','checks','backups','activation','pending','next_action','limit','work_path','work_node'}
 BOUNDARY = '助手声明不是用户验收；回执仅核对来源及显式失败，不证明摘要语义。无回执为声明/未核验；不自动完成、归档或删除。'
-SECRET = re.compile(r'(?i)(-----BEGIN [\w ]*PRIVATE KEY|\bBearer\s+\S+|\b(?:sk|ghp|github_pat)[-_][\w-]{12,}|\bAKIA[A-Z0-9]{16}|(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|密码|密钥|令牌)\s*[=:：]\s*\S+|\w+://[^\s/]+:[^\s/@]+@)')
+SECRET = re.compile(r'(?i)(-----BEGIN [\w ]*PRIVATE KEY|\bBearer\s+\S+|\b(?:sk|ghp|github_pat)[-_][\w-]{12,}|\bAKIA[A-Z0-9]{16}|(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|密码|密钥|令牌)\s*[=:：]\s*\S+|(?<!\w)\w+://[^\s/]+:[^\s/@]+@)')
 PRIVATE = {'.ssh','.aws','.azure','.kube','.gnupg','.codex','.kimi','.kimi-code','.claude','credentials','secrets','auth.json','.npmrc','.pypirc'}
 
 
-def text(value, field, maximum=2000, required=False):
+def text(value, field, maximum=None, required=False):
+    # The encoded record shares one transport budget across its fields.
+    if maximum is None:
+        maximum = MAX_PAYLOAD_CHARS
     if not isinstance(value,str) or len(value)>maximum or any(ord(c)<32 and c not in '\n\t' for c in value) or (required and not value.strip()):
         raise ValueError(field+' 类型或长度无效。')
     parts = re.split(r'[\\/\s]+',value.lower())
@@ -21,8 +24,8 @@ def text(value, field, maximum=2000, required=False):
 
 
 def strings(value, field, paths=False):
-    if not isinstance(value,list) or len(value)>100:
-        raise ValueError(field+' 须为最多100项列表。')
+    if not isinstance(value,list):
+        raise ValueError(field+' 须为列表。')
     out=[text(v,field,required=True) for v in value]
     if paths:
         for v in out:
@@ -69,8 +72,8 @@ def failed(value):
 
 
 def checks(native,db,raw):
-    if not isinstance(raw,list) or len(raw)>100:
-        raise ValueError('checks须为最多100项列表。')
+    if not isinstance(raw,list):
+        raise ValueError('checks须为列表。')
     out=[]
     for c in raw:
         if not isinstance(c,dict) or set(c)-{'status','summary','message_id','call_id'} or c.get('status') not in ('passed','failed','not_run'):
@@ -152,12 +155,12 @@ def call(native,args):
         raise ValueError('record必须提供category和summary。')
     graph=getattr(native.store,'work_graph',None)
     if action=='record' and graph is not None:
-        # Validate where the record will be filed before saving it, so a bad path never leaves a saved record behind an error.
-        import work_graph
-        if args.get('work_path'):
-            work_graph.split_path(args['work_path'])
-        if args.get('work_node'):
-            graph.node(args['work_node'])
+        if 'work_path' in args and 'work_node' in args:
+            raise ValueError('work_node 与 work_path 二选一。')
+        for key in ('work_path', 'work_node'):
+            if key in args and (not isinstance(args[key], str) or not args[key].strip()):
+                from organization_store import OrganizationError
+                raise OrganizationError('arguments', '请给出有效工作节点或省略该字段。')
     with native.store._connection() as db:
         db.execute('BEGIN IMMEDIATE')
         p,c,m,provider,model,run=context(native,db)
@@ -191,17 +194,13 @@ def call(native,args):
         db.execute('''INSERT INTO task_closeouts
             (id,project_id,chat_id,message_id,provider,model,run_id,item_id,category,payload,created_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(identity,p,c,m,provider,model,run,item,category,encoded,stamp))
-    if graph is not None:
-        # File the record in the work tree by content (work_path), not by the chat or project it happened in.
-        try:
-            filed=graph.file_closeout(identity,p,c,payload,args.get('work_path') or None,args.get('work_node') or None)
-        except Exception as error:  # the record is saved; filing can be done later from the work map
-            filed={'unfiled':True,'error':str(error)[:300]}
-        acknowledgement['work_node']=filed or {'unfiled':True,'note':'未指定 work_path 且本会话还没有对应工作节点：记录在“待归入”，用户可在工作地图中归入。'}
-    if item and getattr(native.store,'work_tree',None) is not None:
-        try:
-            # Goal next step / pending / state follow the newest closeout; never marks it done.
-            native.store.work_tree.apply_closeout(item,payload)
-        except Exception:
-            pass  # The closeout itself is committed; the goal summary is derived convenience.
+        # File the exact record under the same lock. A rejected or stale address
+        # must never leave an invisible contribution behind a failed tool call.
+        if graph is not None:
+            filed=graph.file_closeout(identity,p,c,payload,args.get('work_path'),args.get('work_node'),db=db,
+                                      snapshot=getattr(native,'_work_snapshot',None))
+            acknowledgement['work_node']=filed or {'unfiled':True,'note':'待归入。本条是本轮唯一收尾时，可在本轮用 session_organize 补上 work_path。'}
+            validate_result(acknowledgement)
+        if item and getattr(native.store,'work_tree',None) is not None:
+            native.store.work_tree.apply_closeout(item,payload,db=db)
     return acknowledgement

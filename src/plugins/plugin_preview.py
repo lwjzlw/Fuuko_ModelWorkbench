@@ -1,7 +1,7 @@
 """网页预览工具包（toolbox pack ``preview``）。
 
 - page_screenshot：用本机无界面 Edge/Chrome 渲染 HTML 文件或网址并截图，图片随本批工具结果
-  一起交给模型查看，形成“写、看、改”的循环。只在模型支持图片输入时提供。
+  一起交给模型查看，形成“写、看、改”的循环。项目组按实际调用观察能力。
 
 截图用一次性浏览器配置目录，不读取用户浏览器的登录资料；结束后删除该临时目录。
 """
@@ -28,8 +28,6 @@ BROWSERS = (
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
     r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
 )
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_IMAGES_PER_STEP = 4
 TIMEOUT_SECONDS = 60
 
 SPECS = {'preview': [
@@ -37,7 +35,7 @@ SPECS = {'preview': [
      'description': ('用无界面浏览器渲染本地 HTML 文件或 http(s) 网址并截图；截图随本批工具结果附给你查看，'
                      '用于检查前端页面的排版、配色和动画某一时刻的效果，看完再改。只截视口；需要长页面时调大 height。'
                      '只读项目使用静态预览，禁脚本和外部资源；动态页面需完全访问。'
-                     '每步最多 4 张。save_to 可把 PNG 另存到项目里给用户看（仅完全访问模式）。'),
+                     'save_to 可把 PNG 另存到项目里给用户看（仅完全访问模式）。'),
      'parameters': {'type': 'object', 'properties': {
          'target': {'type': 'string', 'description': 'HTML 文件路径（项目内相对或绝对）或 http(s) 网址'},
          'width': {'type': 'integer', 'description': '视口宽度，默认 1280，范围 320–3840'},
@@ -70,9 +68,16 @@ def image_capable(model):
         return False
 
 
+def team_capability_observation(native):
+    """Team permission changes capability discovery, never tool access scope."""
+    request = getattr(native, 'request', {})
+    return bool(isinstance(request, dict) and (request.get('team_context') or request.get('team_bridge'))
+                or getattr(native, 'team_bridge', False))
+
+
 def available(native):
     return (hasattr(native, 'queue_image') and find_browser() is not None
-            and image_capable(getattr(native, 'model', '')))
+            and (team_capability_observation(native) or image_capable(getattr(native, 'model', ''))))
 
 
 def call(native, name, arguments):
@@ -252,13 +257,16 @@ def _png_output(path):
     """Accept only a fully written, CRC-valid PNG ending in IEND."""
     try:
         with path.open('rb') as source:
-            raw = source.read(MAX_IMAGE_BYTES + 1)
+            raw = source.read()
     except OSError:
         return None, 'missing_output'
-    if len(raw) > MAX_IMAGE_BYTES:
-        return None, 'image_too_large'
+    return (raw, None) if valid_png(raw) else (None, 'incomplete_or_invalid_png')
+
+
+def valid_png(raw):
+    """Verify the signature, chunk boundaries, CRCs and final IEND."""
     if not raw.startswith(b'\x89PNG\r\n\x1a\n'):
-        return None, 'incomplete_or_invalid_png'
+        return False
     cursor, image_data = 8, False
     while cursor + 12 <= len(raw):
         length = int.from_bytes(raw[cursor:cursor + 4], 'big')
@@ -274,10 +282,10 @@ def _png_output(path):
         image_data = image_data or kind == b'IDAT'
         if kind == b'IEND':
             if length == 0 and end == len(raw) and image_data:
-                return raw, None
+                return True
             break
         cursor = end
-    return None, 'incomplete_or_invalid_png'
+    return False
 
 
 def _render_screenshot(browsers, scratch, url, boundary, width, height, wait_ms, deadline):
@@ -341,8 +349,6 @@ def screenshot(native, arguments):
         if not isinstance(save_to, str) or not save_to.lower().endswith('.png'):
             raise ValueError('save_to 须是 .png 文件路径。')
         save_to = native.path(save_to, write=True)
-    if len(getattr(native, '_pending_images', [])) >= MAX_IMAGES_PER_STEP:
-        raise ValueError(f'每步最多附 {MAX_IMAGES_PER_STEP} 张截图；先看完这批再继续。')
     browsers = find_browsers()
     if not browsers:
         raise ValueError('本机没有找到 Edge 或 Chrome。')

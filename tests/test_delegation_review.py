@@ -295,17 +295,15 @@ class DevCopyFailurePolicyTests(unittest.TestCase):
             time.sleep(.05)
         return run
 
-    def test_second_top_level_full_chat_fails_instead_of_writing_shared_tree(self):
+    def test_second_top_level_full_chat_does_not_require_available_copy_backend(self):
         self.app.runs['dummy-peer'] = {'id': 'dummy-peer', 'chat_id': 'other', 'status': 'running', 'process': None,
                                        'mode': 'full', 'project_id': self.project['id'], 'events': []}
-        run = self.send('WRITE:out.txt|must not land')
-        self.assertEqual(run['status'], 'error')
-        self.assertIn('未能创建开发副本', run['final_content'])
-        self.assertIn('没有改为在共享目录', run['final_content'])
-        self.assertFalse((self.project_dir / 'out.txt').exists())
-        self.assertIsNone(run.get('process'))   # worker never started
-        self.assertEqual(run['termination_code'], 'dev_copy_unavailable')
-        self.assertTrue(any(e.get('stage') == 'dev_copy' for e in run['events']))
+        run = self.send('WRITE:out.txt|shared write')
+        self.assertEqual(run['status'], 'complete', run.get('final_content'))
+        self.assertEqual((self.project_dir / 'out.txt').read_text(encoding='utf-8'), 'shared write')
+        self.assertEqual(self.calls, [])
+        self.assertNotIn('dev_copy_plan', run)
+        self.assertFalse(any(e.get('stage') == 'dev_copy' for e in run['events']))
         self.assertEqual(self.app._executing_count(), 1)   # only the dummy peer holds a slot
 
     def test_full_children_settle_failed_with_reason_and_release_slots(self):

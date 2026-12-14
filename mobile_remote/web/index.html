@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="markdown.css">
   <script src="vendor/katex/katex.min.js" defer></script>
   <script src="markdown.js" defer></script>
+  <script src="cli-receipts.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -76,7 +77,7 @@
       <button id="back" class="icon-button" type="button" aria-label="返回会话列表"><svg class="icon"><use href="#i-back"/></svg></button>
       <div class="conversation-title">
         <h2 id="chatTitle">选择一个会话</h2>
-        <p id="chatMeta" class="hint">由电脑上的 MW 执行</p>
+        <button id="chatMeta" class="hint chat-model-link" type="button" aria-label="选择当前会话模型" disabled>由电脑上的 MW 执行</button>
       </div>
       <button id="openFiles" class="icon-button" type="button" aria-label="查看电脑上的文件" title="查看文件"><svg class="icon"><use href="#i-file"/></svg></button>
       <button id="chatOptions" class="icon-button" type="button" aria-label="会话设置" title="会话设置"><svg class="icon"><use href="#i-more"/></svg></button>
@@ -146,6 +147,7 @@
   </div>
   <nav class="settings-tabs" aria-label="设置类别">
     <button type="button" data-settings-tab="connection" aria-current="page">连接</button>
+    <button type="button" data-settings-tab="reading">阅读</button>
     <button type="button" data-settings-tab="updates">更新</button>
     <button type="button" data-settings-tab="processes">进程</button>
     <button type="button" data-settings-tab="quota">额度</button>
@@ -157,7 +159,7 @@
         <div><dt>连接状态</dt><dd id="settingsConnectionState">未连接</dd></div>
         <div><dt>上次同步</dt><dd id="settingsSyncTime">尚未同步</dd></div>
         <div><dt>APP 版本</dt><dd id="installedAppVersion">旧版或无法识别</dd></div>
-        <div><dt>界面版本</dt><dd id="installedWebVersion">1.9.1</dd></div>
+        <div><dt>界面版本</dt><dd id="installedWebVersion">1.11.0</dd></div>
       </dl>
       <button id="reconnect" type="button">重新连接并同步</button>
       <section class="surface-group notify-card" aria-labelledby="notifyTitle">
@@ -182,6 +184,27 @@
         <button id="logout" class="danger" type="button">退出并清除缓存</button>
         <p class="hint">清除此设备的口令、消息缓存和草稿。电脑记录保留。</p>
       </div>
+    </section>
+    <section id="settings-reading" class="settings-panel" aria-label="阅读设置" hidden>
+      <section class="surface-group reading-card" aria-labelledby="readingSizeTitle">
+        <h2 id="readingSizeTitle">正文字号</h2>
+        <div class="read-options" role="group" aria-labelledby="readingSizeTitle">
+          <button type="button" data-reading-size="compact" aria-pressed="false">紧凑</button>
+          <button type="button" data-reading-size="standard" aria-pressed="true">标准</button>
+          <button type="button" data-reading-size="large" aria-pressed="false">大</button>
+        </div>
+        <h2 id="readingFontTitle">正文字体</h2>
+        <div class="read-options" role="group" aria-labelledby="readingFontTitle">
+          <button type="button" data-reading-font="system" aria-pressed="true">系统</button>
+          <button type="button" data-reading-font="sans" aria-pressed="false">黑体</button>
+          <button type="button" data-reading-font="serif" aria-pressed="false">宋体</button>
+        </div>
+        <div id="readingSample" class="reading-sample" aria-label="预览">
+          <h3>预览</h3>
+          <p>长回复的正文用这里的字号和字体显示，标题、列表、表格和代码随之等比缩放。行内代码如 <code>npm test</code> 与正文一样清楚。</p>
+        </div>
+        <p class="hint">只保存在此设备，退出登录后仍保留；电脑端在“界面配色 → 阅读”中单独设置。</p>
+      </section>
     </section>
     <section id="settings-updates" class="settings-panel" aria-label="更新设置" hidden>
       <dl class="setting-facts surface-group">
@@ -225,7 +248,7 @@
       <p id="quotaStatus" class="settings-status" role="status"></p>
       <div id="quotaAttention" class="quota-attention" hidden></div>
       <div id="quotaList" class="quota-list"></div>
-      <p class="hint quota-footnote">打开只显示电脑缓存，点刷新才向来源查询。同一站点的来源归为一组，读数完全一致时合并显示；各账户额度不相加。</p>
+      <p class="hint quota-footnote">打开显示电脑缓存，刷新才查询；同站点同读数合并，不相加。</p>
     </section>
   </div>
 </section>
@@ -262,8 +285,7 @@
   <form id="chatForm">
     <div class="section-heading"><h2>会话设置</h2><button type="button" data-close="chatDialog">关闭</button></div>
     <label for="editTitle">标题</label><input id="editTitle" maxlength="200" required>
-    <label for="editProvider">模型来源</label><select id="editProvider" required></select>
-    <label for="editModel">模型</label><input id="editModel" list="editModelOptions" required autocomplete="off"><datalist id="editModelOptions"></datalist>
+    <div id="editPickerSlot"></div>
     <p id="editHint" class="hint">任务由电脑上的 MW 执行。</p>
     <div class="dialog-actions"><button id="archiveChat" type="button">归档会话</button><button id="saveChat" type="submit" class="primary">保存</button></div>
   </form>
@@ -272,8 +294,23 @@
   <form id="newForm">
     <div class="section-heading"><h2>新会话</h2><button type="button" data-close="newDialog" aria-label="关闭新会话">关闭</button></div>
     <label for="newProject">项目</label><select id="newProject" required></select>
-    <label for="newProvider">模型来源</label><select id="newProvider" required></select>
-    <label for="newModel">模型</label><input id="newModel" list="modelOptions" required autocomplete="off" placeholder="选择或输入模型 ID"><datalist id="modelOptions"></datalist>
+    <div id="newPickerSlot">
+      <fieldset id="modelPicker">
+        <legend>模型或项目组</legend>
+        <button id="pickerToggle" type="button" aria-expanded="false" aria-controls="pickerPanel">选择模型</button>
+        <div id="pickerPanel" hidden>
+          <input id="pickerSearch" type="search" aria-label="搜索模型或项目组" placeholder="搜索模型、来源或项目组" autocomplete="off">
+          <div class="picker-filters">
+            <select id="pickerKind" aria-label="来源类别"><option value="">全部类别</option><option value="team">项目组</option><option value="api">工作台 API</option><option value="cli">外部 CLI</option><option value="cli_api">CLI + 外部 API</option></select>
+            <select id="pickerSource" aria-label="筛选模型来源"></select>
+            <select id="pickerFamily" aria-label="模型系列"><option value="">全部系列</option><option>Claude</option><option>GPT</option><option>Grok</option><option>Gemini</option><option>DeepSeek</option><option>Kimi</option><option>Qwen</option><option>其他</option></select>
+          </div>
+          <div class="picker-toolbar"><span id="pickerCount" class="hint"></span><button id="pickerRefresh" type="button">刷新目录</button></div>
+          <div id="pickerList" class="picker-list" aria-label="可选模型和项目组"></div>
+          <p id="pickerStatus" class="hint" role="status" hidden></p>
+        </div>
+      </fieldset>
+    </div>
     <label for="newTitle">会话标题（可选）</label><input id="newTitle" maxlength="200" placeholder="新对话">
     <p id="newHint" class="hint"></p>
     <div class="dialog-actions"><button id="create" type="submit" class="primary">创建会话</button></div>

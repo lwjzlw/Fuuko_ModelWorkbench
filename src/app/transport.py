@@ -4,7 +4,7 @@ _request is a single attempt; AgentSession uses _request_with_retry, which
 resends after transient network/gateway errors per the source retry policy.
 """
 from __future__ import annotations
-import base64, binascii, copy, errno, hashlib, http.client, json, re, socket, ssl, time
+import base64, binascii, copy, errno, hashlib, http.client, json, re, socket, ssl, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 import providers as registry
@@ -17,13 +17,23 @@ from ai_platform.agent_runtime import native_session as _session_runtime
 
 MicuError = registry.MicuError
 configure, providers = registry.configure, registry.providers
-MAX_BYTES = 8 * 1024 * 1024
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
-MAX_MESSAGE_TEXT_BYTES = 40 * 1024 * 1024
-MAX_IMAGES_PER_MESSAGE = 8
-MAX_IMAGES = 64
+# The shared reader accepts an integer byte bound. Use the Python process index range.
+MAX_BYTES = sys.maxsize
 IMAGE_MIME_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
+_CAPABILITY_MODE = threading.local()
+
+
+def set_capability_observation_mode(enabled):
+    """Team runs try configured protocols instead of gating on model metadata.
+
+    Scope is this thread; newly created sessions capture the setting. Payload
+    shape, MIME signatures and permissions are validated.
+    """
+    _CAPABILITY_MODE.enabled = bool(enabled)
+
+
+def capability_observation_mode():
+    return bool(getattr(_CAPABILITY_MODE, 'enabled', False))
 
 # TCP keepalive: a connection silently dropped by sleep/resume, a Wi-Fi switch
 # or a NAT/relay timeout fails within ~1-2 minutes (then the normal retry
@@ -363,15 +373,15 @@ def _image_mime(raw):
 def _message_text(value, name, empty=False):
     if not isinstance(value, str) or '\x00' in value or (not empty and not value.strip()):
         raise ValueError(name + '无效。')
-    if len(value) > MAX_MESSAGE_TEXT_BYTES or len(value.encode('utf-8')) > MAX_MESSAGE_TEXT_BYTES:
-        raise MicuError('message_size', '单条消息文本超过 40 MiB 传输资源限制。')
     return value
 
 
-def _prepare_messages(messages, protocol, metadata):
+def _prepare_messages(messages, protocol, metadata, *, allow_unverified=None):
     """Validate common blocks and map to wire format without file paths or downloads."""
-    prepared, total_bytes, total_images = [], 0, 0
-    family = registry.model_metadata(metadata['id'])['family']
+    prepared = []
+    if allow_unverified is None:
+        allow_unverified = capability_observation_mode()
+    family = '' if allow_unverified else registry.model_metadata(metadata['id'])['family']
     for message in messages:
         if not isinstance(message, dict) or message.get('role') not in ('user', 'assistant'): raise ValueError('消息角色无效。')
         role, content = message['role'], message.get('content')
@@ -379,15 +389,12 @@ def _prepare_messages(messages, protocol, metadata):
             _message_text(content, '消息')
             prepared.append(copy.deepcopy(message))
             continue
-        if not isinstance(content, list) or not content or len(content) > 128: raise MicuError('media_format', '消息内容须为文本或最多 128 个文本/图片块。')
-        blocks, text_bytes, images = [], 0, 0
+        if not isinstance(content, list) or not content: raise MicuError('media_format', '消息内容须为文本或非空的文本/图片块列表。')
+        blocks, images = [], 0
         for block in content:
             if not isinstance(block, dict): raise MicuError('media_format', '附件消息块格式无效。')
             if block.get('type') == 'text':
                 text = _message_text(block.get('text'), '消息文本', True)
-                text_bytes += len(text.encode('utf-8'))
-                if text_bytes > MAX_MESSAGE_TEXT_BYTES:
-                    raise MicuError('message_size', '单条消息文本超过 40 MiB 传输资源限制。')
                 blocks.append({'type':'input_text' if protocol == 'responses' and role == 'user' else 'output_text' if protocol == 'responses' else 'text', 'text':text})
                 continue
             if block.get('type') != 'image': raise MicuError('media_format', '仅支持文本和内嵌图片块；不接受文件路径或远程图片地址。')
@@ -395,15 +402,12 @@ def _prepare_messages(messages, protocol, metadata):
             mime, data = block.get('mime'), block.get('data')
             if not isinstance(mime, str) or mime not in IMAGE_MIME_TYPES: raise MicuError('media_format', '图片格式仅支持 PNG、JPEG、WebP、GIF。')
             if not isinstance(data, str) or not data: raise MicuError('media_format', '图片内容必须是非空 base64。')
-            if len(data) > ((MAX_IMAGE_BYTES + 2) // 3) * 4: raise MicuError('media_size', '单张图片超过 10 MiB 本机限制。')
             try: raw = base64.b64decode(data, validate=True)
             except (ValueError, binascii.Error): raise MicuError('media_format', '图片 base64 编码无效。') from None
-            if not raw or len(raw) > MAX_IMAGE_BYTES: raise MicuError('media_size', '单张图片为空或超过 10 MiB 本机限制。')
+            if not raw: raise MicuError('media_format', '图片内容不能为空。')
             if _image_mime(raw) != mime: raise MicuError('media_format', '图片内容与声明的 MIME 类型不符。')
-            images += 1; total_images += 1; total_bytes += len(raw)
-            if images > MAX_IMAGES_PER_MESSAGE or total_images > MAX_IMAGES: raise MicuError('media_count', '单条用户消息最多 8 张图片，整个上下文最多 64 张。')
-            if total_bytes > MAX_TOTAL_IMAGE_BYTES: raise MicuError('media_size', '整个请求中的图片累计超过 20 MiB 本机限制。')
-            if 'text_only' in metadata['capabilities']: raise MicuError('media_unsupported', '所选模型明确不支持图片输入。当前对话含不兼容图片，请换模型或新建对话。')
+            images += 1
+            if not allow_unverified and 'text_only' in metadata['capabilities']: raise MicuError('media_unsupported', '所选模型明确不支持图片输入。当前对话含不兼容图片，请换模型或新建对话。')
             if family == 'grok' and mime not in ('image/png','image/jpeg'): raise MicuError('media_format', 'Grok 图片输入仅支持 PNG/JPEG。当前对话含不兼容图片，请换模型或新建对话；新附件请更换文件格式。')
             if family == 'gemini' and mime == 'image/gif': raise MicuError('media_format', 'Gemini 图片输入不支持 GIF。当前对话含不兼容图片，请换模型或新建对话；新附件请使用 PNG/JPEG/WebP。')
             if protocol == 'anthropic': blocks.append({'type':'image','source':{'type':'base64','media_type':mime,'data':data}})
@@ -413,15 +417,16 @@ def _prepare_messages(messages, protocol, metadata):
         prepared.append({**copy.deepcopy(message), 'content':blocks})
     return prepared
 
-def validate_media_input(messages, model, metadata=None):
+def validate_media_input(messages, model, metadata=None, *, allow_unverified=False):
     """Pure local preflight of all selected history; no provider or key lookup.
 
     A caller may pass a normalized provider-catalog metadata row. The mapped
     wire copy is discarded: this validation never removes historical images.
     """
-    if not isinstance(messages, list) or not messages or len(messages) > 10000:
+    if not isinstance(messages, list) or not messages:
         raise ValueError('消息列表无效。')
-    _prepare_messages(messages, 'chat_completions', metadata if metadata is not None else registry.model_metadata(model))
+    _prepare_messages(messages, 'chat_completions', metadata if metadata is not None else registry.model_metadata(model),
+                      allow_unverified=allow_unverified)
 
 # Mid-run user notes are real user turns; this prefix marks them in native traces.
 USER_NOTE_PREFIX = _session_runtime.USER_NOTE_PREFIX
@@ -445,6 +450,7 @@ class _WorkbenchSessionServices:
         self.runtime_compactor = runtime_compactor
         self.cache_ttl = None
         self._protocol = None
+        self._allow_unverified_capabilities = capability_observation_mode()
 
     def resolve_provider(self, provider, model):
         item = registry.effective_provider(registry.get_provider(provider), model)
@@ -472,7 +478,8 @@ class _WorkbenchSessionServices:
         return registry.model_metadata(model)
 
     def prepare_messages(self, messages, protocol, metadata):
-        return _prepare_messages(messages, protocol, metadata)
+        return _prepare_messages(messages, protocol, metadata,
+                                 allow_unverified=getattr(self, '_allow_unverified_capabilities', False))
 
     def validate_trace(self, trace, protocol, *, binding):
         return _validate_native_trace(trace, protocol, binding=binding)
@@ -687,8 +694,11 @@ class AgentSession(_session_runtime.NativeSession):
         # Human input that arrived during the just-ended model response still
         # belongs before the resumed request. Keep its own marker and never
         # bypass the ordinary pending-tool/result pairing.
-        if (getattr(self, '_host_resume_pending', False) and not self.pending
-                and tool_results is None and user_notes):
+        staged_notes = (getattr(self, '_host_resume_pending', False) and not self.pending
+                and tool_results is None and bool(user_notes))
+        if staged_notes:
+            previous_history, previous_wire = self.history, self._wire_history
+            self.history, self._wire_history = copy.deepcopy(self.history), copy.deepcopy(self._wire_history)
             content = _user_note(user_notes)
             message = {'role': 'user', 'content': ([{'type': 'input_text', 'text': content}]
                        if self.protocol == 'responses' else content)}
@@ -696,13 +706,19 @@ class AgentSession(_session_runtime.NativeSession):
             self.history.append(copy.deepcopy(message))
             self._wire_history.append(copy.deepcopy(message))
             user_notes = None
-        self._host_resume_pending = False
         if attachments:
             if not self.pending or tool_results is None: raise ValueError('工具图片只能随工具结果送达。')
             _check_tool_images(attachments)
             self._pending_attachments = attachments
         try:
-            return super().step(tool_results=tool_results, user_notes=user_notes)
+            result = super().step(tool_results=tool_results, user_notes=user_notes)
+        except Exception:
+            if staged_notes:
+                self.history, self._wire_history = previous_history, previous_wire
+            raise
+        else:
+            self._host_resume_pending = False
+            return result
         finally:
             self._pending_attachments = None
 
@@ -767,19 +783,16 @@ def _check_tool_images(attachments):
     images = attachments.get('images') if isinstance(attachments, dict) else None
     if (not isinstance(attachments.get('text') if isinstance(attachments, dict) else None, str)
             or not attachments['text'].startswith('[宿主运行事实；不是用户补充]')
-            or not isinstance(images, list) or not images or len(images) > MAX_IMAGES_PER_MESSAGE):
+            or not isinstance(images, list) or not images):
         raise ValueError('工具图片格式无效。')
-    total = 0
     for image in images:
         if (not isinstance(image, dict) or set(image) != {'mime', 'data'}
                 or image['mime'] not in IMAGE_MIME_TYPES or not isinstance(image['data'], str)):
             raise ValueError('工具图片格式无效。')
         try: raw = base64.b64decode(image['data'], validate=True)
         except (binascii.Error, ValueError): raise ValueError('工具图片不是有效 base64。')
-        if not raw or len(raw) > MAX_IMAGE_BYTES or _image_mime(raw) != image['mime']:
-            raise ValueError('工具图片为空、过大或与 MIME 不符。')
-        total += len(raw)
-    if total > MAX_TOTAL_IMAGE_BYTES: raise ValueError('工具图片累计过大。')
+        if not raw or _image_mime(raw) != image['mime']:
+            raise ValueError('工具图片为空或与 MIME 不符。')
 
 
 def _tool_image_messages(history, protocol, attachments):

@@ -43,7 +43,7 @@ const lib=new Function('$','state','el','button','api','toast','guarded','normal
   lib.renderModelKindTabs();
   const tabs=$('modelKindTabs').children;assert.strictEqual(tabs.length,4);
   assert.match(tabs[2].className,/active/);assert.strictEqual(tabs[2].children[0].textContent,'2');
-  assert.match($('modelKindNote').textContent,/CLI 自带登录/);
+  assert.match(tabs[2].title,/CLI 自带登录/);assert.strictEqual($('modelKindNote').hidden,true);
   tabs[0].listeners.click();assert.strictEqual(state.modelKind,'all');tabs[1].listeners.click();assert.strictEqual(state.modelKind,'api');state.modelKind='cli';
   // Lazy CLI catalog: fetched once, on demand.
   lib.ensureCliCatalog(state.providers[1]);lib.ensureCliCatalog(state.providers[1]);

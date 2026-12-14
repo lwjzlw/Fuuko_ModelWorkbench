@@ -133,7 +133,9 @@ class FilePageContracts(unittest.TestCase):
                    'messages': [{'role': 'user', 'content': 'synthetic'}],
                    'max_tokens': 10, 'max_steps': 2, 'timeout': 0, 'mode': 'full'}
         with (patch.object(worker.transport, 'configure'),
-              patch.object(worker, 'Inbox', return_value=SimpleNamespace(enabled=False, take=lambda: [])),
+              patch.object(worker, 'Inbox', return_value=SimpleNamespace(enabled=False, take=lambda: [],
+                                                                   check_cancelled=lambda: None,
+                                                                   final_notes=lambda has_budget: [])),
               patch.object(worker, 'system_prompt_parts', return_value=('', '')),
               patch.object(worker, 'emit')):
             worker._run(request, session_factory=FakeSession, tools_factory=FakeTools)

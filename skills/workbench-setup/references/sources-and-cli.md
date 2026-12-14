@@ -18,11 +18,11 @@
 | `user_agent` | ≤512 个可打印 ASCII，默认 `ModelWorkbench/2.0` |
 | `timeout_seconds` | 0（不限时，默认）或 1–600 |
 | `max_output_tokens` | 0（自动 = 32000）或 1024–131072 |
-| `context_chars` | 0（自动 150000，只在窗口未知时用）或 20000–1000000 |
-| `context_window_tokens` | 0（按型号查表）或 1024–10000000 |
+| `context_chars` | 0（不用字符预算；窗口未知时按 128K token 长上下文假定）或 20000–1000000（窗口未知时改按此字符预算） |
+| `context_window_tokens` | 0（按型号查官方窗口表，查不到按 128K 假定，选择器标「窗口未登记」）或 1024–10000000 |
 | `retry_count` / `retry_interval_seconds` | 0–10（默认 3）/ 1–300 秒（默认 5）；网络错误、408/429/5xx 时整次重发，不重复执行工具 |
 | `prompt_cache` | `off`、`anthropic_5m`、`anthropic_1h`；非 off 只用于 `anthropic` 协议 |
-| `options` | 只允许 `thinking`、`reasoning`、`reasoning_effort`、`temperature`、`top_p`、`include`、`output_config`（仅 anthropic，且只能是 `{"effort":"low…max"}`）；JSON ≤10000 字符 |
+| `options` | 只允许 `thinking`、`reasoning`、`reasoning_effort`、`temperature`、`top_p`、`include`、`output_config`（仅 anthropic，且只能是 `{"effort":"low…max"}`）、`service_tier`（仅 `responses`/`chat_completions`，支持 `auto`/`default`/`flex`/`priority`/`ultrafast`，含经本机网关的 CLI）；JSON ≤10000 字符 |
 | `model_overrides` | 以精确模型名为键，值只含 `options`、`max_output_tokens`、`context_chars`、`context_window_tokens`（范围同上） |
 | `quota_estimate` | `{"monthly_usd":0–100000,"reset_day":1–28}`，用于本地估算余额；0 关闭 |
 | `api_source_id` | 仅 CLI 经 API 的来源：指向另一个普通 API 来源（不能链式引用，不能带密钥）；地址、鉴权、模型等沿用被引用的来源 |

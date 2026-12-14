@@ -169,7 +169,8 @@ async function checkDelegationRefresh(page,ids,evidence){
   await page.locator('.delegation-body .tool-details').waitFor();
   await page.locator('.delegation-message.task > summary').click();
   await page.locator('.delegation-body .tool-details > summary').click();
-  await page.locator('.delegation-body .tool-entry > summary').click();
+  // The heading now carries file-reference buttons; click the sequence number, not the middle of the row.
+  await page.locator('.delegation-body .tool-entry > summary .tool-seq').click();
   await page.waitForFunction(()=>document.querySelector('.delegation-body .tool-value[data-kind="result"]'));
   const unchanged=await page.evaluate(async()=>{
     const f=delegationFixture,task=document.querySelector('.delegation-message.task'),tool=document.querySelector('.delegation-body .tool-entry'),result=tool.querySelector('[data-kind="result"]');

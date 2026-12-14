@@ -36,8 +36,10 @@ class RuntimeContextBudgetTests(unittest.TestCase):
         self.assertTrue(self.pressure(service, item, boundary))
         source['model'] = 'claude-opus-5-5'
         service, item = self.service(source, 'unknown-selected')
-        self.assertFalse(self.pressure(service, item, 127499))
-        self.assertTrue(self.pressure(service, item, 127500))
+        # An unregistered selected model gets the long-context assumption (2026-12-06).
+        assumed = ((providers.ASSUMED_CONTEXT_WINDOW_TOKENS - 1024) * 85 + 99) // 100
+        self.assertFalse(self.pressure(service, item, assumed - 1))
+        self.assertTrue(self.pressure(service, item, assumed))
 
     def test_exact_model_character_override_controls_runtime_threshold(self):
         source = {**record('anthropic'), 'context_chars': 150000,

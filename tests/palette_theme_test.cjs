@@ -28,12 +28,13 @@ set({mode: 'system', background: '#eaf1fb'});
 assert.deepStrictEqual(h.resolvedTheme(), {bg: '#eaf1fb', fg: '#000000', accent: '#4e5d82'});
 assert(h.BG_PRESETS.every(([hex]) => /^#[0-9a-f]{6}$/.test(hex)) && h.BG_PRESETS[0][0] === '#ffffff');
 
-// style.css: neutral greys come from --fg/--bg; only the fixed logo tile and palette previews keep literal greys.
+// style.css: neutral greys come from --fg/--bg; only the fixed logo tile, palette previews and the
+// login QR code (must stay scannable on a white backdrop in every theme) keep literal greys.
 const css = fs.readFileSync(path.join(root, 'style.css'), 'utf8');
 const literal = [];
 for (const m of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
   const [, selector, body] = m;
-  if (/brand-letter|palette-chip-mono|palette-swatch|palette-bg-swatch/.test(selector)) continue;
+  if (/brand-letter|palette-chip-mono|palette-swatch|palette-bg-swatch|#bilibiliQrImage/.test(selector)) continue;
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0 || /^\s*--(accent|accent-text|bg|fg)\s*$/.test(decl.slice(0, i))) continue;

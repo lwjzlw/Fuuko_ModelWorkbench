@@ -11,7 +11,7 @@ let reply={models:ids.map(id=>({id,family:'gpt',capabilities:['text','tools','im
 const calls=[];
 const api=async url=>{calls.push(url);if(reply instanceof Error)throw reply;return reply;};
 const code=block('function familyOf(','// MODEL_FREQUENCY_START')+block('function sourceKind(','function renderModelKindTabs(')+block('const catalogRequests=','function ensureCliCatalog(');
-const lib=new Function('state','api','selectedProvider','URLSearchParams',code+';return {normalizeModel,allModels,modelCanUse,loadModelCatalog};')(state,api,()=>relay,URLSearchParams);
+const lib=new Function('state','api','selectedProvider','URLSearchParams',code+';return {normalizeModel,allModels,modelCanUse,modelDisplayName,loadModelCatalog};')(state,api,()=>relay,URLSearchParams);
 (async()=>{
   await Promise.all([lib.loadModelCatalog(owner,true),lib.loadModelCatalog(linked,true)]);
   assert.deepEqual(calls,['/api/models?provider=official&refresh=1']);
@@ -35,5 +35,11 @@ const lib=new Function('state','api','selectedProvider','URLSearchParams',code+'
   reply={models:[]};await lib.loadModelCatalog(owner,true);
   assert(!lib.allModels().some(m=>m.provider==='official'||m.provider==='linked'));
   assert.equal(state.model,'existing');assert.equal(state.defaultModel,'existing');
+  owner.picker_label='中转 · A';linked.picker_label='中转 · A · Codex';relay.picker_unavailable=true;
+  const consolidated={id:'gemini-4-neon',label:'Gemini 4 Neon',picker_brand:'Gemini',effort_variants:{high:'gemini-4-neon-high'}};
+  reply={models:[consolidated],source_catalogs:{official:[consolidated],linked:[]}};
+  await lib.loadModelCatalog(linked,true);
+  assert.equal(lib.modelDisplayName('official','gemini-4-neon-high'),'Gemini 4 Neon');
+  assert.deepEqual(lib.allModels().map(row=>[row.id,row.source]),[['gemini-4-neon','中转 · A']]);
   console.log('test_model_catalog OK: current GPT IDs / owner and linked refresh / source identity / defaults / failure cache / non-chat filtering');
 })().catch(e=>{console.error(e);process.exitCode=1;});

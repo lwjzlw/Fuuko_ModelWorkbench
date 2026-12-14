@@ -26,6 +26,8 @@ def _redact(value):
     if isinstance(value,str):return SECRET_PATTERN.sub('[疑似凭据已隐藏]',value)
     return value
 CATALOG = [
+    {'id':'project_team','name':'项目组协作','module':'plugin_team','modes':['full'],
+     'description':'项目组分工、跨来源派发、成员沟通与成果验收，仅当前项目组可用。','source':'本机工作台'},
     {'id':'composition','name':'作曲谱面','module':'plugin_composition','modes':['read','full'],
      'description':'分阶段作曲，采纳后推进。主动比较本机与补充音源，按通用/单曲范围记录反馈。工具箱搜“作曲”查流程与写法。','source':'本机作曲工具'},
     {'id':'composition_write','name':'作曲导出（MIDI 与 REAPER）','module':'plugin_composition','modes':['full'],
@@ -54,6 +56,9 @@ CATALOG = [
     {'id':'deepseek_web','name':'DeepSeek 搜索与抓取','module':'plugin_deepseek_web','modes':['full'],
      'description':'使用独立工具服务，兼容所有聊天模型。仅发送查询词或网址；Search / Fetch 按官方 API 请求计费。',
      'source':'https://api.deepseek.com'},
+    {'id':'laozhang_image','name':'老张 API 生图','module':'plugin_laozhang_image','modes':['full'],
+     'description':'根据提示词生成一张 PNG 并存入项目，可用于绘画、插图和界面素材。费用取决于老张 API 的令牌分组。',
+     'source':'https://api.laozhang.ai'},
     {'id':'web_video','name':'网页视频制作','module':'plugin_web_video','modes':['full'],
      'description':'用本地 HyperFrames 检查 HTML 动画、按时间预览和导出 MP4；视频制作技能结合构图、字体、镜头节奏和成片复核。',
      'source':'本机 HyperFrames / Chromium / FFmpeg'},
@@ -117,6 +122,9 @@ def catalog(data_dir, *, tool_services=None):
         try:
             module=importlib.import_module(item['module'])
             record['tools']=[s['name'] for s in module.SPECS[item['id']]]
+            if item['id']=='laozhang_image' and not module.configured(data_dir):
+                record['available']=False
+                record['status']='尚未配置本机生图凭据'
             if item['id']=='deepseek_web':
                 import local_settings
                 from ai_platform.tools.services import ToolServiceStore

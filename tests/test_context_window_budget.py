@@ -56,13 +56,47 @@ class AutomaticContextBudgetTests(unittest.TestCase):
         self.assertTrue(providers.context_policy(tiny, 'claude-opus-5-5')['output_reserve_exhausts_window'])
         self.assertEqual(providers.context_policy(source(context_window_tokens=8192, max_output_tokens=4096))['available_input_tokens'], 4096)
 
-    def test_unknown_and_case_variant_models_keep_the_default(self):
+    def test_unknown_and_case_variant_models_get_the_long_context_assumption(self):
+        # 2026-12-06: the former 150,000-character fallback left 1M-class models with
+        # ~40K effective tokens and made two GPT-6.2 sessions thrash.
         item = source()
         for model in ('exact-model', 'Claude-Opus-5-5', 'claude-opus-5-5-relay', 'codex-auto-review',
-                      'gemini-3.1-pro-preview-high', 'gemini-3.1-flash-lite-preview',
-                      'gemini-flash-latest', 'gemini-3.1-flash-image', 'gpt-image-2', ''):
+                      'gemini-3.1-pro-preview-high', 'gemini-3.1-flash-image', 'gpt-image-2', ''):
             with self.subTest(model=model):
-                self.assertEqual(providers.context_budget(item, model), providers.DEFAULT_CONTEXT_CHARS)
+                policy = providers.context_policy(item, model)
+                self.assertEqual(policy['window_source'], 'assumed')
+                self.assertEqual(policy['window_tokens'], providers.ASSUMED_CONTEXT_WINDOW_TOKENS)
+                self.assertEqual(policy['budget_mode'], 'tokens')
+                self.assertEqual(policy['available_input_tokens'],
+                                 providers.ASSUMED_CONTEXT_WINDOW_TOKENS - providers.DEFAULT_MAX_OUTPUT_TOKENS)
+                self.assertIsNone(providers.context_budget(item, model))
+                # Never reported as a known window: CLI shells keep their own fallbacks.
+                self.assertEqual(providers.context_window_for(item, model), 0)
+                self.assertEqual(item['context_window_tokens'], 0)
+        # An explicitly configured character budget is still honoured.
+        self.assertEqual(providers.context_budget(source(context_chars=80000), 'exact-model'), 80000)
+        self.assertEqual(providers.context_policy(source(context_chars=80000), 'exact-model')['budget_mode'],
+                         'characters')
+
+    def test_relay_and_bailian_models_are_registered(self):
+        # Spot checks of the 2026-12-06 audit (work/20261206-context-windows/).
+        cases = {'claude-3-7-sonnet-20250219': (200000, 'total'), 'claude-opus-4-1-20250805': (200000, 'total'),
+                 'qwen4-max': (1000000, 'total'), 'qwen3.7-max-2026-06-08': (1000000, 'total'),
+                 'qwen-plus-2025-07-14': (98304, 'input'), 'qwen-long': (10000000, 'total'),
+                 'glm-5.4': (1048576, 'total'), 'glm-5.1': (169984, 'input'),
+                 'gemma-4-31b-it': (262144, 'input'), 'gemini-pro-latest': (1048576, 'input')}
+        for model, (tokens, kind) in cases.items():
+            with self.subTest(model=model):
+                entry = providers.KNOWN_CONTEXT_CAPABILITIES[model]
+                self.assertEqual((entry['tokens'], entry['kind']), (tokens, kind))
+                self.assertTrue(entry['reference'])
+        self.assertEqual(providers.KNOWN_CONTEXT_CAPABILITIES['gemma-4-31b-it']['source'], 'provider_api')
+        self.assertNotIn('aqa', providers.KNOWN_CONTEXT_CAPABILITIES)  # not a chat model
+        # Every registered window fits the declared-window bounds.
+        for model, entry in providers.KNOWN_CONTEXT_CAPABILITIES.items():
+            with self.subTest(model=model):
+                self.assertTrue(0 < entry['tokens'] <= providers.MAX_CONTEXT_WINDOW_TOKENS)
+                self.assertIn(entry['kind'], ('total', 'input'))
 
     def test_window_lookup_reports_source(self):
         self.assertEqual(providers.context_window_for(source(), 'deepseek-flash'), 1000000)
@@ -74,8 +108,9 @@ class AutomaticContextBudgetTests(unittest.TestCase):
                  'claude-opus-4-5-20251101': 168000, 'claude-sonnet-4-5-20250929': 168000,
                  'claude-haiku-4-5-20251001': 168000, 'claude-opus-4-6': 968000,
                  'gemini-3.1-pro-preview': 1048576, 'gemini-3.1-pro-preview-customtools': 1048576,
-                 'gpt-6-astra': 1018000, 'gpt-5.6-sol': 1018000, 'gpt-5.6-terra': 1018000,
-                 'gpt-5.6-luna': 1018000, 'kimi-for-coding-highspeed': 230144}
+                 # "Maximum input tokens: 922,000" on each model page (re-verified 2026-12-06).
+                 'gpt-6-astra': 922000, 'gpt-5.6-sol': 922000, 'gpt-5.6-terra': 922000,
+                 'gpt-5.6-luna': 922000, 'kimi-for-coding-highspeed': 230144}
         for model, tokens in cases.items():
             with self.subTest(model=model):
                 item = source()

@@ -10,14 +10,14 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
-from mobile_remote.gateway import Gateway, RemoteError, make_server
+from mobile_remote.gateway import Gateway, Handler, RemoteError, make_server
 import mw
 import server
 import transport
@@ -92,6 +92,17 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.stop_remote()
         self.temp.cleanup()
 
+    def test_cancelled_poll_can_disconnect_during_headers_or_body(self):
+        for failed in ('end_headers', 'write'):
+            handler = Mock()
+            operation = handler.end_headers if failed == 'end_headers' else handler.wfile.write
+            operation.side_effect = ConnectionAbortedError(10053, 'aborted')
+            Handler.respond(handler, 200, {'ok': True})
+            self.assertTrue(handler.close_connection)
+            operation.assert_called_once()
+            if failed == 'end_headers':
+                handler.wfile.write.assert_not_called()
+
     def test_auth_host_origin_and_no_store(self):
         self.assertEqual(self.request(auth=False)[0], 401)
         self.assertEqual(self.request(headers={'Authorization': 'Bearer wrong'})[0], 401)
@@ -105,6 +116,34 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertEqual(self.request(path='/mw/api/ping')[0], 200)
 
+    def test_attachment_upload_forwards_empty_and_large_complete_files(self):
+        for raw in (b'', b'x' * (10 * 1024 * 1024 + 1)):
+            with self.subTest(size=len(raw)), patch.object(self.gateway, 'upload', return_value={'ok': True}) as upload:
+                status, _, result = self.request('POST', '/api/attachments?chat_id=chat&name=note.txt', raw=raw,
+                                                 headers={'Content-Type': 'application/octet-stream'})
+                self.assertEqual(status, 200, result)
+                upload.assert_called_once_with('chat', 'note.txt', raw)
+
+    def test_attachment_upload_rejects_incomplete_body_and_invalid_length(self):
+        import socket
+        with patch.object(self.gateway, 'upload') as upload:
+            connection = HTTPConnection('127.0.0.1', self.remote.server_port, timeout=5)
+            try:
+                connection.request('POST', '/api/attachments?chat_id=chat&name=note.txt', b'partial', {
+                    'Authorization': 'Bearer ' + self.gateway.token,
+                    'Content-Type': 'application/octet-stream', 'Content-Length': '20',
+                })
+                connection.sock.shutdown(socket.SHUT_WR)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 400)
+                self.assertIn('上传不完整', json.loads(response.read())['error'])
+            finally:
+                connection.close()
+            upload.assert_not_called()
+        status, _, _ = self.request('POST', '/api/attachments?chat_id=chat&name=note.txt', raw=b'',
+                                    headers={'Content-Type': 'application/octet-stream', 'Content-Length': '-1'})
+        self.assertEqual(status, 400)
+
     def test_auth_bruteforce_is_limited(self):
         for _ in range(20):
             self.assertEqual(self.request(auth=False, headers={'X-Real-IP': 'fixture-peer'})[0], 401)
@@ -113,10 +152,12 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
 
     def test_read_route_query_and_path_allowlist(self):
         for path in ('/api/providers', '/api/shutdown', '/api/attachment?id=a', '/api/ping?refresh=1',
-                     '/api/models?provider=a&refresh=1', '/api/open?path=x', '/../local_settings.json'):
+                     '/api/models?provider=a&url=x', '/api/team/settings', '/api/open?path=x', '/../local_settings.json'):
             self.assertEqual(self.request(path=path)[0], 404, path)
         self.assertEqual(self.request(path='/api/chat?id=a&id=b')[0], 400)
         self.assertEqual(self.request(path='/api/chats/recent?q=' + 'a' * 4001)[0], 400)
+        for path in ('/api/models?refresh=1', '/api/models?provider=a&refresh=invalid'):
+            self.assertEqual(self.request(path=path)[0], 400)
         self.assertEqual(self.client.reads, [])
 
     def test_recent_search_forwards_the_selected_project_and_cursor(self):
@@ -153,9 +194,36 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.assertEqual(result['projects'], [{'id': 'project', 'name': 'Project'}])
         self.assertEqual(Gateway.filtered('/api/models', {'models': [{'id': 'm', 'auth': 'private'}]}), {'models': [{'id': 'm'}]})
 
+    def test_picker_keeps_shared_catalog_owner_and_all_rows_on_load_and_refresh(self):
+        rows = [{'id': f'm{i}', 'default': i == 3, 'selectable': i > 0, 'tier': 'balanced',
+                 'capability_source': 'configured', 'auth': 'private'} for i in range(14)]
+        source = {'id': 'bound', 'kind': 'cli_api', 'api_source_id': 'owner', 'models_loaded': False, 'models': rows}
+        boot = Gateway.filtered('/api/bootstrap', {'providers': [source]})['providers'][0]
+        self.assertEqual((boot['kind'], boot['api_source_id'], boot['models_loaded']), ('cli_api', 'owner', False))
+        with patch.object(self.client, 'get', return_value={'models': rows, 'options': 'private'}) as get:
+            for query in ({'provider': 'owner'}, {'provider': 'owner', 'refresh': '1'}):
+                status, _, result = self.request(path='/api/models?' + urlencode(query))
+                self.assertEqual((status, result), (200, {'models': boot['models']}))
+                get.assert_called_with('/api/models', query)
+        self.assertEqual(boot['models'], [{k: v for k, v in row.items() if k != 'auth'} for row in rows])
+
+    def test_team_send_forwards_only_selection_and_preserves_normal_mode_contract(self):
+        choices = [{'mode': 'auto'}, {'mode': 'chat'}, {'mode': 'preset', 'id': 'saved'}, {'mode': 'history', 'id': 'used'}]
+        for choice in choices:
+            send = {'mode': 'team', 'chat_id': 'chat', 'text': 'text', 'team_config': choice}
+            self.assertEqual(self.request('POST', '/api/send', send)[0], 200)
+            self.assertEqual(self.client.calls[-1], ('/api/send', send))
+        for choice in ({'mode': 'auto', 'settings': {}}, {'mode': 'chat', 'settings': {'strategy':'time'}}, {'mode': 'history'}, {'mode': 'preset', 'id': []}, []):
+            self.assertEqual(self.request('POST', '/api/team/selection', {'chat_id': 'chat', 'selection': choice})[0], 400)
+            self.assertEqual(self.request('POST', '/api/send', {'mode': 'team', 'team_config': choice})[0], 400)
+        self.assertEqual(self.request('POST', '/api/send', {'mode': 'full', 'team_config': choices[0]})[0], 400)
+        self.assertEqual(self.request('POST', '/api/team/presets', {'action': 'save'})[0], 404)
+
     def test_bootstrap_keeps_auxiliary_owner_and_followup_delivery(self):
-        original = {'providers': [{'id': 'k', 'kind': 'api', 'name': 'K', 'supports_send_now': True, 'send_now_mode': 'interrupt',
-                                   'supports_steer': False, 'supports_images': True, 'options': {'key': 'secret-option'}}],
+        original = {'providers': [{'id': 'k', 'kind': 'cli', 'name': 'K', 'supports_send_now': True, 'send_now_mode': 'interrupt',
+                                   'default_send_now': False, 'supports_steer': False, 'supports_images': True,
+                                   'options': {'key': 'secret-option'}},
+                                  {'id': 'd', 'kind': 'cli', 'supports_send_now': True, 'default_send_now': True}],
                     'projects': [{'id': 'p', 'name': 'P', 'kind': 'regular', 'path': 'private-main'},
                                  {'id': 'a', 'name': 'A', 'kind': 'auxiliary', 'parent_project_id': 'p', 'path': 'private-aux'}]}
         result = Gateway.filtered('/api/bootstrap', original)
@@ -166,6 +234,27 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         source = result['providers'][0]
         self.assertEqual((source['supports_send_now'], source['send_now_mode'], source['supports_steer'], source['supports_images']),
                          (True, 'interrupt', False, True))
+        self.assertIs(source['default_send_now'], False)
+        self.assertIs(result['providers'][1]['default_send_now'], True)
+
+    def test_history_and_poll_keep_native_receipts_process_and_child_ownership(self):
+        old = {'call_id': 'old', 'name': 'pwsh', 'status': 'complete', 'arguments': {'command': 'echo old'},
+               'result': {'text': 'old result', 'truncated': False}}
+        current = {'call_id': 'new', 'name': 'kimi·ReadFile', 'status': 'error', 'agent_id': 'child',
+                   'parent_call_id': 'spawn', 'arguments': {'source': 'kimi', 'tool': 'ReadFile',
+                   'input': {'path': 'fixture.txt'}, 'locations': [{'path': 'fixture.txt'}]},
+                   'result': {'ok': False, 'error': 'missing', 'output': {'message': 'fixture detail'}}}
+        process = [{'type': 'draft', 'text': 'progress before final'}]
+        chat = {'id': 'c', 'messages': [{'role': 'assistant', 'tools': [old, current], 'process': process}]}
+        with patch.object(self.client, 'get', return_value={'chat': {**chat, 'native_state': 'private',
+                          'native_turns': ['private']}, 'active_run_id': 'r'}):
+            status, _, result = self.request(path='/api/chat?id=c')
+            self.assertEqual((status, result), (200, {'chat': chat, 'active_run_id': 'r'}))
+        events = [{'type': 'tool', **current}, *process, {'type': 'input_ack', 'ids': ['n1']}]
+        self.client.events = events
+        status, _, result = self.request(path='/api/run?id=r&after=2')
+        self.assertEqual((status, result['events']), (200, events))
+        self.assertEqual(self.client.reads[-1], ('/api/run', {'id': 'r', 'after': '2'}))
 
     def test_post_identity_survives_restart_and_rejects_different_body(self):
         identity = uuid.uuid4().hex
@@ -243,6 +332,31 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.gateway.mutate('/api/run/input', {'run_id': 'r', 'text': 'see image', 'attachment_ids': ['att_1']}, uuid.uuid4().hex)
         self.assertEqual(self.client.calls[-1][1], {'run_id': 'r', 'text': 'see image', 'attachment_ids': ['att_1'], 'expected_waiting': None})
 
+    def test_manual_delivery_and_targeted_flush_forward_only_selected_input(self):
+        queued = uuid.uuid4().hex
+        valid = [{'text': 'respect source default'}, {'text': 'queue', 'send_now': False},
+                 {'text': 'send now', 'send_now': True}, {'send_now': True, 'input_id': queued}]
+        for fields in valid:
+            body = {'run_id': 'r', **fields}
+            status, _, result = self.request('POST', '/api/run/input', body)
+            self.assertEqual(status, 200, result)
+            self.assertEqual(self.client.calls[-1], ('/api/run/input', {**body, 'expected_waiting': None}))
+        self.assertEqual(len(self.client.calls), len(valid))
+
+    def test_bad_delivery_or_target_is_rejected_before_forwarding(self):
+        queued = uuid.uuid4().hex
+        invalid = [{'text': 'bad type', 'send_now': v} for v in (1, 0, 'false', None)]
+        invalid.extend([{'input_id': queued}, {'input_id': queued, 'send_now': False},
+                        {'input_id': uuid.uuid4().hex + '/more', 'send_now': True},
+                        {'input_id': 13, 'send_now': True},
+                        {'input_id': queued, 'send_now': True, 'text': 'new text'},
+                        {'input_id': queued, 'send_now': True, 'attachment_ids': ['extra']}])
+        for fields in invalid:
+            with self.subTest(fields=fields):
+                self.assertEqual(self.request('POST', '/api/run/input', {'run_id': 'r', **fields})[0], 400)
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual(self.client.reads, [])
+
     def test_old_backend_rejects_remote_answers(self):
         self.client.ping['version'] = '0.6.36'
         with self.assertRaises(RemoteError) as cm:
@@ -311,6 +425,57 @@ class GatewayEndToEndTests(HttpHelper, unittest.TestCase):
     def new_chat(self):
         return self.post('/api/chats', {'project_id': self.project['id'], 'provider': 'fixture',
                          'model': 'fixture-model', 'title': '手机测试'})['chat']
+
+    def test_phone_preset_history_and_ordinary_selection_roundtrip(self):
+        chat = self.new_chat()
+        project = self.project['id']
+        settings = self.app.team_routes.settings(project)
+        preset = self.app.team_presets.save('手机预设', settings, self.app.team_presets.listing(project)['revision'])['preset']
+        history = self.app.team_presets.record_history(settings, {'provider': 'fixture', 'model': 'fixture-model'}, project)
+        available = self.get('/api/team/presets?' + urlencode({'project_id': project}))
+        self.assertIn(preset['id'], [p['id'] for p in available['presets']])
+        self.assertIn(history['id'], [p['id'] for p in available['history']])
+        self.assertNotIn('settings', available['presets'][0])
+        for choice in ({'mode': 'auto'}, {'mode': 'preset', 'id': preset['id']},
+                       {'mode': 'history', 'id': history['id']}, None):
+            saved = self.post('/api/team/selection', {'chat_id': chat['id'], 'selection': choice})['selection']
+            self.assertEqual({key: saved[key] for key in choice} if choice else saved, choice)
+            self.assertEqual(self.get('/api/chat?id=' + chat['id'])['chat']['team_selection'], saved)
+            self.assertEqual(self.app.team_selection(chat['id']), saved)
+        edited = self.post('/api/chat/update', {'id': chat['id'], 'provider': 'fixture', 'model': 'custom-exact'})
+        self.assertEqual(edited['chat']['model'], 'custom-exact')
+        self.assertEqual(self.get('/api/chat?id=' + chat['id'])['chat']['model'], 'custom-exact')
+        self.assertEqual(self.get('/api/model-frequencies'), {'entries': self.app.store.model_frequencies()})
+
+    def test_phone_reuses_desktop_chat_configuration_without_editing_it(self):
+        chat = self.new_chat()
+        config = {'mode': 'chat', 'settings': {'strategy': 'time', 'coordinator': {'route_id': 'fixture::fixture-model'}}}
+        selected = self.app.team_http_post('/api/team/selection', {'chat_id': chat['id'], 'selection': config})
+        self.assertEqual(selected['selection']['mode'], 'chat')
+        remote = self.get('/api/chat?id=' + chat['id'])['chat']['team_selection']
+        self.assertEqual(remote, {'mode': 'chat', 'name': '本聊天配置'})
+        with patch('providers.providers', return_value=transport.providers()):
+            sent = self.post('/api/send', {'chat_id': chat['id'], 'mode': 'team', 'team_config': {'mode': 'chat'},
+                                         'provider': 'fixture', 'model': 'ordinary-model', 'text': 'resume saved choice'})
+            self.assertEqual(self.wait_run(sent['run_id'])['status'], 'complete')
+        self.assertEqual(self.app.team_selection(chat['id'])['settings']['strategy'], 'time')
+        self.assertEqual(self.app.runs[sent['run_id']]['team_request']['model'], 'fixture-model')
+
+    def test_team_send_uses_saved_coordinator_through_both_servers(self):
+        chat = self.new_chat()
+        project = self.project['id']
+        settings = {**self.app.team_routes.settings(project), 'coordinator': {'route_id': 'fixture::fixture-model'}}
+        preset = self.app.team_presets.save('负责人', settings, self.app.team_presets.listing(project)['revision'])['preset']
+        choice = {'mode': 'preset', 'id': preset['id']}
+        self.post('/api/team/selection', {'chat_id': chat['id'], 'selection': choice})
+        with patch('providers.providers', return_value=transport.providers()):
+            sent = self.post('/api/send', {'chat_id': chat['id'], 'provider': 'fixture', 'model': 'ordinary-model',
+                                          'text': 'hello team', 'mode': 'team', 'team_config': choice})
+            self.assertEqual(self.wait_run(sent['run_id'])['status'], 'complete')
+        self.assertEqual(self.app.runs[sent['run_id']]['team_request']['model'], 'fixture-model')
+        reopened = self.get('/api/chat?id=' + chat['id'])['chat']
+        self.assertEqual(reopened['team_selection']['id'], choice['id'])
+        self.assertEqual(reopened['messages'][-1]['model'], 'fixture-model')
 
     def send(self, chat, text, identity=None):
         return self.post('/api/send', {'chat_id': chat['id'], 'provider': 'fixture',

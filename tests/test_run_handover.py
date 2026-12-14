@@ -30,6 +30,7 @@ if os.environ.get("WORKBENCH_HANDOVER_WORKER") == "1" and __name__ == "__main__"
     synthetic_worker()
     raise SystemExit(0)
 
+from contextlib import closing
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -204,6 +205,30 @@ class HandoverTests(unittest.TestCase):
     def journal_event(self, run, event):
         with open(run['journal'], 'ab') as out:
             out.write((json.dumps(event) + '\n').encode('utf-8'))
+
+    def test_tail_preserves_large_partial_line_and_final_unterminated_record(self):
+        path = self.root / "partial.jsonl"
+        first = b'{"id":1}\n'
+        path.write_bytes(first)
+        with closing(run_journal.Tail(path)) as tail:
+            self.assertEqual(tail.read(), [(first, len(first))])
+            payload = b'x' * (13 * 1024 * 1024)
+            start = b'{"text":"'
+            with path.open("ab") as sink:
+                sink.write(start + payload)
+                sink.flush()
+                self.assertEqual(tail.read(), [])
+                self.assertEqual(tail.offset, len(first))
+                self.assertEqual(tail.read(), [])
+                ending = '末尾"}\r\n'.encode('utf-8')
+                sink.write(ending + b'{"id":2}')
+            rows = tail.read()
+            self.assertEqual(len(rows), 1)
+            line, end = rows[0]
+            self.assertTrue(line == start + payload + ending)
+            self.assertEqual(end, len(first) + len(line))
+            self.assertEqual(tail.read(final=True), [(b'{"id":2}', path.stat().st_size)])
+            self.assertEqual(tail.read(final=True), [])
 
     def test_handover_preserves_inputs_acknowledgements_and_new_delivery(self):
         import worker

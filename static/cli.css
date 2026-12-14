@@ -19,3 +19,8 @@
 .native-terminal-dialog iframe{display:block;width:100%;height:min(70vh,720px);margin-top:12px;border:0;border-radius:6px;background:#15171a}
 .cli-dialog [hidden],.cli-api-binding[hidden],.cli-command-suggestions[hidden]{display:none!important}
 @media(max-width:600px){.cli-source-row{flex-wrap:wrap}.cli-source-row>select{flex-basis:65%}.cli-default-actions{justify-content:flex-start}.cli-command-kind{margin-left:0}.cli-dialog .cli-settings-body{max-height:38vh}.cli-command-list{max-height:36vh}.cli-command-execute{gap:6px}.cli-tabs>button{padding:8px 14px}}
+
+.run-delivery{position:relative;align-self:center}
+.run-delivery>summary{cursor:pointer;list-style:none;padding:5px;color:var(--muted)}
+.run-delivery>summary::-webkit-details-marker{display:none}
+.run-delivery>button{position:absolute;bottom:100%;right:0;z-index:5;white-space:nowrap;background:var(--bg);box-shadow:0 2px 8px #0002}

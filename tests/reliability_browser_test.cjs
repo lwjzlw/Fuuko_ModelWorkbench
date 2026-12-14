@@ -6,7 +6,7 @@ const data=path.join(output,'ui-data-'+Date.now());fs.mkdirSync(data,{recursive:
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let child,browser,models,session;
 const receipt={mode:'isolated_fake_worker',checks:[],errors:[],passed:false};
 (async()=>{
-  const catalog=[{id:'claude-fixture-strong',family:'Claude',tier:'flagship',capabilities:['text','tools'],verified:true}];
+  const catalog=[{id:'gpt-6.2-astra',family:'Claude',tier:'flagship',capabilities:['text','tools'],verified:true}];
   models=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:catalog}));});
   await new Promise(r=>models.listen(0,'127.0.0.1',r));
   fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试',vendor:'Synthetic',base_url:'http://127.0.0.1:'+models.address().port+'/v1',protocol:'chat_completions',model:catalog[0].id,auth:{mode:'none'},models:catalog}]}));
@@ -25,7 +25,10 @@ const receipt={mode:'isolated_fake_worker',checks:[],errors:[],passed:false};
   receipt.checks.push('live process segments do not duplicate the answer body');
   await page.waitForFunction(()=>document.querySelector('#stopRun').hidden&&document.querySelector('#messageList').textContent.includes('HTTP 400：合成错误。'),{timeout:15000});
   assert.equal(await page.locator('.message.assistant .message-content').last().textContent(),'HTTP 400：合成错误。');
-  await page.locator('.process-details summary').click();
+  // Finished replies fold their work section (since 2026-12-11); open it the way a user would.
+  await page.locator('.message-work').last().evaluate(x=>{if(!x.open)x.querySelector('.message-work-summary').click();});
+  // Inside the work section the process list is already expanded; its own summary is hidden.
+  assert.equal(await page.locator('.process-details').last().evaluate(x=>x.open),true);
   assert.equal(await page.locator('.process-segment').count(),2);
   await page.locator('.message-activity summary').click();
   assert((await page.locator('.message-activity').textContent()).includes('等你答复 2.5 秒'));

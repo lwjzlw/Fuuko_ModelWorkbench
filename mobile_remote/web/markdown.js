@@ -1,4 +1,4 @@
-// Desktop renderer core SHA256: a621c6c8c4393387012b2b6124079b88efde595539ac89aa5f1d015bcb176346
+// Desktop renderer core SHA256: bee70ffead23be8ede93fecd8bc8a7814d76de877a8e52d2615e36379ef43071
 (() => {
 'use strict';
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n;};
@@ -9,11 +9,11 @@ async function copyText(text){try{await navigator.clipboard.writeText(String(tex
 function fileReference(label,path){const n=el('code','file-reference',label);n.title=path;n.append(el('span','file-path',label===path?'':' ('+path+')'));return n;}
 const FILE_EXTENSIONS=new Set('md txt log py pyw pyi js mjs cjs ts tsx jsx json jsonl html htm css scss yaml yml toml ini cfg conf cs csproj sln ps1 psm1 bat cmd sh csv tsv xlsx xls docx doc pptx pdf png jpg jpeg gif webp svg ico xml sql java go rs c cpp h hpp lock env.example'.split(' '));
 function stripFileUrl(path){if(/^file:/i.test(path)){try{return decodeURIComponent(path.replace(/^file:\/*/i,''));}catch{return path.replace(/^file:\/*/i,'');}}return path;}
-function isLocalPath(path){path=stripFileUrl(String(path||'').trim());return /^[A-Za-z]:[\\/]/.test(path)||/^\/mnt\/[A-Za-z]\//.test(path);}
+function isLocalPath(path){path=stripFileUrl(String(path||'').trim());return /^\/?[A-Za-z]:[\\/]/.test(path)||/^\/mnt\/[A-Za-z]\//.test(path);}
 // Relative references such as `static/app.js:106` or `STATUS.md`; resolved by the server inside the current project.
 function isRelativeFileRef(text){const value=String(text||'').trim().replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/,'');if(!value||value.length>260||/^[a-z][a-z0-9+.-]*:/i.test(value)||/\s{2,}|[<>"|*?`]/.test(value)||/^[\\/]/.test(value))return false;const name=value.split(/[\\/]/).pop();const dot=name.lastIndexOf('.');if(dot<=0&&!(dot===0&&name.length>1))return false;const ext=name.slice(dot+1).toLowerCase();if(!FILE_EXTENSIONS.has(ext))return false;return /[\\/]/.test(value)||!/\s/.test(value);}
 function fileLabel(path){const clean=stripFileUrl(path).replace(/[\\/]+$/,'');const line=/(:\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/.exec(clean);const base=clean.replace(/(:\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/,'').split(/[\\/]/).pop()||clean;return base+(line?line[1]:'');}
-const BARE_PATH=String.raw`(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|file:\/\/\/[A-Za-z]:\/)[^\s\`<>"'|*?，。；、！？）)\]】]+`;
+const BARE_PATH=String.raw`(?<![A-Za-z0-9:/])(?:[A-Za-z]:[\\/]|file:\/\/(?:\/[A-Za-z]:\/|[^/\s]+\/)|\\\\[^\\/\s]+[\\/]|\/mnt\/[A-Za-z]\/)[^\s\`<>"'|*?，。；、！？）)\]】]+`;
 // Bare http(s) URLs in prose; same stop characters as BARE_PATH.
 const BARE_URL=String.raw`https?:\/\/[^\s\`<>"'|，。；、！？）)\]】]+`;
 function webLink(label,href){const a=el('a','web-link',label);try{a.href=new URL(href).href;}catch{return document.createTextNode(label);}a.target='_blank';a.rel='noopener noreferrer';a.title=a.href;return a;}
@@ -21,13 +21,14 @@ function webLink(label,href){const a=el('a','web-link',label);try{a.href=new URL
 // Named groups pick the token; emphasis renders its inner text recursively so `**见 `x.py`**` keeps the code span.
 const MD_WORD=String.raw`A-Za-z0-9_\u00C0-\u024F\u3040-\u9FFF\uAC00-\uD7AF`;
 const MD_INLINE=[
+  '(?<path>'+BARE_PATH+')',
   String.raw`\$\$(?<dm>[^$\n]+?)\$\$`,
   String.raw`\\\((?<pm>[^\n]+?)\\\)`,
   String.raw`\\\[(?<bm>[^\n]+?)\\\]`,
   String.raw`(?<!\$)\$(?<m>[^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])`,
   String.raw`\\(?<esc>[!-\/:-@\[-\`{-~])`,
   String.raw`(?<br><br\s*\/?>)`,
-  String.raw`!\[(?<imgAlt>[^\]\n]*)\]\((?<imgHref><[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\)`,
+  String.raw`!\[(?<imgAlt>[^\]\n]*)\]\((?<imgHref><[^>\n]+>|[^)\n]+)(?:\s+"[^"\n]*")?\)`,
   String.raw`\[(?<linkLabel>[^\]\n]+)\]\((?<linkHref><[^>\n]+>|[^)\n]+)\)`,
   String.raw`<(?<auto>https?:\/\/[^>\s]+)>`,
   String.raw`\`\`(?<code2>[^\n]+?)\`\``,
@@ -38,10 +39,16 @@ const MD_INLINE=[
   String.raw`~~(?<s>(?=\S)[^\n]*?\S)~~`,
   String.raw`\*(?<i>(?=[^\s*])[^*\n]*?[^\s*])\*`,
   String.raw`(?<![${MD_WORD}])_(?<i2>(?=[^\s_])[^_\n]*?[^\s_])_(?![${MD_WORD}])`,
-  '(?<path>'+BARE_PATH+')',
   '(?<url>'+BARE_URL+')'
 ].join('|');
-function inlineLink(container,label,href,raw){let path=href.trim();const wrapped=path.startsWith('<')&&path.endsWith('>');if(wrapped)path=path.slice(1,-1);if(!wrapped&&/[()]/.test(path)&&(isLocalPath(path)||isRelativeFileRef(path))){container.append(document.createTextNode(raw));return;}if(isLocalPath(path)||(!/^[a-z][a-z0-9+.-]*:/i.test(path)&&isRelativeFileRef(path))){container.append(fileReference(label,path));return;}try{const url=new URL(path);if(url.protocol==='https:'||url.protocol==='http:'){container.append(webLink(label,url.href));return;}}catch{}container.append(document.createTextNode(raw));}
+function inlineLink(container,label,href,raw,kind=''){
+  let path=href.trim().replace(/\s+"[^"\n]*"$/,'');
+  if(path.startsWith('<')&&path.endsWith('>'))path=path.slice(1,-1);
+  const relative=path&&!/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2}|#)/i.test(path)&&!/[<>"|*?\u0000-\u001f]/.test(path);
+  if(isLocalPath(path)||relative){container.append(fileReference(label,path,kind));return;}
+  if(/^https?:\/\//i.test(path)){container.append(webLink(label,path));return;}
+  container.append(document.createTextNode(raw));
+}
 function inlineWrap(container,tag,text){const node=el(tag);inlineText(node,text);container.append(node);}
 function inlineTrailing(container,value,make){const tail=/[.,;:!?]+$/.exec(value);if(tail)value=value.slice(0,-tail[0].length);container.append(make(value));if(tail)container.append(document.createTextNode(tail[0]));}
 function inlineToken(container,g,raw){
@@ -49,7 +56,7 @@ function inlineToken(container,g,raw){
   else if(g.m!==undefined||g.pm!==undefined)mdMath(container,g.m??g.pm,false,raw,false);
   else if(g.esc!==undefined)container.append(document.createTextNode(g.esc));
   else if(g.br!==undefined)container.append(el('br'));
-  else if(g.imgHref!==undefined)inlineLink(container,g.imgAlt.trim()||'图片',g.imgHref,raw);
+  else if(g.imgHref!==undefined)inlineLink(container,g.imgAlt.trim()||'图片',g.imgHref,raw,'image');
   else if(g.linkHref!==undefined)inlineLink(container,g.linkLabel,g.linkHref,raw);
   else if(g.auto!==undefined)container.append(webLink(g.auto,g.auto));
   else if(g.code2!==undefined||g.code!==undefined){const code=g.code2!==undefined?g.code2.replace(/^ (.*) $/,'$1'):g.code,value=code.trim();if(isLocalPath(value)||isRelativeFileRef(value))container.append(fileReference(fileLabel(value),value));else container.append(el('code','',code));}
@@ -60,7 +67,22 @@ function inlineToken(container,g,raw){
   else if(g.path!==undefined)inlineTrailing(container,g.path,path=>fileReference(fileLabel(path),path));
   else inlineTrailing(container,g.url,href=>webLink(href,href));
 }
-function inlineText(container,text){text=String(text??'');const pattern=new RegExp(MD_INLINE,'g');let from=0,match;while((match=pattern.exec(text))){container.append(document.createTextNode(text.slice(from,match.index)));inlineToken(container,match.groups,match[0]);from=pattern.lastIndex;}container.append(document.createTextNode(text.slice(from)));}
+// The token regex stops at the first closing parenthesis. Complete balanced Markdown destinations
+// such as reports/(draft)/plot.png before passing the original path to the opener.
+function completeLink(text,match,pattern){
+  const field=match.groups.imgHref!==undefined?'imgHref':'linkHref',href=match.groups[field];
+  if(!href||href.startsWith('<')||!href.includes('('))return match[0];
+  let depth=1;
+  const start=match.index+match[0].indexOf('](')+2;
+  for(let i=start;i<text.length&&text[i]!=='\n';i++){
+    if(text[i]==='(')depth++;
+    if(text[i]===')'&&--depth===0){
+      match.groups[field]=text.slice(start,i);pattern.lastIndex=i+1;return text.slice(match.index,i+1);
+    }
+  }
+  return null;
+}
+function inlineText(container,text){text=String(text??'');const pattern=new RegExp(MD_INLINE,'g');let from=0,match;while((match=pattern.exec(text))){container.append(document.createTextNode(text.slice(from,match.index)));const raw=completeLink(text,match,pattern);if(raw===null)container.append(document.createTextNode(match[0]));else inlineToken(container,match.groups,raw);from=pattern.lastIndex;}container.append(document.createTextNode(text.slice(from)));}
 // GFM pipe tables: split rows on unescaped pipes (outside balanced inline code), read column alignment, render cells inline.
 function splitTableRow(line,codeAware=true){let s=String(line||'').trim();if(s.startsWith('|'))s=s.slice(1);if(s.endsWith('|')&&!s.endsWith('\\|'))s=s.slice(0,-1);const cells=[];let cur='',tick=false,math=false;for(let i=0;i<s.length;i++){const ch=s[i];if(ch==='\\'&&s[i+1]==='|'){cur+='|';i++;continue;}if(codeAware&&ch==='`'&&!math)tick=!tick;if(codeAware&&ch==='$'&&!tick&&s[i-1]!=='\\'&&(math?/\S/.test(s[i-1]||''):/[^\s$]/.test(s[i+1]||'')))math=!math;if(ch==='|'&&!tick&&!math){cells.push(cur.trim());cur='';continue;}cur+=ch;}if(tick||math)return splitTableRow(line,false);cells.push(cur.trim());return cells;}
 function tableAlign(line){if(typeof line!=='string'||!line.includes('|')||!line.includes('-'))return null;const cells=splitTableRow(line,false);if(!cells.every(c=>/^:?-+:?$/.test(c)))return null;return cells.map(c=>c.startsWith(':')&&c.endsWith(':')?'center':c.endsWith(':')?'right':c.startsWith(':')?'left':'');}

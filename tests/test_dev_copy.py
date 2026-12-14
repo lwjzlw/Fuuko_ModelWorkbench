@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -342,9 +343,11 @@ class DevCopyHostTests(unittest.TestCase):
         self.app = server.Workbench(root / 'data', worker=ROOT / 'tests' / 'devcopy_fake_worker.py')
         self.app.provider = lambda *args: None
         self.threads = []
+        self.requests = []
         original = self.app.execute
         def tracked(*args):
             self.threads.append(threading.current_thread())
+            self.requests.append(args[1])
             return original(*args)
         self.app.execute = tracked
         self.project = self.app.store.add_project('Synthetic', self.project_dir)
@@ -371,17 +374,21 @@ class DevCopyHostTests(unittest.TestCase):
                                 'mode': 'full', 'text': text})
         return self.app.runs[result['run_id']]
 
-    def test_second_full_chat_in_same_project_works_in_copy_and_merges(self):
+    def test_second_full_chat_in_same_project_uses_project_without_copy(self):
         self.app.runs['dummy-peer'] = {'id': 'dummy-peer', 'chat_id': 'other', 'status': 'running', 'process': None,
                                        'mode': 'full', 'project_id': self.project['id'], 'events': []}
-        run = self.wait(self.send('WRITE:out.txt|from second chat'))
+        with patch.object(DevCopies, 'create', side_effect=AssertionError('must not copy project')) as create:
+            run = self.wait(self.send('WRITE:out.txt|from second chat'))
+        create.assert_not_called()
         self.assertEqual(run['status'], 'complete', run.get('final_content'))
         answer = run['final_content']
         payload = json.loads(answer.split('\n\n', 1)[0])
-        self.assertNotEqual(os.path.normcase(payload['workspace']), os.path.normcase(str(self.project_dir)))
-        self.assertIn('开发副本已汇入', answer)
+        self.assertEqual(os.path.normcase(payload['workspace']), os.path.normcase(str(self.project_dir)))
+        self.assertNotIn('dev_copy_plan', run)
+        self.assertNotIn('开发副本已汇入', answer)
         self.assertEqual((self.project_dir / 'out.txt').read_text(encoding='utf-8'), 'from second chat')
-        self.assertTrue(any('开发副本' in e.get('text', '') for e in self.app.runs['dummy-peer']['events']))
+        self.assertTrue(any('直接使用项目目录' in e.get('text', '') for e in self.app.runs['dummy-peer']['events']))
+        self.assertTrue(any('直接使用项目目录' in e.get('text', '') for e in run['events']))
 
     def test_single_full_chat_uses_project_directly(self):
         run = self.wait(self.send('WRITE:solo.txt|direct'))
@@ -389,6 +396,18 @@ class DevCopyHostTests(unittest.TestCase):
         payload = json.loads(run['final_content'])
         self.assertEqual(os.path.normcase(payload['workspace']), os.path.normcase(str(self.project_dir)))
         self.assertNotIn('开发副本', run['final_content'])
+
+    def test_native_and_cli_root_turns_receive_shared_policy_before_start(self):
+        for cli in (False, True):
+            with self.subTest(cli=cli), patch.object(self.app, '_is_cli_source', return_value=cli):
+                run = self.wait(self.send('WRITE:policy-' + str(cli) + '.txt|shared'))
+            self.assertEqual(run['status'], 'complete', run.get('final_content'))
+            request = self.requests[-1]
+            self.assertEqual(request['workspace_mode'], 'shared')
+            self.assertIn('只备份实际需要修改的文件', request['workspace_context'])
+            self.assertIn(request['workspace_context'], request['turn_context'])
+            self.assertEqual('expected_sha256' in request['workspace_context'], not cli)
+            self.assertNotIn('dev_copy', request)
 
     def test_two_full_children_each_get_a_copy_and_both_merge(self):
         run = self.wait(self.send('DELEGATE_TWO'), timeout=40)
@@ -403,7 +422,7 @@ class DevCopyHostTests(unittest.TestCase):
         self.assertEqual(sorted(r['status'] for r in records), ['merged', 'merged'])
 
     @unittest.skipUnless(os.name == 'nt', 'actual full PowerShell tool flow')
-    def test_full_children_edit_test_and_merge_through_parent_copy(self):
+    def test_full_children_edit_test_and_merge_into_shared_parent(self):
         self.app.worker = ROOT / 'tests/devcopy_integration_worker.py'
         for name in ('alpha', 'beta'):
             (self.project_dir / (name + '.py')).write_text('VALUE = 1\n', encoding='utf-8')

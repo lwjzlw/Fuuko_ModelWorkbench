@@ -21,7 +21,8 @@ import uuid
 
 from ai_platform_bridge import load_platform
 load_platform()
-from ai_platform.contracts.tools import ToolError, FILE_SCHEMAS, FILE_TOOL_NAMES, validate_file_arguments
+from ai_platform.contracts.tools import ToolError, FILE_TOOL_NAMES
+from native_file_tools import FILE_SCHEMAS, WorkbenchFileTools, validate_file_arguments
 from ai_platform.tools.files import FileTools, MAX_FILE, MAX_READ_RESULT_CHARS, MAX_VERSIONED_FILE
 from ai_platform.tools.services import ToolServiceStore
 from ai_platform.tools.common import SELF_INTERRUPT_PATTERNS
@@ -32,6 +33,8 @@ import local_settings
 
 from store import Store
 from workspace_paths import registered_data_workspace, managed_workspace_allows
+from readback_guard import ReadbackGuard
+from native_harness import policy_for
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 MAX_WALK_FILES = 10000
@@ -47,7 +50,7 @@ CREDENTIAL_SUFFIXES = ('.dpapi', '.pem', '.key', '.pfx', '.p12', '.kdbx')
 # Commands that would interrupt the workbench itself (it runs on python/pythonw)
 # or power off / sleep the machine mid-task. A safety net, not a security boundary.
 FETCH_RETRIES, FETCH_RETRY_INTERVAL = 2, 3
-SECRET_PATTERN = re.compile(r'(?i)(?:\b(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{16,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:api[_ -]?key|password|secret|access[_ -]?token)[\"\']?\s*[:=]\s*[\"\']?[^\s\"\']{12,})')
+SECRET_PATTERN = re.compile(r'(?i)(?:(?<![A-Za-z0-9_])(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{16,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:api[_ -]?key|password|secret|access[_ -]?token)[\"\']?\s*[:=]\s*[\"\']?[^\s\"\']{12,})')
 
 
 def schema(name, description, properties, required=()):
@@ -373,6 +376,8 @@ class NativeTools:
         self.receipts = []
         self.created_files = []  # Paths write_file newly created this run (temp_collect preview only).
         self._todo_list = TodoList(self.run_id, allow_parallel=True)
+        # Same-location readbacks per run; refusals end the run in the worker.
+        self.readback_guard = ReadbackGuard(policy_for(request)['readback'])
         self._rules_seen = {}   # R06: AGENTS.md path -> sha256 of the version the model has seen
         self._rules_system_seen = {}  # Complete versions retained in the system prompt.
         self._rule_pages = {}   # Same-version byte coverage delivered by successful UTF-8 reads.
@@ -438,6 +443,9 @@ class NativeTools:
     def _workspace_schema(self, item):
         item = copy.deepcopy(item)
         contract = self.development_workspace_contract()
+        if item['name'] == 'run_command' and policy_for(self.request)['verification'] == 'targeted':
+            from native_verification import VERIFY_PATHS
+            item['parameters']['properties']['verify_paths'] = copy.deepcopy(VERIFY_PATHS)
         if contract and item['name'] == 'run_command':
             item['description'] += '\n' + contract
             item['parameters']['properties']['cwd']['description'] = (
@@ -772,6 +780,14 @@ class NativeTools:
         """Share native validation and error mapping between serial and read paths."""
         if not isinstance(arguments,dict):
             raise ToolError('arguments', '工具参数必须是 JSON 对象。')
+        if (name == 'run_command' and 'verify_paths' in arguments
+                and policy_for(self.request)['verification'] == 'targeted'):
+            # Host bookkeeping only. Preserve the original receipt, never pass
+            # these annotations to a command runner, including elevated runners.
+            arguments = dict(arguments)
+            checks = arguments.pop('verify_paths')
+            if not isinstance(checks, list) or any(not isinstance(p, str) or not p.strip() or '\x00' in p for p in checks):
+                raise ToolError('arguments', 'verify_paths 应为文件路径列表。')
         if name in FILE_TOOL_NAMES:
             arguments = validate_file_arguments(name, arguments)
         else:
@@ -880,10 +896,10 @@ class NativeTools:
         except Exception as error:
             raise ToolError('evidence_save','工具已执行，但回执未能保存；本轮停止以免重复副作用。') from error
 
-    def record_process_segment(self, seq, step, text):
-        """Persist public process text for UI history; not model context or evidence."""
+    def record_process_segment(self, seq, step, text, kind='text', elapsed_ms=None):
+        """Persist public process text (or a display-only 'thought') for UI history; not model context or evidence."""
         if not self.assistant_message_id: return None
-        return self.store.save_process_segment(self.assistant_message_id, seq, step, text)
+        return self.store.save_process_segment(self.assistant_message_id, seq, step, text, kind=kind, elapsed_ms=elapsed_ms)
 
     def record_context_metrics(self, request, metrics):
         """R04: persist one request's size breakdown (integers only, no content)."""
@@ -909,25 +925,48 @@ class NativeTools:
                     item['read_arguments'] = {**item['read_arguments'], 'source_chat_id': source_chat_id}
         return result
 
+    def _guard_readback(self, kind, arguments, result):
+        """Count a successful readback; refuse repeats a checkpoint already compacted."""
+        guard = getattr(self, 'readback_guard', None)
+        if guard is None:
+            return result
+        count, refusal = guard.admit(kind, arguments)
+        if refusal is not None:
+            raise ToolError('readback_repeat', refusal)
+        notice = guard.notice(kind, count)
+        if notice and isinstance(result, dict):
+            result = {**result, 'readback_notice': notice}
+        return result
+
     def history_evidence(self,message_id,call_id='',offset=0,limit=8000,expected_sha256='',handoff_id='',source_id='',source_chat_id=''):
         chat_id, provider, model = ((self.chat_id, self.provider, self.model) if not source_chat_id
                                     else self._linked_scope(source_chat_id, message_id, handoff_id))
+        location = {'message_id': message_id, 'call_id': call_id, 'offset': offset, 'handoff_id': handoff_id,
+                    'source_id': source_id, 'source_chat_id': source_chat_id}
         if handoff_id or source_id:
             if call_id:raise ValueError('接续来源回读不能同时指定 call_id。')
             from handoff_evidence import read
-            return self._mark_linked(read(self.store,chat_id,provider,model,message_id,handoff_id,source_id,offset,limit,expected_sha256), source_chat_id)
-        return self._mark_linked(self.store.get_history_evidence(chat_id,provider,model,message_id,call_id,offset,limit,
-                                               expected_sha256=expected_sha256), source_chat_id)
+            return self._guard_readback('read', location, self._mark_linked(
+                read(self.store,chat_id,provider,model,message_id,handoff_id,source_id,offset,limit,expected_sha256), source_chat_id))
+        return self._guard_readback('read', location, self._mark_linked(
+            self.store.get_history_evidence(chat_id,provider,model,message_id,call_id,offset,limit,
+                                            expected_sha256=expected_sha256,
+                                            include_question=bool(call_id and not source_chat_id and not self.delegated
+                                                                  and not self.request.get('team_context'))), source_chat_id))
 
     def history_evidence_find(self,message_id,query,call_id='',offset=0,max_matches=5,expected_sha256='',handoff_id='',source_id='',source_chat_id=''):
         chat_id, provider, model = ((self.chat_id, self.provider, self.model) if not source_chat_id
                                     else self._linked_scope(source_chat_id, message_id, handoff_id))
+        location = {'message_id': message_id, 'query': query, 'call_id': call_id, 'offset': offset,
+                    'handoff_id': handoff_id, 'source_id': source_id, 'source_chat_id': source_chat_id}
         if handoff_id or source_id:
             if call_id:raise ValueError('接续来源检索不能同时指定 call_id。')
             from handoff_evidence import find
-            return self._mark_linked(find(self.store,chat_id,provider,model,message_id,handoff_id,source_id,query,offset,max_matches,expected_sha256), source_chat_id)
-        return self._mark_linked(self.store.find_history_evidence(chat_id,provider,model,message_id,query,call_id,offset,max_matches,
-                                                expected_sha256=expected_sha256), source_chat_id)
+            return self._guard_readback('find', location, self._mark_linked(
+                find(self.store,chat_id,provider,model,message_id,handoff_id,source_id,query,offset,max_matches,expected_sha256), source_chat_id))
+        return self._guard_readback('find', location, self._mark_linked(
+            self.store.find_history_evidence(chat_id,provider,model,message_id,query,call_id,offset,max_matches,
+                                             expected_sha256=expected_sha256), source_chat_id))
 
     def linked_chat_overview(self, source_chat_id, offset=0, limit=20):
         return self.store.linked_chat_overview(self.chat_id, source_chat_id, offset, limit)
@@ -942,9 +981,29 @@ class NativeTools:
     TASK_STATE_FAILURE_LIMIT = 2
 
     def todo_write(self, todos):
-        if (self.data / 'run-inbox' / self.run_id / 'cancel').exists():
+        cancel = self.data / 'run-inbox' / self.run_id / 'cancel'
+        if cancel.exists():
             self._todo_list.mark_cancelled()
-        return self._todo_list.write(todos)
+        result = self._todo_list.write(todos)
+        # A run-local todo is never authority to create a node or replace a plan.
+        # Only compare with a tree snapshot already seen through session_organize.
+        snapshot = getattr(self, '_work_snapshot', None)
+        if (not snapshot or not result['todos'] or result['cancelled']
+                or self.mode != 'full' or self.delegated or not self.chat_id
+                or 'session_organize' not in self.plugins.bindings):
+            return result
+        try:
+            # As in PluginRuntime.call, respect a mid-turn plugin switch.
+            import work_plugins
+            if not work_plugins._settings(self.data).get('session', True) or cancel.exists():
+                return result
+            current = self.store.work_graph.sync_todos(self.chat_id, snapshot, result['todos'])
+            if current is not None:
+                self._work_snapshot = current
+                result['work_revision'] = current['revision']
+        except Exception:
+            result['work_tree_note'] = '本轮清单已更新，工作树同步未确认。需要更新工作树时先用 session_organize 核对计划。'
+        return result
 
     def task_state_update(self,state,expected_revision):
         failures = getattr(self, '_task_state_failures', 0)
@@ -1042,7 +1101,7 @@ class NativeTools:
     def _file_tools(self):
         # Read-only fixture adapters need no data/run initialization. The backup
         # location is resolved only on overwrite; real tasks always own run_id.
-        return FileTools(self.path, self._walk, lambda: self.data / 'backups',
+        return WorkbenchFileTools(self.path, self._walk, lambda: self.data / 'backups',
                          getattr(self, 'run_id', 'unbound-file-tools'),
                          getattr(self, 'write_limit', MAX_FILE))
 
@@ -1192,10 +1251,22 @@ class NativeTools:
         return False
 
     def write_file(self, path, content, encoding='utf-8', expected_sha256=None, create_only=False):
+        self._shared_write_version(expected_sha256, create_only=create_only)
         return self._managed_write(path, lambda: self._file_tools().write_file(path, content, encoding=encoding, expected_sha256=expected_sha256, create_only=create_only))
 
-    def edit_file(self, path, old_text, new_text, expected_count=1, encoding='utf-8', expected_sha256=None):
-        return self._managed_write(path, lambda: self._file_tools().edit_file(path, old_text, new_text, expected_count=expected_count, encoding=encoding, expected_sha256=expected_sha256))
+    def edit_file(self, path, old_text=None, new_text=None, expected_count=None, encoding='utf-8', expected_sha256=None, edits=None):
+        self._shared_write_version(expected_sha256)
+        return self._managed_write(path, lambda: self._file_tools().edit_file(path, old_text, new_text, expected_count=expected_count, encoding=encoding, expected_sha256=expected_sha256, edits=edits))
+
+    def _shared_write_version(self, expected_sha256, *, create_only=False):
+        # New shared-directory turns must not silently replace another chat's
+        # file. Legacy requests and independently reviewed copies keep their
+        # existing API contract. create_only uses an exclusive create at I/O.
+        if ((getattr(self, 'request', None) or {}).get('workspace_mode') == 'shared'
+                and not getattr(self, 'dev_copy', None)
+                and expected_sha256 is None and not create_only):
+            raise ToolError('version_required', '共享目录修改必须先 read_file，再传其 file_sha256 作为 expected_sha256；'
+                            '新建文件请用 write_file(create_only=true)。本次未写入。')
 
     def run_command(self, script, cwd=None, timeout=120, elevated=False, yield_seconds=None):
         if self.delegated and elevated:

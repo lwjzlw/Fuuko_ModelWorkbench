@@ -31,8 +31,9 @@ def summary_input_token_limit(item, model):
 
     The body is counted as a JSON string by capture/material_for. A separate
     2048-token allowance covers protocol framing/options; the runtime checks
-    the complete real wire payload again before sending. Unknown windows keep
-    the legacy character fallback and return None here.
+    the complete real wire payload again before sending. Unknown windows use
+    the long-context assumption; only a source configured with legacy
+    context_chars (no window) returns None here.
     """
     from handoff import SUMMARY_SYSTEM, serialize
     output = min(MAX_OUTPUT_TOKENS, providers.output_budget(item))

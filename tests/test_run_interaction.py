@@ -45,8 +45,11 @@ class WorkerInteractionTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def write(self, number, text):
-        (self.inbox / f'{number:06d}.json').write_text(json.dumps({'id': f'in{number}', 'kind': 'note', 'text': text}, ensure_ascii=False), encoding='utf-8')
+    def write(self, number, text, *, question_id=None):
+        item = {'id': f'in{number}', 'kind': 'note', 'text': text}
+        if question_id is not None:
+            item.update(kind='answer', question_id=question_id)
+        (self.inbox / f'{number:06d}.json').write_text(json.dumps(item, ensure_ascii=False), encoding='utf-8')
 
     def run_worker(self, request, session):
         buffer = io.StringIO()
@@ -72,13 +75,18 @@ class WorkerInteractionTests(unittest.TestCase):
                     return {'calls': [{'id': 'p1', 'name': 'report_progress', 'arguments': {'summary': '读完目录', 'percent': 20}}]}
                 if self.count == 2:
                     seen['notes'] = user_notes
-                    test.write(2, '选 A')
                     return {'calls': [{'id': 'q1', 'name': 'ask_user', 'arguments': {'question': '用 A 还是 B？', 'options': ['A', 'B']}}]}
                 seen['answer'] = json.loads(tool_results[0]['content'])
                 seen['late_notes'] = user_notes
                 return {'text': '完成', 'calls': []}
 
-        code, events = self.run_worker({**self.base, 'interactive': True}, Session)
+        emit = worker.emit
+        def respond(kind, **values):
+            emit(kind, **values)
+            if kind == 'tool' and values.get('status') == 'waiting':
+                self.write(2, '选 A', question_id=values['call_id'])
+        with mock.patch.object(worker, 'emit', side_effect=respond):
+            code, events = self.run_worker({**self.base, 'interactive': True}, Session)
         self.assertEqual(code, 0)
         self.assertIn('ask_user', seen['tools'])
         self.assertIn('report_progress', seen['tools'])
@@ -208,6 +216,16 @@ class ServerInputTests(unittest.TestCase):
         saved = json.loads((self.app.inbox_root / self.run_id / '000001.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['text'], '加一句')
         self.assertEqual([e['type'] for e in self.run['events']], ['input', 'input'])
+
+    def test_explicit_supplement_cannot_answer_a_permission(self):
+        self.run['waiting'] = 'permission-one'
+        for immediate in (True, False):
+            with self.subTest(immediate=immediate), self.assertRaisesRegex(ValueError, '先回答'):
+                self.app.run_input({'run_id': self.run_id, 'text': '允许', 'send_now': immediate})
+        self.assertEqual(self.run['inputs'], [])
+        self.app.run_input({'run_id': self.run_id, 'text': '拒绝', 'expected_waiting': 'permission-one'})
+        with self.assertRaisesRegex(ValueError, '已提交'):
+            self.app.run_input({'run_id': self.run_id, 'text': '允许'})
 
     def test_rejects_finished_cancelled_or_invalid_input(self):
         with self.assertRaises(ValueError):

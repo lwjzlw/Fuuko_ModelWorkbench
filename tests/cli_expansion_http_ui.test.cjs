@@ -15,7 +15,7 @@ async function main(){
  browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});const page=await browser.newPage({viewport:{width:1280,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.route('**/*',r=>new URL(r.request().url()).origin===base?r.continue():r.abort());
  await page.goto(base+'/#token='+session.token+'&chat='+chat.id);await page.waitForFunction(id=>state.chat?.id===id,chat.id);
  await page.evaluate(()=>openCliSettings(state.provider));await page.waitForSelector('[data-cli-key="effort"]');await page.selectOption('[data-cli-key="effort"]','medium');await page.locator('#cliSaveOptions').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='medium');assert.equal((await api('/api/cli/options?provider=claude_fixture')).values.effort,'medium');
- await page.locator('#cliApplyProfile').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='high');assert.equal((await api('/api/cli/options?provider=claude_fixture')).values.effort,'high');
+ await page.locator('#cliPresets>summary').click();await page.locator('#cliApplyProfile').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='high');assert.equal((await api('/api/cli/options?provider=claude_fixture')).values.effort,'high');
  await page.locator('#cliCommandsTab').click();assert(await page.locator('.cli-command-row').count()>10);await page.locator('#cliCommandInput').fill('/help');await page.locator('#cliExecuteCommand').click();await page.waitForFunction(()=>document.querySelector('#cliCommandOutput').textContent.includes('/model'));
  // User-entered private memory is local. A lookup in the UI returns the revision without a model call.
  await page.locator('#cliCommandInput').fill('/mw-remember desktop orchid | desktop fixture note');
@@ -44,20 +44,20 @@ async function main(){
  assert.match(errorsAtEntry[0],/单行/);
  for(const message of errorsAtEntry.slice(1))assert.match(message,/附件/);
  assert.equal((await api('/api/chat?id='+chat.id)).chat.messages.length,0);
- const childView=await page.evaluate(()=>{
-   const entry=toolEntry();
+ const childView=await page.evaluate(async ()=>{
+   const node=document.createElement('div');
    const child={name:'Read',call_id:'child-read',parent_call_id:'dispatch-1',agent_id:'child-1',agent_label:'reader',
      status:'running',arguments:{path:'project-fixture'}};
    mergeToolUpdate(child,{status:'complete',arguments:{},result:{value:'from child'}});
-   updateToolEntry(entry,child,1);
-   fillToolBody(entry);
+   renderTools(node,[child]);const entry=node.querySelector('.tool-entry');
+   entry.open=true;await new Promise(resolve=>entry.addEventListener('toggle',resolve,{once:true}));
    return entry.textContent;
  });
  for(const text of ['子代理 reader','dispatch-1','child-1','project-fixture','from child'])assert(childView.includes(text));
- const dispatchView=await page.evaluate(()=>{
-   const entry=toolEntry();
-   updateToolEntry(entry,{name:'subagent',target_agent_id:'target-1',target_agent_label:'reader',status:'complete'},0);
-   fillToolBody(entry);
+ const dispatchView=await page.evaluate(async ()=>{
+   const node=document.createElement('div');
+   renderTools(node,[{name:'subagent',target_agent_id:'target-1',target_agent_label:'reader',status:'complete'}]);
+   const entry=node.querySelector('.tool-entry');entry.open=true;await new Promise(resolve=>entry.addEventListener('toggle',resolve,{once:true}));
    return entry.textContent;
  });
  assert.match(dispatchView,/委派给 reader/);

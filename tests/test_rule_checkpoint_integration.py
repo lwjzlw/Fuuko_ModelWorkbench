@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import harness_eval
 import native_tools
+import native_verification
 import request_budget
 
 RULE_MARKER = 'RULE_MIDDLE_MUST_BE_REDELIVERED_2A74'
@@ -110,6 +111,9 @@ class RuleCheckpointIntegrationTests(unittest.TestCase):
 
                 with ExitStack() as stack:
                     harness_eval.isolate(stack)
+                    # The one-time write-verification reminder (covered by test_native_execution_b)
+                    # would add a model request; these scenarios count requests for checkpoints.
+                    stack.enter_context(patch.object(native_verification.WriteVerification, 'notice', return_value=''))
                     window = stack.enter_context(harness_eval.SyntheticTokenWindow(10 ** 9))
                     stack.enter_context(patch.object(native_tools.NativeTools, 'write_file', observed_write))
                     harness.run_real(model, stack, protocol=protocol)

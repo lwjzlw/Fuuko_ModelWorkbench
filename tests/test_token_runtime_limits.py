@@ -38,15 +38,14 @@ class TokenRuntimeLimitsTests(unittest.TestCase):
                 self.assertLess(contexts[-1]['input_token_estimate'], contexts[-1]['input_token_limit'])
                 self.assertIsNone(contexts[-1]['request_char_limit'])
 
-    def test_message_resource_bound_counts_utf8_bytes_and_sums_blocks(self):
+    def test_message_text_and_block_lists_have_no_local_byte_count_caps(self):
         metadata = providers.model_metadata('fixture')
-        with patch.object(transport, 'MAX_MESSAGE_TEXT_BYTES', 12):
-            accepted = transport._prepare_messages([{'role': 'user', 'content': '中' * 4}], 'anthropic', metadata)
-            self.assertEqual(accepted[0]['content'], '中' * 4)
-            for content in ('x' * 13, '中' * 5, [{'type': 'text', 'text': '中' * 3}, {'type': 'text', 'text': '中' * 2}]):
-                with self.subTest(blocks=isinstance(content, list)), self.assertRaises(providers.MicuError) as caught:
-                    transport._prepare_messages([{'role': 'user', 'content': content}], 'anthropic', metadata)
-                self.assertEqual(caught.exception.code, 'message_size')
+        text = '中' * (14 * 1024 * 1024)
+        accepted = transport._prepare_messages([{'role': 'user', 'content': text}], 'anthropic', metadata)
+        self.assertEqual(accepted[0]['content'], text)
+        blocks = [{'type': 'text', 'text': '中文片段'}] * 129
+        accepted = transport._prepare_messages([{'role': 'user', 'content': blocks}], 'anthropic', metadata)
+        self.assertEqual(accepted[0]['content'], blocks)
 
 
 if __name__ == '__main__':

@@ -9,11 +9,11 @@ const python=env.pythonExe();
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let server,browser,session,url,modelServer;
 const evidence={data,checks:[],errors:[],passed:false};
 (async()=>{
-  const fixtureModels=[{id:'claude-fixture-strong',family:'Claude',tier:'flagship',capabilities:['text','tools'],verified:true}];
+  const fixtureModels=[{id:'gpt-6.2-astra',family:'Claude',tier:'flagship',capabilities:['text','tools'],verified:true}];
   modelServer=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:fixtureModels}));});await new Promise(r=>modelServer.listen(0,'127.0.0.1',r));
   const endpoint='http://127.0.0.1:'+modelServer.address().port+'/v1';
-  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试来源',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'claude-fixture-strong',auth:{mode:'none'},models:fixtureModels}]}));
-  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'fixture',default_model:'claude-fixture-strong'}));
+  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试来源',vendor:'Synthetic',base_url:endpoint,protocol:'chat_completions',model:'gpt-6.2-astra',auth:{mode:'none'},models:fixtureModels}]}));
+  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'fixture',default_model:'gpt-6.2-astra'}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false,idle_seconds:90,daily_calls:12}));
   server=cp.spawn(python,['-B',path.join(app,'server.py'),'--data-dir',data,'--worker',path.join(__dirname,'ui_fake_worker.py'),'--idle-seconds','0'],{windowsHide:true,stdio:['ignore','ignore','pipe']});let stderr='';server.stderr.on('data',s=>stderr+=s);
   for(let i=0;i<80;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await wait(200);}if(!session)throw Error('server not ready: '+stderr);url='http://127.0.0.1:'+session.port;

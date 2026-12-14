@@ -40,7 +40,12 @@ class SharedFileAdapterTests(unittest.TestCase):
         self.assertIs(native_tools.ToolError, ToolError)
         expected = {row["name"]: row for row in FILE_SCHEMAS}
         actual = {row["name"]: row for row in native_tools.SCHEMAS if row["name"] in expected}
-        self.assertEqual(actual, expected)
+        for name in expected:
+            if name != 'edit_file':
+                self.assertEqual(actual[name], expected[name])
+        self.assertIn('edits', actual['edit_file']['parameters']['properties'])
+        self.assertEqual(actual['edit_file']['parameters']['required'], ['path'])
+        self.assertEqual(expected['edit_file']['parameters']['required'], ['path', 'old_text', 'new_text'])
         self.assertIsNot(actual["read_file"], expected["read_file"])
 
     def test_legacy_readonly_fixture_does_not_require_data_or_construct_store(self):

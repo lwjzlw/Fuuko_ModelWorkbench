@@ -145,7 +145,7 @@ class HandoffStore:
             public=dict(row)
             toolsrow=db.execute('SELECT payload FROM message_tools WHERE message_id=?',(row['id'],)).fetchone()
             public['tools']=toolsrow['payload'] if toolsrow else None
-            public['process']=[dict(x) for x in db.execute('SELECT seq,step,kind,text FROM message_process WHERE message_id=? ORDER BY seq',(row['id'],))]
+            public['process']=[dict(x) for x in db.execute("SELECT seq,step,kind,text FROM message_process WHERE message_id=? AND kind='text' ORDER BY seq",(row['id'],))]  # thoughts are display-only
             public['turn_notes']=[dict(x) for x in db.execute('SELECT source_message_id,note FROM message_turn_notes WHERE message_id=? ORDER BY source_message_id',(row['id'],))]
             public['attachments']=[dict(x) for x in db.execute('''SELECT a.id,a.name,a.mime,a.kind,a.size,a.path,a.extracted_text,a.warning,ma.position
                 FROM message_attachments ma JOIN attachments a ON a.id=ma.attachment_id

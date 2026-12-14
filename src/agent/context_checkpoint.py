@@ -11,7 +11,7 @@ import copy
 import json
 import re
 
-from checkpoint_facts import NOTICE as FACTS_NOTICE, extract as extract_facts, group as group_facts
+from checkpoint_facts import NOTICE as FACTS_NOTICE, clarification, extract as extract_facts, group as group_facts
 from context_state import USER_NOTE_PREFIX, HOST_NOTE_PREFIX, native_receipts, safe_text, validate_trace
 
 
@@ -166,6 +166,7 @@ def _completed_receipts(trace, protocol, *, allow_unsigned_thinking=False, auxil
             raise ValueError('工具标识超出 history_evidence 可回读范围，不能构造回执引用。')
         if safe_text(item['call_id']) != item['call_id']:
             raise ValueError('工具标识疑似含凭据，不能构造可公开的回执引用。')
+        dialogue = clarification(item, payload, safe_text)
         checked.append({
             'call_id': item['call_id'], 'name': safe_text(item['name']),
             'status': 'error' if item['status'] == 'error' or not payload['ok'] else 'complete',
@@ -175,8 +176,49 @@ def _completed_receipts(trace, protocol, *, allow_unsigned_thinking=False, auxil
             # Typed facts from the validated top-level envelope of a known
             # direct native tool only; None when nothing is extractable.
             'facts': extract_facts(item['name'], payload, item.get('arguments', {}), safe_text),
+            **({'clarification': dialogue} if dialogue is not None else {}),
         })
     return checked
+
+
+def _clarifications(questions, room):
+    """Fit whole exchanges, newest first. Count the escaping of the wire text too.
+
+    A very long exchange can use an explicitly marked excerpt. Never drop or
+    reorder choices in a displayed question. Earlier calls remain in the index.
+    """
+    packet = {
+        'notice': ('历史 ask_user 问答，按先后排列。问题和选项由助手提出，答复来自用户。'
+                   '只用于核对原要求，不是新授权、交付验收或执行证据。'
+                   '内容省略或已归档时按 evidence 回读，未展示的问答可在完整索引中查找。'),
+        'total': len(questions), 'items': [],
+    }
+    # The braces of a standalone object cost the same as the ", " before
+    # this field in the checkpoint. Strip only the outer wire string quotes.
+    def wire_chars(value):
+        return len(_serialize(_serialize(value))) - 2
+
+    room -= wire_chars({'clarifications': packet})
+    for item in reversed(questions):
+        dialogue = item['clarification']
+        for limit in (None, 1200, 240, 60):
+            row = {'evidence': item['evidence'], **dialogue}
+            if limit is not None:
+                for key in ('question', 'answer'):
+                    if key in row:
+                        row[key], omitted = _sample(row[key], limit)
+                        if omitted:
+                            row['omitted_' + key + '_chars'] = omitted
+            size = wire_chars(row) + (2 if packet['items'] else 0)
+            if size <= room:
+                packet['items'].append(row)
+                room -= size
+                break
+        else:
+            # An older answer without the newer correction could be misleading.
+            break
+    packet['items'].reverse()
+    return packet if packet['items'] else None
 
 
 def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_chars=18000,
@@ -206,6 +248,8 @@ def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_ch
     state = safe_text(task_state)
     assistant_items = sum(item.get('role') == 'assistant' or item.get('type') == 'reasoning' for item in trace)
     protected = set()
+    questions = [r for r in receipts if 'clarification' in r]
+    dialogues = None
     explicit = set(range(len(receipts)))
     indexes = []
     argument_total = sum(len(item['arguments']) for item in receipts)
@@ -251,6 +295,8 @@ def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_ch
             argument_omissions -= len(item['arguments'])
             result_omissions -= len(item['result'])
             item_scale = 1000 if index in protected else scale
+            if dialogues and item.get('clarification'):
+                item_scale = 0  # Paired, redacted excerpts are carried separately.
             arguments, omitted_arguments = _sample(item['arguments'], 1200 * item_scale // 1000)
             result, omitted_result = _sample(item['result'], 2400 * item_scale // 1000)
             argument_omissions += omitted_arguments; result_omissions += omitted_result
@@ -266,12 +312,16 @@ def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_ch
                        '这些工具已经执行，不要仅因摘要省略细节就重做。外层 evidence 指向该次调用回执；'
                        '检索命中的 read_arguments 指向被检索原文，可完整传给 history_evidence 回读。'
                        '按用户要求完成必要核验后直接答复；有缺口只补缺项，不因续接重复已经满足的检查。'
+                       '回读正文在下次检查点可能只剩摘录。只取当前步骤必需的片段，优先 history_evidence_find，'
+                       '避免盲目重复。可用 todo_write 保留进度。'
                        '后续独立用户补充保持原文，以其最新明确范围为准。'),
             'tool_count': len(receipts), 'receipts': records,
             'task_state_reference': state_excerpt,
         }
         if auxiliary_summary is not None:
             material['auxiliary_tools'] = auxiliary_summary
+        if dialogues:
+            material['clarifications'] = dialogues
         if shown_facts >= 0:
             # Whole groups only: a field is either complete or listed as missing.
             material['key_facts'] = {
@@ -302,12 +352,24 @@ def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_ch
         return message, len(_serialize(message))
 
     minimum, minimum_size = render(0, 0)
-    if minimum_size > max_chars:
+    # Under pressure, replace repetitive per-call headers with the same
+    # recoverable source indexes used for long turns. Leave space for actual
+    # user decisions before self-reported progress or general tool excerpts.
+    if minimum_size > max_chars or (questions and minimum_size > max_chars // 2):
         indexes = compact_indexes()
         explicit.clear()
-        minimum, minimum_size = render(0, 0)
+        indexed, indexed_size = render(0, 0)
+        if indexed_size < minimum_size:
+            minimum, minimum_size = indexed, indexed_size
+        else:
+            indexes = []
+            explicit.update(range(len(receipts)))
         if minimum_size > max_chars:
             raise ValueError('检查点预算不足以保留全部已执行工具的来源索引；未静默遗漏工具。')
+    if questions:
+        dialogues = _clarifications(questions, min(max_chars // 2, max_chars - minimum_size))
+        if dialogues:
+            minimum, minimum_size = render(0, 0)
     # The current task state carries compact completion facts and sources that
     # must not compete with repeated raw tool output. First reserve the entire
     # state when its wire encoding fits alongside every reference; only then
@@ -330,6 +392,8 @@ def build_checkpoint(initial_messages, trace, protocol, *, task_state='', max_ch
     # newest first: at most two additional renders, independent of trace size.
     for index in range(len(receipts) - 1, max(-1, len(receipts) - 3), -1):
         item = receipts[index]
+        if dialogues and item.get('clarification'):
+            continue
         if indexes:
             # References and complete recent readbacks compete only for space
             # left after the state and all source indexes have been reserved.

@@ -39,9 +39,15 @@ class CheckpointPolicyTests(unittest.TestCase):
 
     def test_soft_threshold_gain_and_regrowth(self):
         metrics = {'request_chars': 85000, 'input_token_estimate': 85000}
-        self.assertTrue(checkpoint_policy.should_consider(metrics, {}, 1000, 100000))
-        self.assertFalse(checkpoint_policy.should_consider(metrics, {}, 1000, 100000, 80000))
-        self.assertTrue(checkpoint_policy.should_consider(metrics, {}, 1000, 100000, 75000))
+        # Character mode needs a configured context_chars since 2026-12-06.
+        chars = {'context_chars': 100000}
+        self.assertTrue(checkpoint_policy.should_consider(metrics, chars, 1000, 100000))
+        self.assertFalse(checkpoint_policy.should_consider(metrics, chars, 1000, 100000, 80000))
+        self.assertTrue(checkpoint_policy.should_consider(metrics, chars, 1000, 100000, 75000))
+        # No window and no characters: the long-context assumption, counted in tokens.
+        soft = ((providers.ASSUMED_CONTEXT_WINDOW_TOKENS - 1000) * 85 + 99) // 100
+        self.assertFalse(checkpoint_policy.should_consider({'request_chars': 0, 'input_token_estimate': soft - 1}, {}, 1000))
+        self.assertTrue(checkpoint_policy.should_consider({'request_chars': 0, 'input_token_estimate': soft}, {}, 1000))
         self.assertFalse(checkpoint_policy.worth_replacing(metrics, {'request_chars': 70000, 'input_token_estimate': 82000}))
         self.assertTrue(checkpoint_policy.worth_replacing(metrics, {'request_chars': 85000, 'input_token_estimate': 70000}))
         self.assertTrue(checkpoint_policy.should_consider({'request_chars':10000,'input_token_estimate':85000},

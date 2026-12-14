@@ -17,7 +17,7 @@ import mw_paths  # noqa: E402,F401  (module folders under src/)
 import memory_settings
 import native_tools
 import providers
-from store import Store, PROCESS_TRUNCATED_MARKER, MAX_PROCESS_SEGMENT_CHARS
+from store import Store
 import transport
 import worker
 
@@ -75,12 +75,20 @@ class ProcessSegmentStoreTests(StoreFixture):
             with self.subTest(seq=seq, step=step, kind=kind, text=text), self.assertRaises(ValueError):
                 self.store.save_process_segment(self.assistant['id'], seq, step, text, kind=kind)
 
-    def test_oversize_segment_is_truncated_with_marker(self):
-        result = self.store.save_process_segment(self.assistant['id'], 1, 1, '过' * (MAX_PROCESS_SEGMENT_CHARS + 10))
-        self.assertTrue(result['truncated'])
-        (segment,) = self.segments()
-        self.assertEqual(len(segment['text']), MAX_PROCESS_SEGMENT_CHARS)
-        self.assertTrue(segment['text'].endswith(PROCESS_TRUNCATED_MARKER))
+    def test_process_text_has_no_fixed_segment_or_total_character_ceiling(self):
+        text = '过' * 200010 + 'EXACT_TAIL'
+        for seq in range(1, 22):
+            result = self.store.save_process_segment(self.assistant['id'], seq, seq, text)
+            self.assertTrue(result['saved'])
+            self.assertFalse(result['truncated'])
+        segments = self.segments()
+        self.assertEqual(len(segments), 21)
+        self.assertTrue(all(segment['text'] == text for segment in segments))
+
+    def test_process_sequence_and_step_have_no_fixed_count_ceiling(self):
+        result = self.store.save_process_segment(self.assistant['id'], 1025, 1025, '完整保存')
+        self.assertTrue(result['saved'])
+        self.assertEqual(self.segments()[0]['seq'], 1025)
 
     def test_messages_without_segments_have_no_process_key(self):
         self.set_status('complete')
@@ -142,6 +150,35 @@ class ProcessSegmentWorkerTests(StoreFixture):
         result = next(e for e in seen['events'] if e['type'] == 'result')
         self.assertEqual(result['text'], '最终答复')
         self.assertEqual([s['text'] for s in self.segments()], ['进度说明甲', '进度说明乙'])
+
+    def test_provider_reasoning_becomes_a_thought_before_the_step_text(self):
+        """Native steps: DeepSeek-style reasoning_content is shown as a display-only thought, never as the answer."""
+        read = {'id': 'read-1', 'name': 'read_file', 'arguments': {'path': 'source.txt'}}
+        replies = [({'text': '进度说明甲', 'calls': [read]}, '先读文件再说'), ({'text': '最终答复', 'calls': []}, '')]
+        seen = {'events': []}
+
+        class Session:
+            def __init__(self, **kwargs):
+                self.position, self.history = 0, [{'role': 'user', 'content': 'q'}]
+            def step(self, tool_results=None, user_notes=None):
+                reply, reasoning = replies[min(self.position, len(replies) - 1)]
+                if tool_results:
+                    self.history.append({'role': 'tool', 'content': 'r'})
+                self.history.append({'role': 'assistant', 'content': reply['text'],
+                                     **({'reasoning_content': reasoning} if reasoning else {})})
+                self.position += 1
+                return copy.deepcopy(reply)
+
+        with patch.object(worker, 'emit', side_effect=lambda kind, **v: seen['events'].append({'type': kind, **copy.deepcopy(v)})), \
+                patch.object(worker.transport, 'configure'):
+            self.assertEqual(worker.run(self.request, session_factory=Session), 0)
+        texts = [e for e in seen['events'] if e['type'] == 'text']
+        self.assertEqual([(t['segment'].get('kind', 'text'), t['text'].strip()) for t in texts],
+                         [('thought', '先读文件再说'), ('text', '进度说明甲'), ('text', '最终答复')])
+        self.assertTrue(texts[0]['segment']['saved'])
+        self.assertIsInstance(texts[0]['segment']['elapsed_ms'], int)
+        self.assertEqual(next(e for e in seen['events'] if e['type'] == 'result')['text'], '最终答复')
+        self.assertEqual([(s['kind'], s['text']) for s in self.segments()], [('thought', '先读文件再说'), ('text', '进度说明甲')])
 
     def test_direct_final_answer_creates_no_segments(self):
         seen = self.run_script([{'text': '最终答复', 'calls': []}])

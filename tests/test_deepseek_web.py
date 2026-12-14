@@ -12,6 +12,9 @@ import urllib.error
 import urllib.request
 from unittest.mock import Mock, patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import plugin_deepseek_web as web
 import native_tools
 import work_plugins

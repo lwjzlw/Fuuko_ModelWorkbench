@@ -31,6 +31,7 @@ import time
 import tomllib
 import uuid
 
+import cli_adapter_common as common
 import cli_agy
 import cli_links
 import cli_rules
@@ -43,7 +44,6 @@ SUPPORTS_IMAGES = True
 SUPPORTS_STEER = False
 SEND_NOW_MODE = 'interrupt'  # "Send now" ends the active turn early; it is not in-turn steering.
 KIMI_COMMAND = None  # Tests inject [python, fake ACP server].
-MAX_LINE = 4 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
 _ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,199}')
@@ -234,7 +234,11 @@ def child_env(data_dir=None, item=None, gateway=None, model='', chat_id='', opti
     chat = chat_id if isinstance(chat_id, str) and _ID.fullmatch(chat_id) else 'probe'
     private = Path(data_dir) / 'cli-home' / 'kimi' / tag / chat
     private.mkdir(parents=True, exist_ok=True)
-    context = (item or {}).get('context_window_tokens') or options['api_context_tokens']
+    # Source declaration, then the exact model's documented window (2026-12-06: before
+    # this, every API model ran at the fallback option, e.g. 1M Claude at 262144).
+    import providers
+    context = ((item or {}).get('context_window_tokens') or providers.context_window_for(item or {}, model)
+               or options['api_context_tokens'])
     if type(context) is not int or not 4096 <= context <= 10000000:
         raise KimiError('Kimi API 窗口配置无效。')
     q = lambda value: json.dumps(value, ensure_ascii=False)
@@ -324,6 +328,10 @@ def models_cached():
 
 
 def send_now_enabled(options=None):
+    return True  # The explicit interrupt-and-resend action also works in queue-by-default mode.
+
+
+def default_send_now(options=None):
     """Whether ordinary mid-run notes interrupt the active turn (default) instead of queueing."""
     return (options or default_options()).get('supplement', 'now') == 'now'
 
@@ -331,16 +339,16 @@ def send_now_enabled(options=None):
 def describe(data_dir, chat_id=''):
     found = find_kimi()
     values = load_options(data_dir)
-    now = send_now_enabled(values)
+    now = default_send_now(values)
     return {'cli': 'kimi', 'label': LABEL, 'available': bool(found), 'executable': found[-1] if found else '',
             'schema': copy.deepcopy(OPTION_SCHEMA), 'values': values,
             'conversation_id': load_conversation(data_dir, chat_id) if chat_id else None,
             'mode_map': {'chat': 'plan', 'read': 'plan', 'full': '按 Kimi 权限模式'},
             'info': [[k, label] for k, label in INFO_LABELS.items()],
             'supports_input': True, 'supports_images': True, 'supports_steer': False,
-            'supports_send_now': now, 'send_now_mode': SEND_NOW_MODE,
+            'supports_send_now': True, 'default_send_now': now, 'send_now_mode': SEND_NOW_MODE,
             'input_behavior': ('审批/问题即时回答；普通运行中补充会立即打断当前轮次（已完成的步骤保留），并马上作为下一轮发送。'
-                               if now else '审批/问题即时回答；普通运行中补充在当前原生轮次结束后交给下一轮。'),
+                               if now else '审批和问题可即时回答。普通补充默认排队，可选中一条立即打断并续发。'),
             'limitations': ['不复制原生登录凭据；API 模式使用独立 Kimi home。',
                             '2.4.1 ACP 部分非认证失败与正常完成同为 end_turn；最终文字不等于业务验收。',
                             'ACP 压缩仅后台触发，当前逐轮适配器不宣称支持完成等待。'],
@@ -382,6 +390,8 @@ def note_blocks(notes, images_ok, emit):
 
 
 class _Acp:
+    source = 'kimi'
+
     def __init__(self, command, cwd, env, emit, inbox=None, mode='full', options=None, awake=None):
         self.emit, self.inbox, self.mode, self.options, self.awake = emit, inbox, mode, options or default_options(), awake
         self.messages, self.tail, self.pending = queue.Queue(maxsize=1024), deque(maxlen=24), []
@@ -390,8 +400,7 @@ class _Acp:
         self.closed = False
         # "Send now": a session/cancel this client sent itself so a note can go out at once.
         self.interrupting = False
-        self.flush_requested = False
-        self.output_size, self.deadline = 0, None
+        self.output_size, self.deadline, self.segment_start = 0, None, 0
         self.process = subprocess.Popen(command + ['acp'], cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -410,19 +419,16 @@ class _Acp:
 
     def _read(self):
         try:
-            while True:
-                raw = self.process.stdout.readline(MAX_LINE + 1)
-                if not raw:
-                    self.messages.put(None); return
-                if len(raw) > MAX_LINE:
-                    self.messages.put(KimiError('Kimi ACP 输出行超过安全预算。')); return
+            for raw in self.process.stdout:
                 try:
                     event = json.loads(raw)
                 except (ValueError, UnicodeError):
                     self.messages.put(KimiError('Kimi ACP 返回了无效 JSON。')); return
                 self.messages.put(event)
+                del raw, event
         except (OSError, ValueError):
-            self.messages.put(None)
+            pass
+        self.messages.put(None)
 
     def send(self, body):
         raw = (json.dumps(body, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
@@ -438,21 +444,28 @@ class _Acp:
         # Raw inbox items, flush controls included: the agy ACP subclass reads flushes from here.
         return self.inbox.take() if self.inbox is not None and getattr(self.inbox, 'enabled', False) else []
 
-    def _notes(self):
-        """Kimi's view of the inbox. A "flush" asks to send an already queued note now; it carries
-        no text and must never become a prompt or be mistaken for an answer."""
-        notes = self._input()
-        if any(note.get('kind') == 'flush' for note in notes):
-            self.flush_requested = True
-        return [note for note in notes if note.get('kind') != 'flush']
+    def _queue_notes(self, notes):
+        # A flush refers to exactly one previous input. It is never prompt text.
+        promote = {n.get('input_id') for n in notes if n.get('kind') == 'flush' and n.get('input_id')}
+        self.pending.extend(n for n in notes if n.get('kind', 'note') == 'note')
+        for note in self.pending:
+            if note.get('id') in promote:
+                note['send_now'] = True
+
+    def _take_followup(self):
+        urgent = [note for note in self.pending if note.get('send_now')]
+        if urgent:
+            self.pending = [note for note in self.pending if not note.get('send_now')]
+            return urgent
+        queued, self.pending = self.pending, []
+        return queued
 
     def _collect_notes(self):
-        notes = self._notes()
-        if not notes and not self.flush_requested:
+        notes = self._input()
+        if not notes:
             return
-        self.pending.extend(notes)
-        urgent = self.flush_requested or any(note.get('send_now') is True for note in notes)
-        self.flush_requested = False
+        self._queue_notes(notes)
+        urgent = any(note.get('send_now') for note in self.pending)
         if urgent and self.pending and self.session and not self.interrupting:
             self.interrupting = True
             self.notify('session/cancel', {'sessionId': self.session})
@@ -463,6 +476,7 @@ class _Acp:
     def request(self, method, params, timeout=30, collect_notes=False, ack_ids=None):
         self.next_id += 1; identity = self.next_id
         deadline = time.monotonic() + timeout if timeout else None
+        next_input_poll = 0
         self.send({'jsonrpc': '2.0', 'id': identity, 'method': method, 'params': params})
         if ack_ids:
             self.emit('input_ack', ids=ack_ids)
@@ -471,11 +485,12 @@ class _Acp:
                 if self.session:
                     self.notify('session/cancel', {'sessionId': self.session})
                 raise KimiError('Kimi ACP 等待超过本轮上限。', 'cli_kimi_timeout')
+            if collect_notes and time.monotonic() >= next_input_poll:
+                self._collect_notes()
+                next_input_poll = time.monotonic() + 0.05
             try:
                 event = self.messages.get(timeout=0.05)
             except queue.Empty:
-                if collect_notes:
-                    self._collect_notes()
                 continue
             if event is None:
                 raise KimiError('Kimi ACP 在最终回执前退出。', 'cli_kimi_exit')
@@ -513,6 +528,17 @@ class _Acp:
             self.config = update.get('configOptions') or []
         if not self.accept_updates:
             return  # Loading old history must not replay it as this turn's output.
+        if kind == 'agent_thought_chunk':
+            # The CLI shows this reasoning summary to its own user; keep it as a thought, never as reply text.
+            content = update.get('content') or {}
+            if content.get('type') == 'text' and isinstance(content.get('text'), str) and content['text']:
+                tracker = self._thoughts()
+                if not tracker.active:
+                    self.segment()  # text shown before this thought keeps its place
+                tracker.add(content['text'])
+            return
+        if kind in ('agent_message_chunk', 'tool_call', 'tool_call_update', 'plan'):
+            self.finish_thought()
         if kind == 'agent_message_chunk':
             content = update.get('content') or {}
             if content.get('type') == 'text' and isinstance(content.get('text'), str):
@@ -521,35 +547,85 @@ class _Acp:
                     raise KimiError('Kimi 回复超过宿主归档预算。')
                 self.text.append(part); self.emit('delta', text=part)
         elif kind in ('tool_call', 'tool_call_update'):
-            identity = str(update.get('toolCallId') or '')[:300]
-            if not identity:
-                return
-            previous = self.tools.get(identity, {})
-            merged = {**previous, **update}
-            if kind == 'tool_call':
-                merged['_native_tool'] = update.get('title')
-            self.tools[identity] = merged
-            arguments = merged.get('rawInput') or {}
-            if not isinstance(arguments, dict): arguments = {'input': arguments}
-            status = {'pending': 'running', 'in_progress': 'running', 'completed': 'complete', 'failed': 'error'}.get(merged.get('status'), 'running')
-            payload = {'name': str(merged.get('title') or merged.get('kind') or 'Kimi tool')[:200],
-                       'arguments': arguments, 'call_id': identity, 'status': status}
-            if status in ('complete', 'error'):
-                payload['result'] = {'ok': status == 'complete', 'result': merged.get('rawOutput', merged.get('content', []))}
-                output = merged.get('rawOutput')
-                if merged.get('_native_tool') == 'Agent' and isinstance(output, str):
-                    # Kimi's Agent tool puts the assigned identity and type before
-                    # the model-written summary. Ignore labels inside the summary.
-                    header = re.match(r'\Aagent_id: ([A-Za-z0-9_-]{1,128})\r?\nactual_subagent_type: ([^\r\n]{1,120})\r?\n', output)
-                    if header:
-                        payload.update(target_agent_id=header[1], target_agent_label=header[2])
-            # ACP tool previews can be large, but must stay bounded before emitting.
-            if len(json.dumps(payload, ensure_ascii=False, default=str)) > 60000:
-                payload['arguments'] = {'preview': '参数过长；完整原生记录由 Kimi 保存。'}
-                payload['result'] = {'ok': status != 'error', 'truncated': True, 'preview': '工具回执过长。'}
-            self.emit('tool', **payload)
+            self._tool_event(update)
         elif kind == 'plan':
-            self.emit('status', text='Kimi 计划：' + '\n'.join(str(r.get('content', '')) for r in update.get('entries', []) if isinstance(r, dict))[:4000])
+            self._plan_event(update)
+
+    def _thoughts(self):
+        tracker = getattr(self, 'thought', None)
+        if tracker is None:
+            tracker = self.thought = common.ThoughtTracker(self.emit)
+        return tracker
+
+    def finish_thought(self):
+        """Close an open reasoning summary (ACP agent_thought_chunk) as a display-only thought segment."""
+        tracker = getattr(self, 'thought', None)
+        if tracker is not None:
+            tracker.finish()
+
+    def segment(self):
+        self.finish_thought()
+        text = ''.join(self.text[getattr(self, 'segment_start', 0):])
+        self.segment_start = len(self.text)
+        if text.strip():
+            self.emit('text', text=text, segment={'final': False})
+
+    def _plan_event(self, update):
+        arguments = common.acp_plan_arguments(update)
+        if arguments is None:
+            return
+        if not getattr(self, 'plan_call_id', None):
+            self.plan_call_id = self.source + '-plan-' + uuid.uuid4().hex
+        self.emit('tool', name='cli_plan', call_id=self.plan_call_id, status='complete',
+                  arguments=arguments, result={'ok': True})
+
+    def _tool_event(self, update):
+        identity = update.get('toolCallId')
+        if not isinstance(identity, str) or not identity or len(identity) > 300:
+            return
+        if identity not in self.tools and getattr(self, 'text', None):
+            self.segment()
+        # ACP updates are sparse. In particular null rawInput/rawOutput mean
+        # unchanged. Keep the programmatic name separate from a changing title.
+        tool = self.tools.setdefault(identity, {})
+        for key in ('name','kind','title','status','locations','rawOutput','content'):
+            if update.get(key) is not None:
+                tool[key] = cli_agy.tool_preview(update[key])
+        raw = update.get('rawInput')
+        if raw is None:
+            raw = update.get('args')  # agy also reports arguments under this extension.
+        if raw is not None:
+            tool['input'] = cli_agy.tool_preview(raw)
+        if update.get('title') and 'initial_title' not in tool:
+            tool['initial_title'] = tool['title']
+        name = str(tool.get('name') or tool.get('initial_title') or tool.get('kind') or 'tool')[:180]
+        arguments = {'source':self.source, 'tool':name, 'input':tool.get('input', {})}
+        if tool.get('title') and tool['title'] != name:
+            arguments['title'] = tool['title']
+        if tool.get('locations'):
+            arguments['locations'] = tool['locations']
+        status = {'completed':'complete', 'failed':'error'}.get(tool.get('status'), 'running')
+        payload = {'name':self.source + '·' + name,'arguments':arguments,'call_id':identity,'status':status}
+        if status in ('complete', 'error'):
+            output = tool.get('rawOutput')
+            if output is None:
+                blocks = tool.get('content') or []
+                parts = [b.get('content') for b in blocks if isinstance(b, dict) and b.get('type') == 'content']
+                if parts and len(parts) == len(blocks) and all(isinstance(p, dict) and p.get('type') == 'text' for p in parts):
+                    output = '\n'.join(p.get('text','') for p in parts)
+                else:
+                    output = blocks
+            if status == 'error':
+                message = output.get('message') or output.get('error') or output if isinstance(output, dict) else output
+                if not isinstance(message, str):
+                    message = json.dumps(message, ensure_ascii=False) if message else ''
+                payload['result'] = {'ok':False, 'error':{'message':message or '原生工具报告失败。'}}
+            else:
+                payload['result'] = {'ok':True, 'result':{'output':output}}
+            if self.source == 'kimi' and name == 'Agent' and isinstance(output, str):
+                header = re.match(r'\Aagent_id: ([A-Za-z0-9_-]{1,128})\r?\nactual_subagent_type: ([^\r\n]{1,120})\r?\n', output)
+                if header: payload.update(target_agent_id=header[1], target_agent_label=header[2])
+        self.emit('tool', **payload)
 
     def _permission(self, params):
         options = [r for r in params.get('options', []) if isinstance(r, dict) and isinstance(r.get('optionId'), str) and isinstance(r.get('name'), str)]
@@ -575,12 +651,14 @@ class _Acp:
             return cancelled
         identity = 'kimi-ask-' + uuid.uuid4().hex[:12]
         arguments = {'question': question[:4000], 'options': labels[:6]}
+        if not is_question:
+            arguments['interaction_kind'] = 'plan_review' if is_plan_review else 'permission'
         origin = tool.get('toolCallId')
         ownership = {'parent_call_id': origin} if isinstance(origin, str) and 0 < len(origin) <= 300 else {}
         # Notes queued before this question are follow-ups, not authorization
         # for a permission the user has not yet seen. Preserve them for the
         # next prompt before displaying this question.
-        self.pending.extend(self._notes())
+        self._queue_notes(self._input())
         self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='waiting', **ownership)
         held = self.awake is not None and getattr(self.awake, 'active', False)
         if held: self.awake.release()
@@ -588,22 +666,35 @@ class _Acp:
         try:
             while self.process.poll() is None:
                 if self.deadline and time.monotonic() > self.deadline: break
-                notes = self._notes()
-                if notes:
-                    answer = notes[0]; self.pending.extend(notes[1:]); break
+                answer = self._answer_for(identity)
+                if answer is not None: break
                 time.sleep(0.05)
         finally:
             if held: self.awake.acquire()
         if answer is None:
             self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error', result={'ok': False, 'error': {'message': 'Kimi 已退出或等待到限。'}}, **ownership)
             return cancelled
-        self.emit('input_ack', ids=[answer['id']])
-        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete', result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user'}}, **ownership)
         match = next((r for r in options if answer['text'].strip() in (r['name'], r['optionId'])), None)
+        self.emit('input_ack', ids=[answer['id']])
+        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete', result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user', 'accepted':match is not None}}, **ownership)
         if not match:
             self.emit('status', text='Kimi ACP 此问题只接受列出的选项；本次自由文本未被当作授权，已取消选择。')
             return cancelled
         return {'outcome': {'outcome': 'selected', 'optionId': match['optionId']}}
+
+    def _answer_for(self, identity):
+        """Only the server-bound reply for this exact question can resolve it."""
+        answer = None
+        notes = self._input()
+        self._queue_notes(notes)
+        for note in notes:
+            if note.get('kind') != 'answer':
+                continue
+            if answer is None and note.get('question_id') == identity:
+                answer = note
+            else:
+                self.emit('status', text='这条回答不属于当前等待的问题，未提交给工具。')
+        return answer
 
     def close(self, *, cancel=True):
         if self.closed:
@@ -656,7 +747,8 @@ def _run(request, emit, item, inbox=None, rules='', awake=None, linked=None, pro
     if not native:
         import providers
         key = providers.get_key(item['id'], expected=item)
-        gateway_context = Gateway(item['base_url'], key, auth=item.get('auth'), headers=item.get('headers'), user_agent=item.get('user_agent'))
+        gateway_context = Gateway(item['base_url'], key, auth=item.get('auth'), headers=item.get('headers'),
+                                  user_agent=item.get('user_agent'), service_tier=common.service_tier_resolver(item))
     else:
         gateway_context = nullcontext(None)
     with gateway_context as gateway:
@@ -787,21 +879,21 @@ def _run(request, emit, item, inbox=None, rules='', awake=None, linked=None, pro
                 if reason != 'end_turn' and not interrupted:
                     raise KimiError('Kimi 本轮结束原因：' + str(reason), 'cli_kimi_' + ('cancelled' if reason == 'cancelled' else 'incomplete'))
                 if task_prompt:
-                    client.pending.extend(client._notes())
+                    client._queue_notes(client._input())
                 if interrupted and not client.pending:
                     raise KimiError('Kimi 当前轮次已打断，但补充未能送达。', 'cli_kimi_cancelled')
                 if not client.pending or not task_prompt:
                     break
                 if interrupted:
                     emit('status', text='Kimi 已停下当前轮次，正在发送补充。')
-                    if client.text and not ''.join(client.text).endswith('\n'):
-                        client.text.append('\n\n'); emit('delta', text='\n\n')
-                notes, client.pending = client.pending, []
+                client.segment()
+                notes = client._take_followup()
                 blocks = note_blocks(notes, bool(capabilities.get('promptCapabilities', {}).get('image')), emit)
                 # Only acknowledge after the next prompt has been serialized into the pipe.
                 ack_ids = [r['id'] for r in notes]
             if client.process.poll() not in (None, 0): raise KimiError('Kimi 进程非零退出。', 'cli_kimi_exit')
-            final = ''.join(client.text)
+            client.finish_thought()
+            final = ''.join(client.text[client.segment_start:])
             if not final.strip(): raise KimiError('Kimi ACP 没有返回文字；未报告成功。', 'cli_kimi_empty')
             # A prompt response can race a later process failure. Settle the
             # owned process before producing the one final result event.

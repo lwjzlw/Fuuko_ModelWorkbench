@@ -29,7 +29,7 @@ def identity(value):
 
 
 def text(value, name, maximum, empty=True):
-    if not isinstance(value, str) or len(value) > maximum or '\x00' in value or (not empty and not value.strip()):
+    if not isinstance(value, str) or (maximum is not None and len(value) > maximum) or '\x00' in value or (not empty and not value.strip()):
         raise OrganizationError('arguments', name + '类型或长度无效。')
     return value.strip()
 

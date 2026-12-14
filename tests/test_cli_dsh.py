@@ -6,7 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -33,6 +33,15 @@ class Gateway:
     def __exit__(self,*args): return False
 
 class DSHTests(unittest.TestCase):
+    def test_native_model_effort_omits_even_a_saved_disabled_level(self):
+        source = {'cli_api_protocol':'chat_completions', 'options':{'thinking':{'type':'disabled'}, 'reasoning_effort':'max'}}
+        config = cli.patch_config(source, 'deepseek-flash', 'http://127.0.0.1:1', cli.default_options(),
+                                  'full', self.root, 'model')
+        provider = config[-1]['config']['providers']['mw-api']
+        self.assertNotIn('reasoningEffort', config[0]['config'])
+        self.assertNotIn('reasoning', provider)
+        self.assertNotIn('reasoningEfforts', provider['models'][0])
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='mw-test-dsh-');self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.script=self.root/'fake.py';self.script.write_text(FAKE,encoding='utf-8')
@@ -98,6 +107,50 @@ class DSHTests(unittest.TestCase):
             mapper.feed({'type':'tool_result','callId':'tool','status':'completed','result':'started subagent child-one'})
             self.assertEqual(self.events[-1].get('target_agent_id'),expected)
 
+    def test_api_version_and_native_permission_policy(self):
+        self.assertFalse(cli.interactive_available())
+        settings={**cli.default_options(),'approval':'ask'}
+        for mode, sandbox, approval in [('read','read-only','never'),('chat','read-only','never'),
+                                        ('full','workspace-write','ask')]:
+            native=cli.input_patch(settings,mode)
+            preset=next(row['config'] for row in native if row.get('id')=='permission')
+            self.assertEqual(preset['presets'][preset['defaultPreset']],{'sandbox':sandbox,'approval':approval})
+            self.assertIn('@deepseek-ai/dsh-tool-ask-user',[p['name'] for p in native[-1]['insert']])
+        binary=self.root/'@deepseek-ai'/'dsh'/'lib'/'bin.js'
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        packages=('dsh','dsh-headless','dsh-agent-loop','dsh-user-questions','dsh-tool-ask-user','dsh-llm','dsh-user-approval')
+        for package in packages:
+            path=binary.parents[2]/package/'package.json'
+            path.parent.mkdir(exist_ok=True)
+            path.write_text('{"version":"0.2.1-rc.2"}')
+        with patch.object(cli,'PINNED_BIN',binary),patch.object(cli,'find_dsh',return_value=['node',str(binary)]):
+            self.assertTrue(cli.interactive_available())
+            path.write_text('{"version":"other"}')
+            self.assertFalse(cli.interactive_available())
+
+    def test_interactive_answer_history_and_final_stdout_after_closed_input(self):
+        child=MagicMock()
+        child.receive.side_effect=[
+            {'type':'session','sessionId':'s1'},
+            {'type':'mw_ask','id':'q','question':'Approve the fixture?','options':['拒绝'],'permission':True},
+            {'type':'mw_decided','id':'q','inputId':'a','answered':True,'text':'拒绝'},
+            {'type':'final','text':'done'},None]
+        child.process.wait.return_value=0
+        child.send.side_effect=[None,BrokenPipeError()]
+        inbox=MagicMock(enabled=True)
+        inbox.take.return_value=[{'kind':'note','id':'late','text':'queued'}]
+        awake=SimpleNamespace(active=True,release=MagicMock(),acquire=MagicMock())
+        with patch.object(cli,'interactive_available',return_value=True),patch.object(cli.common,'JsonProcess',return_value=child):
+            self.assertEqual(cli.run(self.request,self.emit,self.item,inbox=inbox,awake=awake),0,self.events)
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['a']])
+        question,decision=[e for e in self.events if e['type']=='tool']
+        self.assertEqual(question['arguments']['interaction_kind'],'permission')
+        self.assertEqual(decision['result']['result'],{'answer':'拒绝','from':'user'})
+        awake.release.assert_called_once()
+        awake.acquire.assert_called_once()
+        self.assertEqual(self.events[-1]['text'],'done')
+
     def test_pi_ai_counts_reach_workbench_and_include_cached_input(self):
         from usage_stats import normalize_usage
         mapper=cli.Mapper(self.emit)
@@ -140,6 +193,15 @@ class DSHTests(unittest.TestCase):
         custom=cli.default_options();custom.update(max_tokens=8192,context_window=32768)
         cfg=cli.patch_config(source,'deepseek-flash','http://127.0.0.1:1',custom,'full',self.root)
         self.assertEqual(cfg[-1]['config']['providers']['mw-api']['models'][0]['contextWindow'],32768)
+
+    def test_registered_and_unknown_model_windows(self):
+        import providers
+        def window(model):
+            cfg=cli.patch_config(self.item,model,'http://127.0.0.1:1',cli.default_options(),'full',self.root)
+            return cfg[-1]['config']['providers']['mw-api']['models'][0]['contextWindow']
+        self.assertEqual(window('gpt-6.2-sol'),922000)
+        # Unknown: the shared long-context assumption (was a separate 131072 fallback).
+        self.assertEqual(window('fixture-unlisted-model'),providers.ASSUMED_CONTEXT_WINDOW_TOKENS)
 
     def test_skill_directories_reach_the_native_filesystem_provider(self):
         skill_dir = self.root / 'skills'

@@ -1,8 +1,7 @@
 """DSH headless JSONL adapter using a private profile and source-bound sessions.
 
-DSH 0.2.1-rc.2's headless runner has no stdin approval/steering protocol. Commands
-that need a human answer fail closed; settings expose this limit rather than
-claiming the terminal slash palette is available in prompt mode.
+The MW input plugin connects an interactive worker to the installed Agent and
+approval services. Other runtime layouts retain DSH's original one-shot driver.
 """
 from __future__ import annotations
 import json
@@ -24,15 +23,20 @@ from cli_gateway import Gateway
 
 PROTOCOL = 'cli_dsh'
 LABEL = 'DeepSeek Harness (DSH)'
-SUPPORTS_INPUT = False
+SUPPORTS_INPUT = True
+SUPPORTS_STEER = True
+SEND_NOW_MODE = 'steer'
 DSH_COMMAND = None
 ROOT = Path(__file__).resolve().parents[2]
 PINNED_BIN = ROOT / 'work/phase1-20261029/benchmark/dsh-runtime/node_modules/@deepseek-ai/dsh/lib/bin.js'
+INPUT_PLUGIN = ROOT / 'dsh_bridge/headless-input.mjs'
 API_TYPES = {'chat_completions': 'openai-completions', 'responses': 'openai-responses', 'anthropic': 'anthropic-messages'}
 OPTION_SCHEMA = [
     {'key': 'sandbox', 'type': 'select', 'default': 'workspace-write', 'label': '完全访问时的执行范围',
      'choices': [['workspace-write', '工作目录可写'], ['danger-full-access', '全部文件（不提供系统沙箱）']],
-     'hint': 'headless 无审批回答器：需要升级权限的操作拒绝；不会自动批准。'},
+     'hint': '需要额外授权的操作按下方审批设置处理。'},
+    {'key': 'approval', 'type': 'select', 'default': 'deny', 'label': '需要额外授权的操作',
+     'choices': [['deny', '拒绝'], ['ask', '向我询问，仅授权本次']]},
     {'key': 'resume', 'type': 'bool', 'default': True, 'label': '同一对话续接 DSH 会话'},
     {'key': 'session_history', 'type': 'bool', 'default': False, 'label': '允许模型检索本项目的 DSH 历史',
      'hint': '启用 DSH 原生只读历史工具。搜索限于同一资料目录、API 来源、精确模型和工作目录的 DSH 会话。'},
@@ -62,6 +66,25 @@ def find_dsh():
 
 
 def available(): return find_dsh() is not None
+
+
+def interactive_available():
+    command = find_dsh() or []
+    if len(command) != 2 or Path(command[-1]).resolve() != PINNED_BIN.resolve() or not INPUT_PLUGIN.is_file():
+        return False
+    scope = PINNED_BIN.parents[2]
+    try:
+        return all(json.loads((scope / name / 'package.json').read_text(encoding='utf-8'))['version'] == '0.2.1-rc.2'
+                   for name in ('dsh', 'dsh-headless', 'dsh-agent-loop', 'dsh-user-questions',
+                                'dsh-tool-ask-user', 'dsh-llm', 'dsh-user-approval'))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def send_now_enabled(options=None):
+    return interactive_available()
+
+
 def default_options(): return cli_agy.validate_options({}, OPTION_SCHEMA, 'DSH')
 def validate_options(values): return cli_agy.validate_options(values, OPTION_SCHEMA, 'DSH')
 def load_options(data_dir): return common.options(data_dir, 'dsh', OPTION_SCHEMA)
@@ -77,14 +100,17 @@ def list_models(refresh=False, timeout=30): return []
 
 def describe(data_dir, chat_id=''):
     command = find_dsh()
+    interactive = interactive_available()
     return {'cli': 'dsh', 'label': LABEL, 'available': bool(command),
             'executable': command[-1] if command else '', 'schema': OPTION_SCHEMA, 'values': load_options(data_dir),
             'conversation_id': load_conversation(data_dir, chat_id),
-            'mode_map': {'full': '所选执行范围；需审批操作拒绝', 'read': 'read-only', 'chat': 'read-only'},
+            'mode_map': {'full': '所选执行范围与审批设置', 'read': 'read-only', 'chat': 'read-only'},
             'info': [[k, INFO_LABELS[k]] for k in INFO_COMMANDS], 'commands': COMMANDS,
-            'capabilities': {'input': False, 'images': False, 'approvals': False, 'slash_native': False},
+            'capabilities': {'input': interactive, 'images': False, 'approvals': interactive, 'slash_native': False},
             'managed_by_cli': ['工具和上下文', 'DSH 插件安装；工作台生成独立 API profile'],
-            'limitations': ['headless 不接运行中补充、审批回答或图片；交互专用命令不直接发送给模型。']}
+            'limitations': ['普通补充排队到下一轮，立即发送交给下一个原生步骤。' if interactive else
+                            '当前 DSH 运行时使用单轮接口，需额外授权时拒绝。',
+                            'headless 不接图片；终端专用斜杠命令请在原生界面执行。']}
 
 
 def info(what, timeout=30):
@@ -105,19 +131,20 @@ def patch_config(item, model, url, options, mode, workspace, effort=''):
     if protocol not in API_TYPES:
         raise ValueError('DSH 来源协议不受支持。')
     max_tokens = options['max_tokens'] or providers.output_budget(source)
-    context_window = options['context_window'] or providers.context_window_for(source, model) or 131072
+    context_window = (options['context_window'] or providers.context_window_for(source, model)
+                      or providers.ASSUMED_CONTEXT_WINDOW_TOKENS)
     provider = {'apiKeyEnv': 'MW_DSH_API_KEY', 'api': API_TYPES[protocol],
                 'baseURL': url.rstrip('/') + '/v1', 'defaultMaxTokens': max_tokens,
                 'retryPolicy': {'mode': 'normal', 'maxRetries': options['retry_count']},
                 'models': [{'id': model, 'contextWindow': context_window, 'maxTokens': max_tokens}]}
-    source_options = source.get('options') or {}
+    source_options = {} if effort == 'model' else (source.get('options') or {})
     override = effort
     effort = (source_options.get('reasoning_effort') or (source_options.get('reasoning') or {}).get('effort')
               or (source_options.get('output_config') or {}).get('effort'))
     thinking = source_options.get('thinking') or {}
     if not effort and thinking.get('type') in ('enabled', 'adaptive'):
         effort = 'high'
-    if override:
+    if override and override != 'model':
         # One-turn reasoning level chosen in the workbench wins over the source setting.
         effort = override
     selected = {'provider': 'mw-api', 'model': model}
@@ -176,6 +203,18 @@ def build_command(base, patch, session=None):
     return command + ['-']
 
 
+def input_patch(options, mode):
+    sandbox = options['sandbox'] if mode == 'full' else 'read-only'
+    policy = 'ask' if mode == 'full' and options['approval'] == 'ask' else 'never'
+    return [{'id': 'headless-startup', 'disabled': True},
+            {'id': 'approval', 'config': {'policy': policy}},
+            {'id': 'permission', 'config': {'presets': {'mw-run': {'sandbox': sandbox, 'approval': policy}},
+                                            'defaultPreset': 'mw-run'}},
+            {'insert': [{'id': 'mw-headless-input', 'name': INPUT_PLUGIN.as_uri()},
+                        {'id': 'mw-ask-user', 'name': '@deepseek-ai/dsh-tool-ask-user',
+                         'config': {'mode': 'legacy'}}]}]
+
+
 class Mapper:
     def __init__(self, emit):
         self.emit = emit
@@ -186,20 +225,36 @@ class Mapper:
         self.steps = 0
         self.usage = {'input_tokens': 0, 'output_tokens': 0}
         self.usage_seen = False
+        # DSH commits a step's reasoning together with its text; time it from the last visible output.
+        self.thought = common.ThoughtTracker(emit)
+        self.quiet_since = self.thought.clock()
+
+    def _visible(self):
+        self.quiet_since = self.thought.clock()
 
     def feed(self, event):
         kind = event.get('type')
         if kind == 'session':
             self.session_id = event.get('sessionId')
+        elif kind == 'thinking':
+            # The reasoning DSH shows its own user: a display-only thought, never reply text.
+            if isinstance(event.get('text'), str) and event['text'].strip() and not event.get('agentId'):
+                self.thought.emit_segment(event['text'], round(max(0.0, self.thought.clock() - self.quiet_since) * 1000))
+                self._visible()
         elif kind == 'text':
             self.emit('delta', text=event.get('text', ''))
+            self._visible()
         elif kind == 'tool_call':
             identity = event.get('callId', 'dsh-tool')
-            self.calls[identity] = {'name': event.get('tool', 'dsh_tool'), 'arguments': event.get('input', {})}
+            name = event.get('tool', 'dsh_tool')
+            self.calls[identity] = {'name': name, 'arguments': {'source': 'dsh', 'tool': name, 'input': event.get('input', {})}}
+            if event.get('agentId'):
+                self.calls[identity]['agent_id'] = event['agentId']
             self.emit('tool', **self.calls[identity], call_id=identity, status='running')
+            self._visible()
         elif kind == 'tool_result':
             identity = event.get('callId', 'dsh-tool')
-            call = self.calls.get(identity, {'name': 'dsh_tool', 'arguments': {}})
+            call = self.calls.get(identity, {'name': 'dsh_tool', 'arguments': {'source': 'dsh'}})
             # The native subagent tool renders its typed activation ID as this exact receipt.
             content = event.get('result', '')
             if (call['name'] in ('subagent', 'subagent_fork') and event.get('status') == 'completed'
@@ -207,12 +262,16 @@ class Mapper:
                 matched = re.fullmatch(r'started subagent ([A-Za-z0-9_-]{1,128})', content)
                 if matched:
                     call = {**call, 'target_agent_id': matched.group(1)}
-            self.emit('tool', **call,
-                      call_id=identity, status='error' if event.get('status') == 'error' else 'complete',
-                      result={'text': event.get('result', ''), 'truncated': bool(event.get('truncated'))})
+            ok = event.get('status') == 'completed'
+            self.emit('tool', **call, call_id=identity, status='complete' if ok else 'error',
+                      result={'ok': ok, 'source': 'dsh', 'text': content, 'truncated': bool(event.get('truncated'))})
+            self._visible()
         elif kind == 'status':
+            if event.get('phase') == 'step_start':
+                self._visible()
             if event.get('phase') == 'turn_end':
-                self.reason = event.get('reason')
+                reason = event.get('reason')
+                self.reason = reason.get('kind') if isinstance(reason, dict) else reason
             if event.get('phase') == 'step_end':
                 self.steps += 1
                 usage = event.get('usage')
@@ -244,7 +303,8 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     if not base:
         emit('error', code='cli_dsh_missing', stage='input', text='未找到 DSH CLI。')
         return 1
-    if request.get('delegation_depth') or request.get('cli_command'):
+    import cli_registry
+    if cli_registry.unsupported_delegation(request) or request.get('cli_command'):
         emit('error', code='cli_dsh_command', stage='input', text='DSH headless 不支持此原生命令或工作台子委派。')
         return 1
     if not item.get('base_url'):
@@ -261,8 +321,11 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
         return 1
     options = load_options(request['data_dir'])
     mode = request.get('mode', 'full')
+    interactive = bool(inbox is not None and getattr(inbox, 'enabled', False) and interactive_available())
     source = common.source_binding(item)
     legacy_binding = source + ':' + mode + ':' + options['sandbox']
+    if interactive and mode == 'full' and options['approval'] == 'ask':
+        legacy_binding += ':approval:ask'
     model_partition = hashlib.sha256(model.encode()).hexdigest()[:20]
     binding = legacy_binding + ':model:' + model_partition
     record = common.session_record(request['data_dir'], 'dsh', request.get('chat_id', ''))
@@ -280,6 +343,8 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     patch = home / ('run-' + uuid.uuid4().hex + '.patch.yml')
     process = None
     mapper = Mapper(emit)
+    input_open = interactive
+    wake_released = False
     try:
         prompt = cli_agy.prompt_from(request, name='DSH')
         conventions = cli_rules.compose(LABEL, model, request['workspace'], mode, rules)
@@ -290,19 +355,24 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
             prompt = cli_links.with_note(prompt, cli_links.note(linked, full=cli_links.needs_full(linked, session)))
         with Gateway(item['base_url'], common.source_key(item), auth=item.get('auth'),
                      headers=item.get('headers'), user_agent=item.get('user_agent'),
+                     service_tier=common.service_tier_resolver(item),
                      dsh_search=dsh_web_gateway.search_handler(request) if mode == 'full' else None,
                      dsh_fetch=dsh_web_gateway.fetch_handler(request) if mode == 'full' else None) as gateway:
             # JSON is a YAML subset; never interpolate arbitrary model names into YAML syntax.
-            patch.write_text(json.dumps(patch_config(item, model, gateway.url, options, mode, request['workspace'],
-                                                     request.get('effort', '')),
-                                        ensure_ascii=False, indent=2), encoding='utf-8')
+            config = patch_config(item, model, gateway.url, options, mode, request['workspace'], request.get('effort', ''))
+            if interactive:
+                config.extend(input_patch(options, mode))
+            patch.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
             env = dsh_web_gateway.network_environment(common.isolated_environment())
             env.update(DSH_HOME=str(home), DSH_PERMISSION_MODE=options['sandbox'] if mode == 'full' else 'read-only',
                        DSH_TELEMETRY_DISABLED='1', MW_DSH_API_KEY=gateway.token)
             process = common.JsonProcess(build_command(base, patch, session), request['workspace'], env)
-            process.process.stdin.write(prompt.encode('utf-8'))
-            process.process.stdin.close()
-            emit('status', text='已交给 DSH headless；续接自己的会话，需额外审批的操作拒绝。运行中补充请留到下一轮。')
+            if interactive:
+                process.send({'kind': 'start', 'prompt': prompt, 'sessionId': session})
+            else:
+                process.process.stdin.write(prompt.encode('utf-8'))
+                process.process.stdin.close()
+            emit('status', text='已交给 DSH，使用原生会话与工具。')
             deadline = time.monotonic() + options['timeout'] if options['timeout'] else None
             while True:
                 if deadline and time.monotonic() >= deadline:
@@ -312,8 +382,53 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                     break
                 if '_invalid' in event:
                     raise RuntimeError('DSH 返回了无法解析的 JSON 记录。')
-                if not event.get('_idle'):
+                if interactive and event.get('type') == 'mw_ask':
+                    if request.get('delegation_depth'):
+                        # Team members have no user-facing composer. Keep the
+                        # native approval policy and never invent a human reply.
+                        raise RuntimeError('DSH 成员需要用户答复或审批，未代答。请负责人核对已完成部分，并在主对话处理待决步骤。')
+                    arguments = {'question': event['question'], 'options': event['options']}
+                    ownership = {'parent_call_id': event['parent']} if event.get('parent') else {}
+                    if event.get('permission'):
+                        ownership['interaction_kind'] = 'permission'
+                        arguments['interaction_kind'] = 'permission'
+                        prior = mapper.calls.get(event.get('parent'))
+                        if prior:
+                            arguments['question'] += '\n' + json.dumps(prior, ensure_ascii=False)
+                    emit('tool', name='ask_user', status='waiting', call_id=event['id'], arguments=arguments, **ownership)
+                    if awake is not None and getattr(awake, 'active', False):
+                        awake.release()
+                        wake_released = True
+                elif interactive and event.get('type') == 'mw_decided':
+                    if wake_released:
+                        awake.acquire()
+                        wake_released = False
+                    if event.get('inputId'):
+                        emit('input_ack', ids=[event['inputId']])
+                    result = {'ok': event['answered']}
+                    if event['answered']:
+                        result['result'] = {'answer': event.get('text', ''), 'from': 'user'}
+                    emit('tool', name='ask_user', call_id=event['id'], status='complete' if event['answered'] else 'error',
+                         result=result)
+                elif interactive and event.get('type') == 'mw_ack':
+                    emit('input_ack', ids=[event['id']])
+                elif not event.get('_idle'):
                     mapper.feed(event)
+                    if interactive and event.get('type') == 'final':
+                        input_open = False
+                        try:
+                            process.process.stdin.close()
+                        except BrokenPipeError:
+                            pass
+                if input_open and mapper.session_id:
+                    for note in inbox.take():
+                        try:
+                            process.send(note)
+                        except BrokenPipeError:
+                            # A finished turn may still have JSON records in stdout.
+                            # The host restores inputs that DSH did not acknowledge.
+                            input_open = False
+                            break
             code = process.process.wait(timeout=5)
             if mapper.session_id:
                 save_conversation(request['data_dir'], request.get('chat_id', ''), mapper.session_id, model, binding, rules_hash)
@@ -328,6 +443,8 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
         emit('error', code='cli_dsh_failed', stage='execution', text=cli_agy.redact(str(error), 600))
         return 1
     finally:
+        if wake_released:
+            awake.acquire()
         if process:
             process.close()
         patch.unlink(missing_ok=True)

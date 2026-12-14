@@ -2,14 +2,15 @@
 
 by 风子 (Fuuko)
 
-在 Windows 本机运行的多模型 AI 工作台。把多家模型 API 和你电脑里已经装好的 AI 命令行工具（Claude Code、Codex、Antigravity / agy、Kimi Code、DSH）收进同一个本地窗口里，直接在你指定的项目目录中读代码、改文件、跑命令、处理文档。
+在 Windows 本机运行的多模型 AI 工作台。把多家模型 API 和你电脑里已经装好的 AI 命令行工具（Claude Code、Codex、Antigravity / agy、Kimi Code、Qoder、DSH）收进同一个本地窗口里，直接在你指定的项目目录中读代码、改文件、跑命令、处理文档。
 
 对话记录、记忆、工作地图和加密后的密钥保存在你自己的电脑上，后台默认只监听本机 `127.0.0.1`。对话请求会发给你选用的模型来源，联网工具也会访问对应服务。
 
 ## 能做什么
 
 - **统一调度多个来源**：接任意 Anthropic / OpenAI Chat Completions / Responses 接口，也直接接入本机已登录的各家 CLI，或让 CLI 复用工作台里登记的 API 来源。
-- **带工具在项目里干活**：按项目区分工作目录与只读/问答/完全访问模式，内置文件、PowerShell、Git、网页抓取、文档表格、MCP 扩展等工具。
+- **项目组协作**　从「模型选择 → 项目组」选用自动配置、预设或历史组合。负责人按需分工、核对成果并交付。可以让思考强度随任务调整，也可以按岗位指定模型。修改组合后点「仅用于本聊天」，即可在当前对话试用。
+- **项目工具**　为不同项目选择工作目录。使用内置文件、PowerShell、Git、网页抓取、文档表格、MCP 扩展等工具。
 - **长期记忆与工作地图**：跨会话记住常驻重点和可检索经验，用按工作内容生长的工作地图把对话、结果和下一步串起来。
 - **阅读 B 站视频**：搜索视频和 UP 主，读取分 P、带时间点的字幕和评论；需要时下载媒体、抽帧检查，或调用已配置的本地语音转写。支持在工作台内扫码登录。
 - **用网页制作视频**：用 HTML/CSS/JavaScript 编排画面，结合设计技能调整排版和节奏，通过可选的本机 HyperFrames 检查、截图与导出 MP4，同时保留可编辑源项目。
@@ -19,13 +20,15 @@ by 风子 (Fuuko)
 
 环境要求：Windows 10/11 x64、Python 3.11 以上、WebView2 Runtime 与 .NET Framework 4.8。推荐安装 **Python 3.14 x64** 并加入 PATH；发行 ZIP 中的 Office 编辑和内置终端依赖按这个 Python 版本准备。Windows 11 通常已具备桌面窗口所需的系统组件。
 
-1. 从 [GitHub Releases](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases) 下载 **`ModelWorkbench-0.6.49.zip`** 并解压，双击 `desktop\bin\ModelWorkbench.exe` 打开。ZIP 包含桌面窗口及常用文档、终端依赖，**不包含 Python 本体**。如果直接克隆源码仓库，在根目录运行：
+1. 从 [GitHub Releases](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases) 下载 **`ModelWorkbench-0.6.63.zip`** 并解压，双击 `desktop\bin\ModelWorkbench.exe` 打开。ZIP 包含桌面窗口及常用文档、终端依赖，**不包含 Python 本体**。如果直接克隆源码仓库，在根目录运行：
    ```powershell
    python start.py
    ```
    也可以直接双击 `start.cmd`。源码首次启动会自动下载构建依赖并编译桌面窗口程序；需要 Office 编辑和内置终端时，运行 `python start.py --install-deps`。使用其他 Python 版本时，也请按 [隔离依赖说明](vendor/README.md) 准备兼容依赖。
 2. 打开后在界面里添加一个模型来源（填入 API 地址、模型和密钥），或直接选用电脑里已经登录的 CLI。
 3. 新建一个项目并指向你要工作的目录，就可以开始对话。
+
+升级时，先等任务结束，退出旧版并确认旧后台已停止。将新版本解压到单独的目录，更新快捷方式和 PATH 中的旧路径。若自定义了数据目录，请先备份并核对原来的 `local_settings.json`，不要整目录覆盖或混入旧插件。启动后可在新目录运行 `python mw.py status --no-start --json`，确认后台版本为 `0.6.63`。
 
 运行数据（历史、记忆、加密密钥、窗口缓存）默认放在 `%LOCALAPPDATA%\ModelWorkbench`，密钥使用 Windows DPAPI 加密保存，不写进程序目录。
 
@@ -44,7 +47,7 @@ AI 助手会先只读检查现状，不把密钥写进命令行或配置文件�
 
 ## 更多说明
 
-- [接入与使用外部 CLI（Claude Code / Codex / agy / Kimi / DSH）](docs/CLI_GUIDE.md)
+- [接入与使用外部 CLI（Claude Code / Codex / agy / Kimi / Qoder / DSH）](docs/CLI_GUIDE.md)
 - [`mw` 命令行与交互式对话](docs/MW_CLI.md)
 - [工作地图、工作项与会话整理](docs/ORGANIZATION.md)
 - [B 站搜索、视频阅读与扫码登录](docs/BILIBILI.md)

@@ -26,13 +26,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import providers
@@ -77,6 +78,9 @@ PREFS_FILE = 'quota-prefs.json'
 PREFS_VERSION = 1
 MAX_COLLAPSED = 200
 MAX_CARD_KEY = 300
+ADJUSTMENTS_FILE = 'quota-adjustments.json'
+ADJUSTMENTS_VERSION = 1
+MAX_ADJUSTMENTS = 200
 
 _LOCK = threading.RLock()
 _SAVE_LOCK = threading.Lock()
@@ -224,7 +228,8 @@ def adapter_for(item):
         # A CLI backed by a saved API key uses that API's account wallet.
         # Native CLI logins must never be sent through relay balance adapters.
         if not (providers.is_cli_api(item) and item.get('base_url')):
-            return {'cli_agy': 'agy', 'cli_codex': 'codex', 'cli_kimi': 'kimi_code'}.get(protocol, 'cli')
+            return {'cli_agy': 'agy', 'cli_codex': 'codex', 'cli_kimi': 'kimi_code',
+                    'cli_qoder': 'qoder'}.get(protocol, 'cli')
     auth = item.get('auth') or {}
     host = (urllib.parse.urlsplit(item.get('base_url') or '').hostname or '').lower()
     if auth.get('mode') == 'kimi_cli':
@@ -235,6 +240,9 @@ def adapter_for(item):
         return 'deepseek'
     if host in OPENAI_HOSTS or host.endswith('.openai.com'):
         return 'openai'
+    # DashScope / Model Studio exposes no balance endpoint to an API key.
+    if host == 'aliyuncs.com' or host.endswith('.aliyuncs.com'):
+        return 'bailian'
     return 'relay'
 
 
@@ -333,7 +341,7 @@ def _deepseek(item, key, timeout, result):
     if result['balance'] is None:
         raise ProbeError('DeepSeek 没有返回余额字段。')
     if document.get('is_available') is False:
-        result['extra'].append('账户当前不可调用（余额不足或被停用）')
+        result['extra'].append('账户当前不可调用。')
     result.update(status='ok', kind='balance', endpoint='/user/balance',
                   account_key=_credential_account(item, 'deepseek', key))
 
@@ -434,11 +442,11 @@ def _relay(item, key, timeout, result):
                       used=_money(used, unit) if used is not None else None,
                       balance=_money(max(0.0, limit - used), unit) if used is not None else None)
         if used is None:
-            result['extra'].append('站点没有返回已用量，只能看到总额度')
+            result['extra'].append('已用量未知。')
         if scope == 'account':
             result['account_key'] = _credential_account(item, 'relay', key)
         else:
-            result['extra'].append('站点按令牌统计，这是该令牌自身的剩余额度')
+            result['extra'].append('令牌自身额度。')
         result['note'] = _unit_note(settings) if settings['known'] else ''
         return
     if billing or token:
@@ -451,15 +459,15 @@ def _relay(item, key, timeout, result):
             if remain is not None:
                 result['kind'] = 'balance'
                 result['balance'] = _money(remain / settings['per_unit'], unit)
-                result['extra'].append('站点按令牌统计，这是该令牌自身的剩余额度')
+                result['extra'].append('令牌自身额度。')
         if result['kind'] == 'token_only':
-            result['note'] = '该站只向 API 密钥开放令牌级统计，账户余额需登录站点查看。'
+            result['note'] = '仅开放令牌用量，余额看站点。'
             if not billing:
                 result['endpoint'] = '/api/usage/token/'
         return
     if _sub2api_usage(item, key, timeout, result):
         return
-    raise NoEndpoint('该来源没有向 API 密钥开放的余额接口，请登录站点查看。')
+    raise NoEndpoint('没有可查询的余额接口。')
 
 
 def _usage_field(document, *names):
@@ -474,16 +482,19 @@ def _usage_field(document, *names):
 
 
 def _sub2api_usage(item, key, timeout, result):
-    """Sub2API-style ``GET /v1/usage`` (Bearer key): the key's own remaining quota.
+    """Sub2API-style ``GET /v1/usage`` (Bearer key).
 
-    The answer is not formally documented; only recognised numeric fields are
-    used and anything else counts as "no balance interface" instead of a guess.
+    A wallet answer (``planName`` names the wallet) is account money shared by
+    every key of that account; the usage counters beside it are per key, so they
+    are not reported as the wallet's used amount. Other answers stay token-scoped.
     """
     status, document, text = _request_json(_origin(item) + '/v1/usage', _headers(item, key), timeout)
     if status in (401, 403):
         raise ProbeError('密钥被拒绝（HTTP {0}）：{1}'.format(status, _message(document, text, key)), status)
     if status != 200 or not isinstance(document, dict):
         return False
+    plan = document.get('planName')
+    wallet = isinstance(plan, str) and any(word in plan.lower() for word in ('钱包', 'wallet'))
     remaining = _usage_field(document, 'remaining', 'balance', 'remain_quota', 'available')
     used = _usage_field(document, 'used', 'quota_used', 'total_used', 'used_quota')
     limit = _usage_field(document, 'limit', 'quota_limit', 'total', 'total_quota')
@@ -493,14 +504,20 @@ def _sub2api_usage(item, key, timeout, result):
         return False
     unit = next((str(holder.get('unit')) for holder in (document, document.get('quota'), document.get('data'))
                  if isinstance(holder, dict) and isinstance(holder.get('unit'), str) and holder.get('unit')), 'USD')
-    result.update(status='ok', kind='balance' if remaining is not None else 'token_only', scope='token',
-                  balance=_money(remaining, unit) if remaining is not None else None,
-                  used=_money(used, unit) if used is not None else None,
-                  total=_money(limit, unit) if limit is not None else None, endpoint='/v1/usage')
-    result['extra'].append('站点按令牌统计，这是该密钥自身的额度（/v1/usage）')
+    if wallet and remaining is not None:
+        # One wallet, several group keys: one account balance, no per-key counters.
+        result.update(status='ok', kind='balance', scope='account',
+                      balance=_money(remaining, unit), endpoint='/v1/usage')
+        result['extra'].append('钱包余额，各密钥共用。')
+    else:
+        result.update(status='ok', kind='balance' if remaining is not None else 'token_only', scope='token',
+                      balance=_money(remaining, unit) if remaining is not None else None,
+                      used=_money(used, unit) if used is not None else None,
+                      total=_money(limit, unit) if limit is not None else None, endpoint='/v1/usage')
+        result['extra'].append('令牌自身额度（/v1/usage）。')
     active = document.get('is_active', document.get('isValid'))
     if active is False:
-        result['extra'].append('站点标记该密钥已停用')
+        result['extra'].append('该密钥已停用。')
     return True
 
 
@@ -508,9 +525,9 @@ def _unit_note(settings):
     if settings['currency_type'].upper() == 'CNY':
         rate = settings['rate'] or 1
         if abs(rate - 1) < 1e-9:
-            return '站点按人民币显示：{0} 额度 = ¥1。'.format(int(settings['per_unit']))
-        return '站点按人民币显示（汇率 {0}），金额仅供参考。'.format(rate)
-    return '站点按美元显示：{0} 额度 = $1。'.format(int(settings['per_unit']))
+            return '人民币计价。'
+        return '人民币计价（汇率 {0}）。'.format(rate)
+    return '美元计价。'
 
 
 
@@ -547,10 +564,9 @@ def _billing_paths(item):
 # OpenAI platform: wallet (legacy credits) and spend (Admin API)
 
 OPENAI_SPEND_DAYS = 30
-OPENAI_ADMIN_NOTE = ('官方只向组织 Admin 密钥开放花费统计；剩余额度请登录 '
-                     'platform.openai.com/settings/billing 查看。')
+OPENAI_ADMIN_NOTE = 'Admin 密钥只能看花费。'
 OPENAI_BILLING_URL = 'https://platform.openai.com/settings/organization/billing/overview'
-OPENAI_KEY_NOTE = '官方不向普通 API 密钥开放余额，实际余额以官方账单页为准。'
+OPENAI_KEY_NOTE = '普通密钥不能查余额。'
 
 
 def _openai_paths(item):
@@ -609,12 +625,11 @@ def _openai(item, key, timeout, result):
                           balance=_money(available, 'USD'),
                           used=_money(used, 'USD') if used is not None else None,
                           total=_money(granted, 'USD') if granted is not None else None,
-                          used_label='已用',
-                          note='官方额度接口返回的是账户可用额度（美元）。')
+                          used_label='已用')
             if used is None:
                 result['extra'].append('接口没有返回已用额度')
             if granted is not None and used is not None and abs(granted - used - available) >= 0.01:
-                result['extra'].append('可用额度不等于总额度减已用，可能另有增补或到期调整')
+                result['extra'].append('与总额减已用有历史累计差额，以账单为准。')
             result['account_key'] = _credential_account(item, 'openai', key)
             return
     # A project key cannot read the organization wallet; an Admin key can read spend.
@@ -629,8 +644,7 @@ def _openai(item, key, timeout, result):
                           endpoint='/v1/organization/costs',
                           used=_money(amount, currency),
                           used_label='近 {0} 天已用'.format(OPENAI_SPEND_DAYS),
-                          note=OPENAI_ADMIN_NOTE)
-            result['extra'].append('官方没有向该密钥返回账户剩余额度')
+                          note=OPENAI_ADMIN_NOTE, link=OPENAI_BILLING_URL)
             return
     if denial or spend_status in (401, 403):
         code, message = denial or (spend_status, _message(spend_document, spend_text, key))
@@ -667,8 +681,7 @@ OPENAI_PRICES = {
 OPENAI_PRICES_CHECKED = '2026-11-04'
 LONG_PROMPT_TOKENS = 272000
 CACHE_WRITE_FACTOR = 1.25
-ESTIMATE_NOTE = ('估算：每月额度减去本工作台记录的用量（按 {0} 官方标价）。网页、其他程序'
-                 '和未记录的调用不计入，以官方账单页为准。').format(OPENAI_PRICES_CHECKED)
+ESTIMATE_NOTE = '按官方标价估算，仅含本工作台请求；以官方账单为准。'
 
 
 def price_for(model):
@@ -750,20 +763,62 @@ def local_spend(source_id, since, db_path=None):
     return spent, requests, unpriced
 
 
-def estimate(item, now=None, db_path=None):
-    """Estimated remaining monthly grant for a source with ``quota_estimate`` set."""
+GRANT_ESTIMATE_NOTE = '按官方标价估算，仅含本工作台请求；额度以账单为准。'
+
+
+def _estimate_value(item, grant, start, requests, unpriced, note, period, reset_at=None):
+    value = {'balance': _money(max(0.0, grant - 0.0), 'USD'), 'used': _money(0.0, 'USD'),
+             'total': _money(grant, 'USD'), 'since': start.isoformat(timespec='seconds'),
+             'requests': requests, 'note': note, 'period': period}
+    if reset_at is not None:
+        value['reset_at'] = reset_at.isoformat(timespec='seconds')
+    if unpriced:
+        value['unpriced'] = ['{0}（{1} 次）'.format(name, count) for name, count in sorted(unpriced.items())]
+    return value
+
+
+def estimate(item, now=None, db_path=None, adjustment=None):
+    """Estimated remaining grant for a source with ``quota_estimate`` set.
+
+    A monthly grant resets on ``reset_day``; a one-time credit counts spend from
+    ``grant_date`` and never resets.
+    """
     setting = item.get('quota_estimate') if isinstance(item, dict) else None
-    if not isinstance(setting, dict) or not setting.get('monthly_usd'):
+    if not isinstance(setting, dict):
+        return None
+    now = now or datetime.now().astimezone()
+    if setting.get('grant_usd'):
+        grant = float(setting['grant_usd'])
+        try:
+            start = datetime.fromisoformat(str(setting.get('grant_date'))).replace(tzinfo=now.tzinfo)
+        except (TypeError, ValueError):
+            return None
+        spent, requests, unpriced = local_spend(item['id'], start, db_path)
+        value = _estimate_value(item, grant, start, requests, unpriced, GRANT_ESTIMATE_NOTE, 'grant')
+        value['balance'] = _money(max(0.0, grant - spent), 'USD')
+        value['used'] = _money(spent, 'USD')
+        return value
+    if not setting.get('monthly_usd'):
         return None
     grant = float(setting['monthly_usd'])
     start, nxt = estimate_period(int(setting.get('reset_day') or 1), now)
     spent, requests, unpriced = local_spend(item['id'], start, db_path)
-    value = {'balance': _money(max(0.0, grant - spent), 'USD'), 'used': _money(spent, 'USD'),
-             'total': _money(grant, 'USD'), 'since': start.isoformat(timespec='seconds'),
-             'reset_at': nxt.isoformat(timespec='seconds'), 'requests': requests,
-             'note': ESTIMATE_NOTE}
-    if unpriced:
-        value['unpriced'] = ['{0}（{1} 次）'.format(name, count) for name, count in sorted(unpriced.items())]
+    adj = adjustment
+    if adj is None and _DATA is not None and (db_path is None or Path(db_path).resolve().parent == _DATA):
+        adj = period_adjustments().get(item['id'])
+    if isinstance(adj, dict) and adj.get('period_start') == start.date().isoformat():
+        delta = _number(adj.get('delta_usd'))
+        if delta is not None and -100000 <= delta <= 100000 and abs(delta) >= 1e-9:
+            signed = ('-' if delta < 0 else '+') + '${0:.2f}'.format(abs(delta))
+            note = '含本期一次性月初修正 {0}；按官方标价估算，仅含本工作台请求。'.format(signed)
+            value = _estimate_value(item, grant, start, requests, unpriced, note, 'monthly', nxt)
+            value['balance'] = _money(max(0.0, grant + delta - spent), 'USD')
+            value['used'] = _money(spent, 'USD')
+            value['adjustment'] = {'period_start': adj['period_start'], 'delta_usd': round(delta, 4)}
+            return value
+    value = _estimate_value(item, grant, start, requests, unpriced, ESTIMATE_NOTE, 'monthly', nxt)
+    value['balance'] = _money(max(0.0, grant - spent), 'USD')
+    value['used'] = _money(spent, 'USD')
     return value
 
 
@@ -851,7 +906,7 @@ def _kimi_code(item, timeout, result):
     if not windows:
         raise ProbeError('Kimi /usages 没有返回额度数据。')
     result.update(status='ok', kind='windows', windows=windows, endpoint='/coding/v1/usages',
-                  note='与 Kimi CLI 的 /usage 相同的数据源。', account_key='kimi_code')
+                  note='同 Kimi CLI /usage。', account_key='kimi_code')
 
 
 def parse_agy_usage(document):
@@ -904,7 +959,7 @@ def _agy(item, timeout, result):
         # identifiers. They are never useful as public quota-card output.
         raise ProbeError('agy /usage 没有返回额度，请检查本机登录或网络后再刷新。')
     result.update(status='ok', kind='windows', windows=windows, endpoint='agy -p /usage',
-                  note='agy 订阅额度按模型组计算，数值为剩余比例。', account_key='agy')
+                  note='agy 订阅额度，显示剩余比例。', account_key='agy')
 
 
 def parse_codex_limits(document):
@@ -1007,11 +1062,11 @@ def _codex(item, timeout, result):
     windows = parse_codex_limits(document)
     if not windows:
         result.update(status='unsupported', kind='web_only',
-                      note='本机 Codex 登录未返回可用订阅窗口；API 登录请查看其来源账户。',
+                      note='本机 Codex 未返回订阅窗口。',
                       link='https://chatgpt.com/codex/settings/usage')
         return
     result.update(status='ok', kind='windows', windows=windows, endpoint='account/rateLimits/read',
-                  note='Codex 本机登录的订阅窗口；查询没有发起模型任务。', account_key='codex')
+                  note='Codex 本机登录的订阅窗口。', account_key='codex')
 
 
 def check(item, key=None, timeout=DEFAULT_TIMEOUT, adapter=None):
@@ -1022,7 +1077,7 @@ def check(item, key=None, timeout=DEFAULT_TIMEOUT, adapter=None):
     """
     adapter = adapter or (adapter_for(item) if isinstance(item, dict) else 'unsupported')
     result = _base_result(item if isinstance(item, dict) else {}, adapter)
-    if adapter in ('agy', 'kimi_code', 'codex'):
+    if adapter in ('agy', 'kimi_code', 'codex', 'qoder'):
         result['account_key'] = adapter
     try:
         if not isinstance(item, dict) or not item.get('id'):
@@ -1037,10 +1092,18 @@ def check(item, key=None, timeout=DEFAULT_TIMEOUT, adapter=None):
             _codex(item, timeout, result)
             return result
         if adapter == 'cli':
-            result.update(status='unsupported', note='此 CLI 没有已验证的独立额度接口；请在原生 CLI 查看 /usage。')
+            result.update(status='unsupported', note='无独立额度接口，请查看原生 /usage。')
             if item.get('protocol') == 'cli_claude':
                 result.update(kind='web_only', link='https://claude.ai/settings/usage')
             return result
+        if adapter == 'qoder':
+            result.update(status='unsupported', kind='web_only',
+                          note='按 Credits 计费；/usage 仅在交互终端，每轮消耗显示在对话里。',
+                          link='https://qoder.cn/pricing')
+            return result
+        if adapter == 'bailian':
+            result['link'] = 'https://bailian.console.aliyun.com/'
+            raise NoEndpoint('百炼无余额接口，请在控制台「费用用量」查看。')
         if adapter == 'local':
             result.update(status='unsupported', note='本机来源没有账户余额。')
             return result
@@ -1095,9 +1158,9 @@ def _now():
 # Sources and cache
 
 
-def sources():
+def sources(records=None):
     """Owner and reference membership without reading credentials or probing."""
-    items = [p for p in _quota_records() if isinstance(p, dict) and p.get('id')]
+    items = [p for p in (records if records is not None else _quota_records()) if isinstance(p, dict) and p.get('id')]
     by_id = {p['id']: p for p in items}
     kimi_owner = next((p for p in items if not p.get('api_source_id')
                        and adapter_for(p) == 'kimi_code' and not providers.is_cli(p)), None)
@@ -1233,9 +1296,11 @@ def refresh(ids=None, timeout=DEFAULT_TIMEOUT):
             _INFLIGHT.difference_update(claimed)
     if targets:
         _save_cache()
-    listed = sources()
+    records = _quota_records()
+    listed = sources(records)
+    owners = {item['id']: item for item in records if isinstance(item, dict) and item.get('id')}
     with _LOCK:
-        snapshot = _snapshot_locked(listed)
+        snapshot = _snapshot_locked(listed, owners)
     # Some requested sources were already being probed by another refresh.
     snapshot['busy'] = bool(elsewhere)
     return snapshot
@@ -1273,7 +1338,7 @@ def _public_result(result):
     return result
 
 
-def _snapshot_locked(listed):
+def _snapshot_locked(listed, owners=None):
     """One card per verified credential/account; references remain visible members."""
     known = {item['owner_id']: item for item in listed}
     # Deleted sources must not linger as stale cards.
@@ -1304,16 +1369,25 @@ def _snapshot_locked(listed):
     for account in accounts:
         result = account['result']
         if result is not None:
-            account['result'] = _public_result(result)
+            public = _public_result(result)
+            owner = (owners or {}).get(result.get('id'))
+            if isinstance(owner, dict):
+                if owner.get('quota_estimate'):
+                    _attach_estimate(owner, public)
+                else:
+                    public.pop('estimate', None)
+            account['result'] = public
     return {'accounts': accounts, 'updated_at': _CACHE_AT or None, 'revision': _REVISION,
             'refreshing': sorted(_INFLIGHT), 'collapsed': collapsed_cards()}
 
 
 def cached():
     """Last known results grouped by account, without probing."""
-    listed = sources()
+    records = _quota_records()
+    listed = sources(records)
+    owners = {item['id']: item for item in records if isinstance(item, dict) and item.get('id')}
     with _LOCK:
-        return _snapshot_locked(listed)
+        return _snapshot_locked(listed, owners)
 
 
 # --------------------------------------------------------------------------
@@ -1368,3 +1442,80 @@ def set_collapsed(key, value):
         finally:
             temporary.unlink(missing_ok=True)
     return keys
+
+
+# --------------------------------------------------------------------------
+# One-time cycle-scoped adjustments for local estimates
+
+
+def _adjustments_path():
+    return (_DATA / ADJUSTMENTS_FILE) if _DATA is not None else None
+
+
+def _valid_iso_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        return False
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def period_adjustments(path=None):
+    """One-time cycle-scoped USD adjustments keyed by source id; missing or foreign files read empty."""
+    target = Path(path) if path is not None else _adjustments_path()
+    if target is None or not target.is_file():
+        return {}
+    try:
+        document = json.loads(target.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict) or document.get('version') != ADJUSTMENTS_VERSION:
+        return {}
+    raw = document.get('adjustments')
+    if not isinstance(raw, dict):
+        return {}
+    entries = {}
+    for source_id, item in list(raw.items())[:MAX_ADJUSTMENTS]:
+        if not isinstance(source_id, str) or not source_id or not isinstance(item, dict):
+            continue
+        period_start = item.get('period_start')
+        delta = _number(item.get('delta_usd'))
+        if not _valid_iso_date(period_start) or delta is None or not -100000 <= delta <= 100000 or abs(delta) < 1e-9:
+            continue
+        entries[source_id] = {'period_start': period_start, 'delta_usd': round(delta, 4)}
+    return entries
+
+
+def set_period_adjustment(source_id, period_start, delta_usd):
+    """Persist or clear one source's beginning-of-month adjustment for a single reset cycle."""
+    providers._id(source_id)
+    path = _adjustments_path()
+    if path is None:
+        raise ValueError('额度页尚未就绪。')
+    with _SAVE_LOCK:
+        entries = period_adjustments(path)
+        if delta_usd is None:
+            entries.pop(source_id, None)
+        else:
+            delta = _number(delta_usd)
+            if delta is None or not -100000 <= delta <= 100000:
+                raise ValueError('月初修正须为 -100000 到 100000 美元。')
+            if abs(delta) < 1e-9:
+                entries.pop(source_id, None)
+            else:
+                if not _valid_iso_date(period_start):
+                    raise ValueError('周期起始日期须为 YYYY-MM-DD。')
+                entries[source_id] = {'period_start': period_start, 'delta_usd': round(delta, 4)}
+        if len(entries) > MAX_ADJUSTMENTS:
+            raise ValueError('月初修正项过多。')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + '.' + os.urandom(6).hex() + '.tmp')
+        try:
+            temporary.write_text(json.dumps({'version': ADJUSTMENTS_VERSION, 'adjustments': entries},
+                                            ensure_ascii=False, indent=2), encoding='utf-8')
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return entries

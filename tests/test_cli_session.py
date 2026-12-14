@@ -16,6 +16,12 @@ from store import Store
 
 class CliSessionTests(unittest.TestCase):
     def setUp(self):
+        # Hermetic when the suite itself runs inside an MW CLI task (live bridge variables).
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (cli_session.ENV_URL, cli_session.ENV_TOKEN, 'MW_TOOL_CONTEXT'):
+            os.environ.pop(name, None)
         self.tmp = tempfile.TemporaryDirectory(prefix='mw-cli-session-')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

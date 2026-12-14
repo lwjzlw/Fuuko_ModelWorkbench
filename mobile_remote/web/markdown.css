@@ -210,3 +210,70 @@
 }
 .svg-figure > svg { display: block; width: 100%; height: auto; max-width: 100%; max-height: 520px; }
 .svg-figure > svg[width][height] { width: auto; }
+
+/* ==========================================================================
+   阅读层（1.13.0）：与电脑端 2026-12-11 的阅读层同一套比例。正文 16px / 1.75，
+   标题、列表、表格和代码都以 em 跟随 --read-size，「设置 → 阅读」一处调整即可。
+   颜色由 --ink / --bg 混合：正文略收一点刺眼的纯黑白，代码不再比正文淡。
+   ========================================================================== */
+:root {
+  --read-size: 16px;
+  --read-line: 1.75;
+  --read-font: var(--font-sans);
+  --read-mono: var(--font-mono);
+  --prose-ink: color-mix(in srgb, var(--ink) 90%, var(--bg));
+  --prose-soft: color-mix(in srgb, var(--ink) 74%, var(--bg));
+  --code-ink: color-mix(in srgb, var(--ink) 92%, var(--bg));
+  --code-bg: color-mix(in srgb, var(--ink) 5.5%, var(--bg));
+  --code-line: color-mix(in srgb, var(--ink) 10%, var(--bg));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --prose-ink: color-mix(in srgb, var(--ink) 88%, var(--bg));
+    --code-bg: color-mix(in srgb, var(--ink) 8%, var(--bg));
+    --code-line: color-mix(in srgb, var(--ink) 13%, var(--bg));
+  }
+}
+:root[data-read-size="compact"] { --read-size: 15px; }
+:root[data-read-size="large"] { --read-size: 17.5px; }
+:root[data-read-font="sans"] { --read-font: "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", sans-serif; }
+:root[data-read-font="serif"] { --read-font: "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif; }
+
+:is(.message.assistant > .message-content, .reading-sample) {
+  font-family: var(--read-font);
+  font-size: var(--read-size);
+  line-height: var(--read-line);
+  color: var(--prose-ink);
+}
+.message.user > .message-content {
+  font-family: var(--read-font);
+  font-size: calc(var(--read-size) - 1px);
+  line-height: 1.65;
+}
+:is(.message.assistant > .message-content, .reading-sample) p { margin: 0 0 .8em; }
+:is(.message.assistant > .message-content, .reading-sample) p:last-child { margin-bottom: 0; }
+:is(.message.assistant > .message-content, .reading-sample) :is(ul, ol) { padding-left: 1.4em; margin: .5em 0 .8em; }
+:is(.message.assistant > .message-content, .reading-sample) li { margin: .3em 0; }
+:is(.message.assistant > .message-content, .reading-sample) strong { color: var(--ink); }
+/* 标题：Markdown # / ## / ### / #### 渲染为 h2 / h3 / h4 / h5，层级比正文清楚但不喧宾夺主。 */
+:is(.message.assistant > .message-content, .reading-sample) :is(h2, h3, h4, h5) { line-height: 1.45; font-weight: 650; letter-spacing: -0.01em; color: var(--ink); }
+:is(.message.assistant > .message-content, .reading-sample) h2 { font-size: 1.3125em; margin: 1.35em 0 .5em; }
+:is(.message.assistant > .message-content, .reading-sample) h3 { font-size: 1.1875em; margin: 1.3em 0 .45em; }
+:is(.message.assistant > .message-content, .reading-sample) h4 { font-size: 1.0625em; margin: 1.2em 0 .4em; }
+:is(.message.assistant > .message-content, .reading-sample) h5 { font-size: 1em; margin: 1.1em 0 .35em; color: var(--prose-ink); }
+:is(.message.assistant > .message-content, .reading-sample) > :is(h2, h3, h4, h5):first-child { margin-top: 2px; }
+:is(.message.assistant > .message-content, .reading-sample) blockquote { color: var(--prose-soft); }
+/* 代码按正文阅读：等宽字体、接近正文的颜色，随字号缩放。 */
+:is(.message.assistant > .message-content, .message.user > .message-content, .reading-sample) :not(pre) > code {
+  font-family: var(--read-mono);
+  font-size: .875em;
+  color: var(--code-ink);
+  background: var(--code-bg);
+  border: 1px solid var(--code-line);
+  padding: .1em .35em;
+  border-radius: 5px;
+}
+.message.assistant > .message-content .code-block { background: var(--code-bg); border-color: var(--code-line); }
+.message.assistant > .message-content .code-block pre { font-size: .8125em; line-height: 1.6; color: var(--code-ink); }
+.message.assistant > .message-content .code-block code { font-family: var(--read-mono); color: inherit; }
+.message.assistant > .message-content .md-table table { font-size: .84375em; line-height: 1.6; }

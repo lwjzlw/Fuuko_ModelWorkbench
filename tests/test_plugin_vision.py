@@ -71,13 +71,18 @@ class VisionPackTests(unittest.TestCase):
                 plugin_vision.call(read_tools, name, arguments)
         self.assertEqual(read_tools.take_images(), [])
 
-    def test_images_per_step_are_bounded(self):
+    def test_images_per_step_and_passthrough_bytes_have_no_fixed_ceiling(self):
         tools = self.tools()
+        large = (self.project / 'large.png')
+        large.write_bytes(PNG + b'x' * (5 * 1024 * 1024))
         with patch.object(plugin_vision, 'find_ffmpeg', return_value=None):
-            for _ in range(plugin_vision.MAX_IMAGES_PER_STEP):
+            for _ in range(5):
                 plugin_vision.call(tools, 'view_image', {'path': 'dot.png'})
-            with self.assertRaises(native_tools.ToolError):
-                plugin_vision.call(tools, 'view_image', {'path': 'dot.png'})
+            receipt = plugin_vision.call(tools, 'view_image', {'path': 'large.png'})
+        images = tools.take_images()
+        self.assertEqual(len(images), 6)
+        self.assertFalse(receipt['converted'])
+        self.assertEqual(base64.b64decode(images[-1]['data']), large.read_bytes())
 
     @unittest.skipUnless(FFMPEG and FFPROBE, 'no local ffmpeg/ffprobe')
     def test_real_ffmpeg_frames_audio_and_info(self):

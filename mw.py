@@ -282,16 +282,24 @@ def _visible_chats(client, project_id, include_archived=False):
     return [c for c in chats if include_archived or not c.get('archived')]
 
 
-def _catalog(client, source, *, refresh=False):
+def _catalog(client, source, *, refresh=False, cache=None):
+    if source.get('picker_unavailable'):
+        return []
     if not refresh and source.get('models_loaded') is not False:
         return source.get('models') or []
-    query = {'provider': source.get('api_source_id') or source['id']}
-    if refresh:
-        query['refresh'] = '1'
-    models = client.get('/api/models', query, timeout=90).get('models')
-    if not isinstance(models, list):
-        raise ApiError('后台返回的模型目录格式无效。')
-    return models
+    owner = source.get('api_source_id') or source['id']
+    if cache is None or owner not in cache:
+        query = {'provider': owner}
+        if refresh:
+            query['refresh'] = '1'
+        response = client.get('/api/models', query, timeout=90)
+        if not isinstance(response.get('models'), list):
+            raise ApiError('后台返回的模型目录格式无效。')
+        if cache is not None:
+            cache[owner] = response
+    else:
+        response = cache[owner]
+    return response.get('source_catalogs', {}).get(source['id'], response['models'])
 
 
 def _chat_option(row):
@@ -588,25 +596,49 @@ def cmd_models(client, out, args):
     rows = []
     catalogs, failures = {}, {}
     sources = boot.get('providers') or []
+    try:
+        # Older backends lack this route; the listing then simply has no window marks.
+        windows = client.get('/api/context-windows').get('providers') or {}
+    except (CliError, OSError, AttributeError):
+        windows = {}
     for source in sources:
         if args.provider and source['id'] != args.provider:
             continue
         owner = source.get('api_source_id') or source['id']
-        if owner not in catalogs:
-            original = next((p for p in sources if p['id'] == owner), source)
+        if source.get('picker_unavailable'):
+            continue
+        if owner in failures:
+            models = source.get('models') or []
+        else:
             try:
-                catalogs[owner] = _catalog(client, original, refresh=args.refresh and original.get('configured') is not False)
+                models = _catalog(client, source, refresh=args.refresh and source.get('configured') is not False,
+                                  cache=catalogs)
             except (CliError, OSError) as error:
                 failures[owner] = str(error)
-                catalogs[owner] = original.get('models') or []
-        models = catalogs[owner]
+                models = source.get('models') or []
         for model in models:
             model_id = model.get('id') if isinstance(model, dict) else model
-            rows.append({'provider': source.get('id'), 'provider_name': source.get('name') or source.get('label'),
+            window = (windows.get(source.get('id')) or {}).get(model_id) if isinstance(model_id, str) else None
+            rows.append({'provider': source.get('id'), 'provider_name': source.get('picker_label') or source.get('name') or source.get('label'),
                          'model': model_id, 'name': (model.get('label') or model.get('name')) if isinstance(model, dict) else None,
                          'selectable': _chat_option(model),
+                         **({'context_window': window} if isinstance(window, dict) else {}),
                          **({'catalog_status': 'cached_after_error'} if owner in failures else {}),
-                         'default': source.get('id') == boot.get('default_provider') and model_id == boot.get('default_model')})
+                         'default': source.get('id') == boot.get('default_provider') and model_id == boot.get('default_model'),
+                         '_aliases': list((model.get('effort_variants') or {}).values()) if isinstance(model, dict) else [],
+                         '_rank': model.get('picker_rank', sys.maxsize) if isinstance(model, dict) else sys.maxsize})
+    if any(source.get('picker_filtered') for source in sources):
+        try:
+            counts = {(p, m): n for p, m, n in client.get('/api/model-frequencies').get('entries', [])}
+        except (CliError, OSError):
+            counts = {}
+        def order(row):
+            ids = set([row['model'], *row['_aliases']])
+            frequency = sum(counts.get((row['provider'], model_id), 0) for model_id in ids)
+            return -frequency, row['_rank'], row['name'] or row['model'], row['provider']
+        rows.sort(key=order)
+    for row in rows:
+        del row['_aliases'], row['_rank']
     if out.json:
         for row in rows:
             out.line(row)
@@ -616,8 +648,11 @@ def cmd_models(client, out, args):
             if row['provider'] != current:
                 current = row['provider']
                 out.text(current + (f"  ({row['provider_name']})" if row['provider_name'] else ''))
+            window = row.get('context_window') or {}
             out.text(('* ' if row['default'] else '  ') + str(row['model']) + (f"  {row['name']}" if row['name'] and row['name'] != row['model'] else '')
-                     + ('' if row['selectable'] else '  [对话不可选]'))
+                     + ('' if row['selectable'] else '  [对话不可选]')
+                     + (f"  [窗口未登记·按{window.get('tokens', 0) // 1000}K]"
+                        if row['selectable'] and window.get('source') == 'assumed' else ''))
         if not rows:
             out.info('没有可用模型。')
     for owner, message in failures.items():
@@ -801,9 +836,11 @@ def cmd_input(client, out, args):
             raise CliError('--input-id 须配合 --send-now，且不再附加正文或文件。', EXIT_USAGE)
         body = {'run_id': args.run, 'input_id': args.input_id, 'send_now': True}
     else:
-        body = {'run_id': args.run, 'text': _message_text(args), **({'send_now': True} if args.send_now else {})}
+        body = {'run_id': args.run, 'text': _message_text(args)}
+        if args.send_now is not None:
+            body['send_now'] = args.send_now
     data = client.post('/api/run/input', body)
-    out.line(data) if out.json else out.info(('回答已提交' if data.get('kind') == 'answer' else '正在立即发送补充' if args.send_now else '补充已排队') + f"（{data.get('id')}）")
+    out.line(data) if out.json else out.info(('回答已提交' if data.get('kind') == 'answer' else '正在立即发送补充' if data.get('send_now') else '补充已排队') + f"（{data.get('id')}）")
     return EXIT_OK
 
 
@@ -992,8 +1029,10 @@ def build_parser():
     p.add_argument('run')
     p.add_argument('text', nargs='*', help='回答或补充；写 - 时从标准输入读取')
     p.add_argument('-f', '--file')
-    p.add_argument('--send-now', action='store_true', help='立即交给支持 Send now 的 CLI；普通补充默认排队')
-    p.add_argument('--input-id', help='配合 --send-now，将指定的待送达补充及其他已排队补充立即送出')
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument('--send-now', action='store_true', default=None, help='立即发送补充；支持此功能的 CLI 默认立即发送')
+    delivery.add_argument('--queue', dest='send_now', action='store_false', default=None, help='将补充留到当前轮次结束后发送')
+    p.add_argument('--input-id', help='配合 --send-now，立即发送指定的排队补充')
 
     p = add('cancel', cmd_cancel, '停止运行中的任务')
     p.add_argument('run')

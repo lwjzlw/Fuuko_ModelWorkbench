@@ -78,9 +78,9 @@ class LayoutHttpTests(unittest.TestCase):
 
     def test_index_loads_layout_after_other_stylesheets(self):
         html = (APP / 'static' / 'index.html').read_text(encoding='utf-8')
-        order = [html.index(name) for name in ('/style.css', '/ui-reset.css', '/shell.css', '/layout.css')]
+        order = [html.index(name) for name in ('/style.css', '/ui-reset.css', '/shell.css', '/settings.css', '/layout.css')]
         self.assertEqual(order, sorted(order))
-        for name in ('/work_map.js', '/shell.js', '/work_map.css', '/shell.css'):
+        for name in ('/work_map.js', '/shell.js', '/work_map.css', '/shell.css', '/settings.css'):
             status, _, _ = self.request('GET', name, auth=False)
             self.assertEqual(status, 200, name)
 

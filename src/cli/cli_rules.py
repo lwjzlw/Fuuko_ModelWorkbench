@@ -9,6 +9,8 @@ to what any CLI agent can do with its own file and shell tools, followed by the
 rules verbatim. Chat mode and an empty rules folder add nothing.
 """
 from __future__ import annotations
+import json
+import os
 from pathlib import Path
 
 import local_settings
@@ -23,10 +25,29 @@ ASK_NONE = ('你在这里不能中途向用户提问：按合理、可逆的假�
             '先完成不受影响的部分，在回复末尾列出待用户决定的事项，不要擅自做高影响操作。')
 
 
+def _image_tool_available(mode):
+    if mode != 'full':
+        return False
+    import mw_toolbox
+    import work_plugins
+    try:
+        scope = json.loads(os.environ.get(mw_toolbox.ENV, '{}'))
+        if not isinstance(scope, dict) or scope.get('mode', mode) != 'full':
+            return False
+        data_dir = scope.get('data_dir') or DATA_DIR
+        import plugin_laozhang_image
+        return (plugin_laozhang_image.configured(data_dir)
+                and work_plugins._settings(data_dir).get('laozhang_image', True))
+    except (OSError, ValueError, ImportError):
+        return False
+
+
 def conventions(cli, model, workspace, mode, ask=ASK_NATIVE):
     import work_plugins
     status_tool = WORKBENCH_DIR + r'\status_tool.py'
     optional_notes = ''.join(work_plugins.OPTIONAL_CLI_NOTES)
+    if _image_tool_available(mode):
+        optional_notes += '需要画画或生成图片时可用 mw tool search 生图 查老张 API 工具，保存路径见回执 saved。'
     lines = [
         f'工作台通用约定（CLI 版）：你通过 {cli} 在用户本机的「模型工作台」里运行，模型 {model}，'
         f'当前项目目录 {workspace}，工作台模式 {mode}。',

@@ -27,7 +27,11 @@ def write(request, name, text):
     try:
         # Aim at the ORIGINAL project path on purpose: the copy must absorb it.
         origin = (request.get('dev_copy') or {}).get('shared_root') or request['workspace']
-        return tools.write_file(str(Path(origin) / name), text)
+        target = str(Path(origin) / name)
+        if Path(target).exists():
+            before = tools.read_file(target)
+            return tools.write_file(target, text, expected_sha256=before['file_sha256'])
+        return tools.write_file(target, text, create_only=True)
     finally:
         tools.close()
 

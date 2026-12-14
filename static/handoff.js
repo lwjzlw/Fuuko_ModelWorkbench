@@ -14,8 +14,8 @@ function renderHandoffSettings() {
   toggle.checked=handoffView.pendingSetting??!!settings?.auto_enabled;
   toggle.disabled=handoffView.savingSettings||!settings;
   $('autoHandoffHint').textContent=handoffView.savingSettings?'正在保存设置…':!settings?'自动接续设置尚未读取，请刷新重试。':
-    (settings.auto_enabled?'达到可用上下文预算的 '+Math.round(settings.threshold_ratio*100)+'% 时自动整理并继续，会额外调用当前模型。':'额外的自动语义整理调用已关闭；确定性安全检查点仍可用，也可按需手动整理。')+
-    '保留全部历史。此开关仅适用于原生 API 对话，下次发送生效；CLI 来源由其自身的上下文机制管理。';
+    (settings.auto_enabled?'上下文达到 '+Math.round(settings.threshold_ratio*100)+'% 时调用当前模型。':'已关闭自动接续。')+
+    '仅限原生 API，下一轮生效。';
 }
 
 function acceptHandoffSettings(settings) {

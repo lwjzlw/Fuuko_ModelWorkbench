@@ -10,6 +10,7 @@ TYPES = {
     'codex': {'label': 'Codex', 'protocol': 'cli_codex', 'api_protocols': ['responses'], 'native': True},
     'dsh': {'label': 'DSH', 'protocol': 'cli_dsh', 'api_protocols': ['chat_completions', 'responses', 'anthropic'], 'native': False},
     'kimi': {'label': 'Kimi Code', 'protocol': 'cli_kimi', 'api_protocols': ['chat_completions', 'responses', 'anthropic'], 'native': True},
+    'qoder': {'label': 'Qoder', 'protocol': 'cli_qoder', 'api_protocols': [], 'native': True},
 }
 
 
@@ -23,6 +24,28 @@ def kind(item):
 
 def module(item):
     return importlib.import_module('cli_' + kind(item))
+
+
+def unsupported_delegation(request):
+    """Ordinary delegate_task copies cannot run these shells.
+
+    A shared project-team task still has depth 1. Its live worker bridge routes
+    calls to the host, which checks the current attempt and authorizes each
+    action. Never turn a child into a top-level chat to satisfy an adapter.
+    """
+    if not request.get('delegation_depth'):
+        return False
+    member = request.get('team_context')
+    bridge = request.get('team_bridge')
+    return not (
+        request.get('team_delivery_policy') in ('wish', 'verified')
+        and request.get('delegation_depth') == 1 and request.get('delegation_enabled') is False
+        and request.get('mode') == 'full' and request.get('workspace_mode') == 'shared'
+        and not request.get('dev_copy') and not request.get('elevated') and 'cli_command' not in request
+        and isinstance(member, dict) and member.get('role') == 'member'
+        and member.get('team_id') and member.get('task_id') and member.get('attempt_id')
+        and all(member.get(k) and member[k] == request.get(k) for k in ('project_id', 'chat_id', 'run_id'))
+        and isinstance(bridge, dict) and bridge.get('url') and bridge.get('token'))
 
 
 def available(name):
@@ -47,12 +70,16 @@ def capabilities(item, data_dir=None):
         # original images and the selected model/upstream decides; the print
         # compatibility path has no image input yet.
         return {'supports_input': interactive, 'supports_images': name == 'claude' or interactive,
-                'supports_send_now': name == 'agy' and interactive}
+                'supports_steer': interactive, 'supports_send_now': interactive,
+                'default_send_now': interactive,
+                'send_now_mode': 'steer' if name == 'agy' else 'stream'}
     try:
         adapter = module(item)
         result = {'supports_input': bool(getattr(adapter, 'SUPPORTS_INPUT', False)),
                   'supports_images': bool(getattr(adapter, 'SUPPORTS_IMAGES', False)),
                   'supports_steer': bool(getattr(adapter, 'SUPPORTS_STEER', name == 'codex'))}
+        if name == 'dsh' and hasattr(adapter, 'interactive_available'):
+            result['supports_input'] = result['supports_steer'] = adapter.interactive_available()
         if hasattr(adapter, 'send_now_enabled'):
             # Kimi: "send now" interrupts the active turn; the saved option can switch it back to queueing.
             if data_dir is None:
@@ -63,6 +90,8 @@ def capabilities(item, data_dir=None):
             except (OSError, ValueError):
                 options = None  # an unreadable settings file falls back to the default, never breaks the source list
             result['supports_send_now'] = bool(adapter.send_now_enabled(options))
+            default = getattr(adapter, 'default_send_now', None)
+            result['default_send_now'] = result['supports_send_now'] and (default is None or bool(default(options)))
             result['send_now_mode'] = getattr(adapter, 'SEND_NOW_MODE', '')
         return result
     except ImportError:

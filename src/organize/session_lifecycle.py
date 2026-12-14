@@ -144,7 +144,7 @@ def title_change(db, chat, title, revision, source):
         raise ValueError('标题已改变，未覆盖。')
 
 
-def organize(native, args):
+def organize(native, args, *, work=None):
     keys(args,{'title','title_revision','work_item','note','formal_action','item_id','revision','fields'})
     action = args.get('formal_action','query')
     if action not in ('query','create','link','update') or (action=='query' and set(args)&{'item_id','revision','fields'}):
@@ -219,7 +219,14 @@ def organize(native, args):
         # Bounded candidate projection: do not repeat every item's long result
         # field and exceed the plugin envelope after a successful transaction.
         candidates = [dict(r) for r in db.execute('SELECT id,title,revision,state,archived FROM organization_items WHERE project_id=? AND archived=0 ORDER BY updated_at DESC,id LIMIT 40',(chat['project_id'],))]
-    return {'chat_id':chat['id'],'title':chat['title'],'title_source':chat['title_source'],'title_revision':chat['title_revision'],
+        tree = {}
+        if work is not None:
+            tree = store.work_graph.organize_chat(db, chat['project_id'], chat['id'], work, getattr(native, '_work_snapshot', None), source)
+            if 'work_plan' in tree:
+                changed.append('work_plan')
+            elif work.get('work_path') or work.get('work_node'):
+                changed.append('work_node')
+    return {**tree,'chat_id':chat['id'],'title':chat['title'],'title_source':chat['title_source'],'title_revision':chat['title_revision'],
             'title_editable':True,'title_revision_required':chat['title_source']!='placeholder',
             'title_source_message_id':chat['title_source_message_id'],'attribution':attribution,'formal_item':formal,'formal_items':candidates,'changed':changed}
 

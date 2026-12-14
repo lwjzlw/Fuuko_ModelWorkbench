@@ -1,8 +1,9 @@
-"""Local attachment copies and bounded extraction; never execute uploaded files."""
+"""Local attachment copies and content extraction."""
 from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 from pathlib import Path
 import re
 import subprocess
@@ -10,21 +11,11 @@ import sys
 import threading
 import uuid
 
-MAX_FILE = 10 * 1024 * 1024
-MAX_TOTAL = 20 * 1024 * 1024
-MAX_COUNT = 8
-MAX_TEXT = 20000
-IMAGE_EXT = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-             '.webp': 'image/webp', '.gif': 'image/gif'}
-TEXT_EXT = {'.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.log',
-            '.yaml', '.yml', '.toml', '.xml', '.html', '.css', '.js', '.ts', '.tsx',
-            '.jsx', '.py', '.ps1', '.sh', '.sql', '.c', '.h', '.cpp', '.hpp', '.rs',
-            '.go', '.java', '.ini', '.cfg', '.tex', '.r', '.ipynb'}
 _EXTRACTORS = threading.BoundedSemaphore(2)
 
 
 def validate_name(name):
-    if (not isinstance(name, str) or not name or len(name) > 180 or
+    if (not isinstance(name, str) or not name or
             any(ord(c) < 32 or c in '\\/:*?"<>|' for c in name) or
             name.endswith((' ', '.')) or name in ('.', '..') or
             re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', name)):
@@ -40,16 +31,6 @@ def image_mime(raw):
     return None
 
 
-def bounded_text(text, warning=''):
-    text = text.strip()
-    if not text:
-        raise ValueError('没有提取到可读文字。扫描 PDF 请改为上传页面图片；加密文档请先解密。')
-    if len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT] + '\n\n[附件文字已截断：仅提供前 20000 字符，未包含全文。]'
-        warning = (warning + '；' if warning else '') + '仅提取前 20000 字符，未包含全文'
-    return text, warning
-
-
 def text_content(raw):
     try:
         if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
@@ -61,53 +42,35 @@ def text_content(raw):
         raise ValueError('无法读取附件文字，请保存为 UTF-8 文本后重试。') from None
     if any(ord(c) < 32 and c not in '\t\r\n\f' for c in text):
         raise ValueError('附件包含二进制内容，不能作为文本发送。')
-    return bounded_text(text)
+    return text.strip(), ''
 
 
 def extract_document(path):
-    # A fresh parser process has a time limit and an OS memory limit. It receives
-    # one exact private copy, no key, no network request and no shell command.
-    if not _EXTRACTORS.acquire(blocking=False):
-        raise ValueError('正在处理其他文档，请稍候再添加。')
-    try:
+    # Queue document parsers while keeping each parser in its own process.
+    with _EXTRACTORS:
         result = subprocess.run([sys.executable, str(Path(__file__).with_name('attachment_extract.py')), str(path)],
-            capture_output=True, timeout=25, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if result.returncode or len(result.stdout) > 200000:
-            raise ValueError('文档解析未完成：文件可能损坏、加密或过于复杂。请转成文本或页面图片。')
+            capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode:
+            raise ValueError('文档解析进程退出，原文件已保存。')
         parsed = json.loads(result.stdout.decode('utf-8'))
         if parsed.get('error'):
             raise ValueError(parsed['error'])
-        return bounded_text(parsed['text'], parsed.get('warning', ''))
-    except subprocess.TimeoutExpired:
-        raise ValueError('文档解析超时（25 秒），请缩小文件或改发文本/页面图片。') from None
-    finally:
-        _EXTRACTORS.release()
+        return parsed['text'].strip(), parsed.get('warning', '')
 
 
 def create(store, project_id, name, raw):
     validate_name(name)
     if not any(p['id'] == project_id for p in store.projects()):
         raise ValueError('项目不存在。')
-    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_FILE:
-        raise ValueError('附件不能为空，单个文件最多 10 MiB。')
+    if not isinstance(raw, bytes):
+        raise ValueError('附件内容须是文件字节。')
     ext = Path(name).suffix.lower()
-    kind, mime, extracted, warning = 'text', 'text/plain', '', ''
-    if ext in IMAGE_EXT:
-        kind, mime = 'image', IMAGE_EXT[ext]
-        if image_mime(raw) != mime:
-            raise ValueError('图片实际格式与扩展名不一致，支持 PNG/JPEG/WebP/GIF。')
-    elif ext in TEXT_EXT:
-        extracted, warning = text_content(raw)
-    elif ext == '.pdf':
-        mime = 'application/pdf'
-        if not raw.startswith(b'%PDF-'):
-            raise ValueError('文件内容不是有效的 PDF。')
-    elif ext == '.docx':
-        mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-        if not raw.startswith(b'PK\x03\x04'):
-            raise ValueError('文件内容不是有效的 DOCX。')
+    kind, extracted, warning = 'text', '', ''
+    mime = image_mime(raw)
+    if mime:
+        kind = 'image'
     else:
-        raise ValueError('暂不支持此附件类型。支持图片、文本/代码、PDF 和 DOCX。')
+        mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
     identity = uuid.uuid4().hex
     directory = store.data_dir / 'attachments' / identity
     directory.mkdir(parents=True, exist_ok=False)
@@ -115,8 +78,20 @@ def create(store, project_id, name, raw):
     try:
         with path.open('xb') as stream:
             stream.write(raw)
-        if ext in ('.pdf', '.docx'):
-            extracted, warning = extract_document(path)
+        if kind == 'text':
+            try:
+                if ext in ('.pdf', '.docx'):
+                    extracted, warning = extract_document(path)
+                else:
+                    extracted, warning = text_content(raw)
+            except (ValueError, UnicodeError, OSError, KeyError) as error:
+                warning = '原文件已保存，内容解析未完成：' + str(error)
+            if not extracted:
+                if not raw:
+                    extracted = '（空文件）'
+                else:
+                    warning = (warning + '。' if warning else '') + '附件内容尚未解析，模型收到文件名和此状态。'
+                    extracted = warning
         return store.save_attachment({'id': identity, 'project_id': project_id, 'name': name,
             'path': str(path), 'mime': mime, 'kind': kind, 'size': len(raw),
             'extracted_text': extracted, 'warning': warning})
@@ -142,7 +117,7 @@ def load_blocks(record):
     if record['kind'] == 'text':
         return [{'type': 'text', 'text': label + '\n<attachment_data>\n' + record['extracted_text'] + '\n</attachment_data>'}]
     path = Path(record['path'])
-    if not path.is_file() or path.stat().st_size != record['size'] or record['size'] > MAX_FILE:
+    if not path.is_file() or path.stat().st_size != record['size']:
         raise ValueError('图片附件副本缺失或发生变化，请重新添加。')
     raw = path.read_bytes()
     if image_mime(raw) != record['mime']:

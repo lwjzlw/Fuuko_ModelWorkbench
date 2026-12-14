@@ -67,7 +67,7 @@ class NativeOriginTests(unittest.TestCase):
             self.assertIn(marker, preview)
             self.assertEqual(preview.endswith('…（已截断）'), len(native_output) > cli_claude.TOOL_OUTPUT_LIMIT)
 
-    def test_codex_known_child_tool_but_not_child_answer_error_or_usage(self):
+    def test_codex_known_child_text_is_public_progress_without_parent_answer_error_or_usage(self):
         self.codex_event('main','completed','collabAgentToolCall','spawn',tool='spawnAgent',receiverThreadIds=['child'])
         self.codex.notify('thread/started',{'thread':{'id':'child','parentThreadId':'main','agentNickname':'reader'}})
         self.codex_event('child','completed','commandExecution','read',command='type fixture',status='completed')
@@ -75,10 +75,14 @@ class NativeOriginTests(unittest.TestCase):
         self.codex.notify('turn/completed',{'threadId':'child','turn':{'status':'completed'}})
         self.codex.notify('thread/tokenUsage/updated',{'threadId':'child','tokenUsage':{'last':{'inputTokens':99}}})
         self.codex_event('unrelated','completed','commandExecution','read',command='do not show')
-        child = self.events[-1]
+        child = self.events[-2]
         self.assertEqual((child['agent_id'],child['agent_label'],child['parent_call_id'],child['call_id']),
                          ('child','reader','spawn','child/read'))
-        self.assertEqual(len(self.events), 2)
+        self.assertEqual(len(self.events), 3)
+        self.assertEqual((self.events[-1]['type'], self.events[-1]['segment']['final'], self.events[-1]['agent_id']),
+                         ('text', False, 'child'))
+        self.assertIn('子代理 reader', self.events[-1]['text'])
+        self.assertIn('child only', self.events[-1]['text'])
         self.assertEqual(self.codex.final, [])
         self.assertFalse(self.codex.done)
         self.assertEqual(self.codex.usage, {})

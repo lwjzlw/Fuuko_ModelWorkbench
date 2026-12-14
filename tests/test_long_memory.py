@@ -238,6 +238,18 @@ class LongMemoryTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 with self.assertRaises(ValueError): self.note('Different source contents', **fields)
 
+    def test_recall_uses_available_space_beyond_six_short_notes(self):
+        ids = {self.note(f'OrbitRecall {i}', title=f'Point {i}')['id'] for i in range(9)}
+        chat = self.make_chat()
+        self.add('OrbitRecall', chat=chat, role='user')
+        recalled = self.store.build_context(chat, self.provider, self.model)['recalled_memories']
+        self.assertEqual({row['id'] for row in recalled}, ids)
+        self.assertLessEqual(len(json.dumps(recalled, ensure_ascii=False)), 6500)
+        narrow = self.memory.recall(self.project, self.provider, self.model, 'OrbitRecall',
+                                    chat_id=chat, max_chars=1350)
+        self.assertTrue(0 < len(narrow) < len(recalled))
+        self.assertLessEqual(len(json.dumps(narrow, ensure_ascii=False)), 1350)
+
     def test_automatic_build_context_recall_has_provenance_excludes_current_chat(self):
         historical = self.add('ArchiveOrbitNeedle earlier confirmed synthetic result')
         self.memory.sync()

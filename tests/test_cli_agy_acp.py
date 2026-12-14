@@ -26,6 +26,23 @@ class Inbox:
 
 
 class AgyAcpTests(unittest.TestCase):
+    def test_plan_updates_keep_statuses_and_have_a_stable_run_local_id(self):
+        client = object.__new__(cli_agy_acp.Acp)
+        client.session, client.accept_updates = 'parent', True
+        client.emit = lambda kind, **values: self.events.append({'type': kind, **values})
+        update = {'method': 'session/update', 'params': {'sessionId': 'parent', 'update': {
+            'sessionUpdate': 'plan', 'entries': [{'content': 'Read the fixture', 'status': 'in_progress'},
+                {'content': 'Verify the result', 'status': 'pending'}]}}}
+        client._event(update)
+        update['params']['update']['entries'][0]['status'] = 'completed'
+        client._event(update)
+        plans = [event for event in self.events if event['type'] == 'tool' and event['name'] == 'cli_plan']
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[0]['call_id'], plans[1]['call_id'])
+        self.assertEqual(plans[0]['arguments']['todos'][0]['status'], 'in_progress')
+        self.assertEqual(plans[1]['arguments']['todos'][0]['status'], 'completed')
+        self.assertTrue(all(event['status'] == 'complete' and event['result']['ok'] for event in plans))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -57,6 +74,17 @@ class AgyAcpTests(unittest.TestCase):
         self.assertTrue(any(r.get('params', {}).get('modeId') == 'accept-edits' for r in self.calls()))
         self.assertTrue(cli_registry.capabilities('cli_agy')['supports_send_now'])
 
+    def test_effort_changes_native_id_while_resuming_family(self):
+        self.request.update(model='gemini-4-neon-high', effort='')
+        self.assertEqual(self.run_case(), 0)
+        self.request.update(model='gemini-4-neon', effort='medium')
+        self.assertEqual(self.run_case(), 0)
+        calls = self.calls()
+        self.assertEqual([c['params']['modelId'] for c in calls if c.get('method') == 'session/set_model'],
+                         ['gemini-4-neon-high', 'gemini-4-neon-medium'])
+        self.assertTrue(any(c.get('method') == 'session/resume' for c in calls))
+        self.assertFalse(any(c.get('params', {}).get('configId') == 'thought_level' for c in calls))
+
     def test_send_now_reaches_active_prompt_and_acks_only_successful_reply(self):
         def callback(kind, values):
             if kind == 'delta' and values.get('text') == 'Working. ':
@@ -80,11 +108,11 @@ class AgyAcpTests(unittest.TestCase):
     def test_flush_sends_queued_notes_without_blank_user_prompt(self):
         def callback(kind, values):
             if kind == 'delta' and values.get('text') == 'Working. ':
-                self.inbox.notes.append({'id': 'one', 'text': 'Queued instruction'})
+                self.inbox.notes.extend([{'id':'one','text':'Queue first'},{'id':'two','text':'Send second now'}])
             if kind == 'status' and '已排队' in values.get('text', ''):
-                self.inbox.notes.append({'id': 'control', 'kind': 'flush', 'text': '', 'send_now': True})
+                self.inbox.notes.append({'id':'control','kind':'flush','text':'','send_now':True,'input_id':'two'})
         self.assertEqual(self.run_case('steer', callback), 0)
-        self.assertEqual([e['ids'] for e in self.events if e['type'] == 'input_ack'], [['one']])
+        self.assertEqual([e['ids'] for e in self.events if e['type'] == 'input_ack'], [['two'],['one']])
         self.assertTrue(all(r['params']['prompt'][0]['text'] for r in self.calls() if r.get('method') == 'session/prompt'))
 
     def test_native_question_answer_is_bound_and_preserved(self):
@@ -96,6 +124,15 @@ class AgyAcpTests(unittest.TestCase):
         self.assertEqual([e['status'] for e in question], ['waiting', 'complete'])
         self.assertEqual(question[-1]['result']['result']['answer'], 'Green')
         self.assertEqual([e['ids'] for e in self.events if e['type'] == 'input_ack'], [['answer1']])
+
+    def test_queued_instruction_cannot_be_merged_into_native_question_answer(self):
+        def callback(kind, values):
+            if kind == 'tool' and values.get('status') == 'waiting':
+                self.inbox.notes.extend([{'id':'ordinary','kind':'note','text':'Separate follow-up'},
+                    {'id':'right','kind':'answer','question_id':values['call_id'],'text':'Green'}])
+        self.assertEqual(self.run_case('question', callback),0)
+        prompts = [r['params']['prompt'][0]['text'] for r in self.calls() if r.get('method') == 'session/prompt']
+        self.assertEqual(prompts[-2:],['Green','Separate follow-up'])
 
     def test_rejected_send_now_is_not_acknowledged_or_replayed(self):
         def callback(kind, values):

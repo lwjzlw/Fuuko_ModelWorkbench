@@ -29,14 +29,15 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw
 
-VERSION = '1.6.1'
+VERSION = '1.8.1'
 QUOTA_PARALLEL = 6
 GET_ROUTES = {
     '/api/bootstrap': set(), '/api/ping': set(),
     '/api/chats': {'project_id', 'archived'},
     '/api/chats/recent': {'limit', 'offset', 'q', 'archived', 'project_id'},
     '/api/chat': {'id'}, '/api/runs/active': set(),
-    '/api/run': {'id', 'after'}, '/api/models': {'provider'},
+    '/api/run': {'id', 'after'}, '/api/models': {'provider', 'refresh'},
+    '/api/model-frequencies': set(), '/api/team/presets': {'project_id'},
     '/api/quota': set(), '/api/remote/status': set(),
     '/api/file': {'chat_id', 'path'},
     '/api/file/ticket': {'chat_id', 'path'},
@@ -44,22 +45,25 @@ GET_ROUTES = {
 }
 POST_ROUTES = {
     '/api/chats': {'project_id', 'provider', 'model', 'title'},
-    '/api/send': {'chat_id', 'provider', 'model', 'text', 'mode', 'effort', 'attachment_ids'},
-    '/api/run/input': {'run_id', 'text', 'call_id', 'attachment_ids'},
+    '/api/send': {'chat_id', 'provider', 'model', 'text', 'mode', 'effort', 'attachment_ids', 'team_config'},
+    '/api/team/selection': {'chat_id', 'selection'},
+    '/api/run/input': {'run_id', 'text', 'call_id', 'attachment_ids', 'send_now', 'input_id'},
     '/api/cancel': {'run_id'},
     '/api/quota': {'action', 'ids', 'key', 'collapsed'},
     '/api/chat/update': {'id', 'title', 'provider', 'model', 'archived', 'effort'},
 }
-STATIC_FILES = {'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'sw.js',
+STATIC_FILES = {'index.html', 'app.js', 'cli-receipts.js', 'style.css', 'manifest.webmanifest', 'sw.js',
                 'icon.svg', 'icon-192.png', 'icon-512.png', 'markdown.js', 'release.json', 'markdown.css'}
 PROVIDER_KEYS = {'id', 'name', 'label', 'vendor', 'group', 'kind', 'source_kind',
-                 'configured', 'model', 'models', 'capabilities', 'supports_input',
+                 'configured', 'model', 'models', 'models_loaded', 'api_source_id', 'capabilities', 'supports_input',
+                 'picker_filtered', 'picker_unavailable', 'picker_label', 'picker_source_label', 'picker_group_label',
                  # How a follow-up reaches a running CLI (Kimi interrupts and resends at once, others queue).
-                 'supports_images', 'supports_send_now', 'send_now_mode', 'supports_steer'}
+                 'supports_images', 'supports_send_now', 'default_send_now', 'send_now_mode', 'supports_steer'}
 EFFORT_KEYS = {'provider', 'model', 'executor', 'executor_label', 'default', 'default_label', 'mode', 'current', 'note'}
 EFFORT_OPTION_KEYS = {'value', 'label', 'status', 'model'}
 MODEL_KEYS = {'id', 'name', 'label', 'capabilities', 'available', 'selectable',
-              'recommended', 'verified', 'family', 'reason', 'supported', 'disabled'}
+              'recommended', 'verified', 'default', 'family', 'tier', 'capability_source',
+              'reason', 'supported', 'disabled', 'picker_brand', 'picker_rank', 'effort_variants', 'default_reasoning_effort'}
 
 
 class RemoteError(Exception):
@@ -70,6 +74,17 @@ class RemoteError(Exception):
 def clean_models(items):
     return [{k: v for k, v in item.items() if k in MODEL_KEYS} if isinstance(item, dict) else item
             for item in items if isinstance(item, (dict, str))]
+
+
+def check_team_choice(choice):
+    if isinstance(choice, dict):
+        if choice == {'mode': 'auto'}:
+            return
+        if set(choice) == {'mode', 'id'} and choice['mode'] in ('preset', 'history'):
+            identity = choice['id']
+            if isinstance(identity, str) and 0 < len(identity) <= 100 and identity.isprintable() and identity.strip() == identity:
+                return
+    raise RemoteError(400, '请选择自动配置、命名预设或历史配置。')
 
 
 class Gateway:
@@ -154,7 +169,20 @@ class Gateway:
                     'projects': [{k: v for k, v in p.items() if k in {'id', 'name', 'kind', 'archived', 'parent_project_id'}}
                                  for p in data.get('projects', [])]}
         if path == '/api/models':
-            return {'models': clean_models(data.get('models', []))}
+            result = {'models': clean_models(data.get('models', []))}
+            if isinstance(data.get('source_catalogs'), dict):
+                result['source_catalogs'] = {source: clean_models(rows) for source, rows in data['source_catalogs'].items()
+                                            if isinstance(source, str) and isinstance(rows, list)}
+            return result
+        if path == '/api/model-frequencies':
+            return {'entries': [row for row in data.get('entries', [])
+                                if isinstance(row, list) and len(row) == 3 and
+                                isinstance(row[0], str) and isinstance(row[1], str) and type(row[2]) is int]}
+        if path == '/api/team/presets':
+            fields = {'id', 'name', 'created_at', 'updated_at'}
+            return {group: [{k: v for k, v in entry.items() if k in fields}
+                            for entry in data.get(group, []) if isinstance(entry, dict)]
+                    for group in ('presets', 'history')}
         if path == '/api/effort':
             # Level names and verification status only; no source options or probe errors.
             return {**{k: data[k] for k in EFFORT_KEYS if k in data},
@@ -189,6 +217,9 @@ class Gateway:
         if path == '/api/chat':
             # Native provider turn state is not needed by a remote display.
             chat = {k: v for k, v in data['chat'].items() if k not in {'native_turns', 'native_state'}}
+            selection = chat.get('team_selection')
+            if isinstance(selection, dict) and selection.get('mode') == 'chat':
+                chat['team_selection'] = {'mode': 'chat', 'name': '本聊天配置'}
             return {**data, 'chat': chat}
         return data
 
@@ -197,6 +228,8 @@ class Gateway:
             raise RemoteError(404, '手机端不提供此接口。')
         if len(urlencode(query)) > 4000:
             raise RemoteError(400, '查询内容过长。')
+        if path == '/api/models' and 'refresh' in query and (query['refresh'] != '1' or not query.get('provider')):
+            raise RemoteError(400, '请指定要刷新的模型来源。')
         if path == '/api/remote/status':
             from mobile_remote.status import snapshot
             return snapshot(self)
@@ -248,7 +281,7 @@ class Gateway:
                 'mime': files.mime_of(target), 'size': target.stat().st_size, 'expires_in': files.TICKET_SECONDS}
 
     def upload(self, chat_id, name, raw):
-        # Same store and limits as the desktop composer: MW's /api/attachments saves it
+        # Same store as the desktop composer: MW's /api/attachments saves it
         # under the conversation's project; the phone then sends its id with the message.
         if not chat_id or not name or len(name) > 200:
             raise RemoteError(400, '需要会话和文件名。')
@@ -305,7 +338,26 @@ class Gateway:
             ids = body['attachment_ids']
             if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(i, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', i) for i in ids):
                 raise RemoteError(400, '附件编号无效。')
-        string_fields = {k: v for k, v in body.items() if not (path == '/api/chat/update' and k == 'archived') and k != 'attachment_ids'}
+        if path == '/api/run/input':
+            if 'send_now' in body and type(body['send_now']) is not bool:
+                raise RemoteError(400, 'send_now 必须是开关值。')
+            if 'input_id' in body and (body.get('send_now') is not True or not isinstance(body['input_id'], str)
+                                       or not re.fullmatch(r'[0-9a-f]{32}', body['input_id'])
+                                       or body.get('text') or body.get('attachment_ids')):
+                raise RemoteError(400, '请指定要立即发送的排队补充。')
+        if path == '/api/team/selection':
+            if not body.get('chat_id') or 'selection' not in body:
+                raise RemoteError(400, '请选择聊天和模型配置。')
+            if body['selection'] is not None:
+                check_team_choice(body['selection'])
+        if path == '/api/send' and 'team_config' in body:
+            if body.get('mode') != 'team':
+                raise RemoteError(400, '请在项目组模式下选择项目组配置。')
+            # A chat-local configuration may only be reused by reference.
+            if body['team_config'] != {'mode': 'chat'}:
+                check_team_choice(body['team_config'])
+        string_fields = {k: v for k, v in body.items() if not (path == '/api/chat/update' and k == 'archived')
+                         and k not in ('attachment_ids', 'selection', 'team_config', 'send_now')}
         if any(not isinstance(v, str) for v in string_fields.values()):
             raise RemoteError(400, '请求字段必须为文本。')
         if path == '/api/chat/update':
@@ -313,7 +365,7 @@ class Gateway:
                 raise RemoteError(400, '归档状态无效。')
             if ('provider' in body) != ('model' in body):
                 raise RemoteError(400, '来源与模型需同时指定。')
-        if path == '/api/send' and body.get('mode', 'full') not in {'full', 'read', 'chat'}:
+        if path == '/api/send' and body.get('mode', 'full') not in ('full', 'read', 'chat', 'team'):
             raise RemoteError(400, '任务模式无效。')
         fingerprint = hashlib.sha256((path + '\n' + json.dumps(body, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
         with self.write_lock:
@@ -343,8 +395,6 @@ class Gateway:
                             waiting = event.get('call_id')
                         elif event.get('call_id') == waiting:
                             waiting = None
-                    elif event.get('type') == 'input' and event.get('kind') == 'answer':
-                        waiting = None
                 if body.get('call_id') != waiting:
                     raise RemoteError(409, '提问状态已变化，请同步后再回答。', 'question_changed')
             # Commit BEFORE forwarding. A process/power/network failure can never silently replay.
@@ -391,11 +441,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
         self.send_header('Connection', 'close')
         self.close_connection = True
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(content)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # Reloading the app can cancel a poll before even its headers reach the phone.
 
     def send_file(self, target, mime):
         # Range support lets audio/video seek; HTML/SVG run sandboxed (opaque origin, no access to the app's token).
@@ -484,9 +534,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise RemoteError(400, '上传参数无效。')
                 if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
                     raise RemoteError(400, '请求格式无效。')
-                length = int(self.headers.get('Content-Length', '-1'))
-                if not 0 < length <= 10 * 1024 * 1024:
-                    raise RemoteError(413, '附件不能为空，单个文件最多 10 MiB。')
+                content_length = self.headers.get('Content-Length', '').strip()
+                if not re.fullmatch(r'[0-9]+', content_length):
+                    raise RemoteError(400, '请求体长度格式无效。')
+                length = int(content_length)
                 if self.headers.get_content_type() != 'application/octet-stream':
                     raise RemoteError(415, '附件须使用二进制上传。')
                 raw = self.rfile.read(length)

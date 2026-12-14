@@ -59,6 +59,33 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual([s['text'] for s in self.segments()], ['已经检查到一半'])
         self.assertEqual(self.events[-1]['type'], 'error')
 
+    def test_complete_long_public_text_and_step_are_saved(self):
+        text = 'x' * 200001 + 'FINAL_PUBLIC_TEXT'
+        self.sink('delta', text=text[:100000])
+        self.sink('delta', text=text[100000:])
+        self.sink('tool', name='Read', status='running', call_id='long')
+        self.assertEqual(self.segments()[0]['text'], text)
+        self.sink.seq = 1024
+        self.sink('text', text='LATE_PUBLIC_NOTE', segment={'final': False, 'step': 1025})
+        self.assertEqual(self.segments()[-1]['step'], 1025)
+
+    def test_child_public_text_preserves_parent_draft_and_ownership(self):
+        self.sink('delta', text='父答复')
+        self.sink('text', text='子代理 A：已完成检查', segment={'final': False},
+                  agent_id='child-a', parent_call_id='spawn-a', agent_label='A')
+        self.assertEqual(self.sink.pending, '父答复')
+        self.assertEqual(self.events[-1]['agent_id'], 'child-a')
+        self.sink('tool', name='Read', status='running', call_id='parent-read')
+        self.assertEqual([s['text'] for s in self.segments()], ['子代理 A：已完成检查', '父答复'])
+
+    def test_running_tool_updates_do_not_split_a_parent_draft(self):
+        self.sink('tool', name='commandExecution', status='running', call_id='shell')
+        self.sink('delta', text='主模型正在形成答复')
+        self.sink('tool', name='commandExecution', status='running', call_id='shell',
+                  result={'output': '后台命令的新输出'})
+        self.sink('result', text='主模型正在形成答复')
+        self.assertEqual(self.segments(), [])
+
     def test_save_failure_is_visible_and_does_not_replay(self):
         self.sink.store = Mock()
         self.sink.store.save_process_segment.side_effect = OSError('fixture')

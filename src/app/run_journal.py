@@ -22,7 +22,6 @@ import re
 import subprocess
 
 RUN_ID = re.compile(r'[A-Za-z0-9_-]{1,80}')  # backend run ids are 32 hex digits; tests use readable ones
-MAX_LINE = 12 * 1024 * 1024
 # Request fields that are large or only meaningful to the process that launched the worker.
 # The rest (ids, provider/model, mode, workspace, budgets, delegation settings) is what the
 # backend needs to keep handling the worker's events after a restart.
@@ -86,7 +85,8 @@ def restore_inputs(inbox, journal, saved=()):
         # Existing handover metadata includes attachments written by older workers' hosts.
         inputs[item['id']] = {**previous, **{key: item[key] for key in
             ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments') if key in item},
-            'consumed': previous.get('consumed') is True}
+            'consumed': previous.get('consumed') is True,
+            'state': previous.get('state', 'received')}
     for control in controls:
         if control.get('send_now') is True and control.get('input_id') in inputs:
             inputs[control['input_id']].update(send_now=True, delivery='immediate')
@@ -100,10 +100,16 @@ def restore_inputs(inbox, journal, saved=()):
                     event = json.loads(raw)
                 except (ValueError, UnicodeError):
                     continue
+                if isinstance(event, dict) and event.get('type') == 'input_delivery':
+                    for identity in event.get('ids') or ():
+                        if isinstance(identity, str) and identity in inputs and not inputs[identity]['consumed']:
+                            inputs[identity].update(state=event.get('state') if event.get('state') in ('request_pending', 'delivered') else 'delivered',
+                                                    request_seq=event.get('request_seq'))
                 if isinstance(event, dict) and event.get('type') == 'input_ack':
                     for identity in event.get('ids') or ():
                         if isinstance(identity, str) and identity in inputs:
                             inputs[identity]['consumed'] = True
+                            inputs[identity]['state'] = 'acknowledged'
     return list(inputs.values())
 
 
@@ -312,28 +318,25 @@ class Tail:
         self.handle = open(path, 'rb')
         self.handle.seek(start)
         self.offset = start
-        self.buffer = b''
+        self.buffer = bytearray()
 
     def read(self, final=False):
-        """[(line_bytes, end_offset)] for the complete lines written since the last call."""
+        """Read a batch of complete lines and their end offsets; at final EOF also return the last fragment."""
         rows = []
-        while True:
-            chunk = self.handle.read(1 << 20)
-            if not chunk:
-                break
-            self.buffer += chunk
-            if len(chunk) < (1 << 20):
-                break
-        if b'\n' in self.buffer:
-            parts = self.buffer.split(b'\n')
-            self.buffer = parts.pop()
-            for part in parts:
-                self.offset += len(part) + 1
-                rows.append((part + b'\n', self.offset))
-        if len(self.buffer) > MAX_LINE:
-            raise ValueError('结果超过工作台限制。')
+        # The hint batches many small records. An individual line can be any size.
+        for line in self.handle.readlines(1 << 20):
+            if not line.endswith(b'\n'):
+                self.buffer.extend(line)
+                continue
+            if self.buffer:
+                self.buffer.extend(line)
+                line = bytes(self.buffer)
+                self.buffer.clear()
+            self.offset += len(line)
+            rows.append((line, self.offset))
         if final and self.buffer:
-            line, self.buffer = self.buffer, b''
+            line = bytes(self.buffer)
+            self.buffer.clear()
             self.offset += len(line)
             rows.append((line, self.offset))
         return rows

@@ -27,6 +27,8 @@ def out(body):
 
 
 def result(identity, body):
+    if scenario == 'large_init' and 'protocolVersion' in body:
+        body['_meta'] = {'padding': 'x' * (5 * 1024 * 1024)}
     out({'id': identity, 'result': body})
 
 
@@ -98,6 +100,19 @@ for line in sys.stdin:
             pending = identity
         elif scenario == 'long_turn':
             finished(identity, 'follow-up answer:' + text[-60:])
+        elif scenario == 'progress_and_plan':
+            event({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Public progress before reading.'}})
+            event({'sessionUpdate': 'plan', 'entries': [
+                {'content': 'Read the fixture', 'status': 'in_progress', 'priority': 'high'},
+                {'content': 'Summarize the result', 'status': 'pending', 'priority': 'medium'},
+            ]})
+            event({'sessionUpdate': 'tool_call', 'toolCallId': '1:read', 'name': 'Read', 'status': 'in_progress', 'rawInput': {'path': 'synthetic.txt'}})
+            event({'sessionUpdate': 'tool_call_update', 'toolCallId': '1:read', 'status': 'completed', 'rawOutput': 'synthetic evidence'})
+            event({'sessionUpdate': 'plan', 'entries': [
+                {'content': 'Read the fixture', 'status': 'completed', 'priority': 'high'},
+                {'content': 'Summarize the result', 'status': 'completed', 'priority': 'medium'},
+            ]})
+            finished(identity, 'Only the final answer.')
         elif scenario in ('permission', 'permission_always', 'question', 'plan_review'):
             pending = identity
             if scenario == 'question':

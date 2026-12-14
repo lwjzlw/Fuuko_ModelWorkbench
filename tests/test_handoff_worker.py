@@ -189,8 +189,18 @@ class HandoffWorkerTests(unittest.TestCase):
         call.assert_not_called()
 
     def test_oversized_input_and_output_fail_boundedly(self):
+        # A source that configures a legacy character budget keeps the character bound.
+        self.configure('chat_completions', context_chars=20000)
         request = self.request()
         request['model_input'] = 'x' * 120001
+        with patch.object(transport, '_request') as call:
+            result = worker.run(request)
+        self.assertFalse(result['ok'])
+        call.assert_not_called()
+        # Unregistered window: the long-context assumption bounds tokens (2026-12-06).
+        self.configure('chat_completions')
+        request = self.request()
+        request['model_input'] = '中文' * 60000  # about 150K estimated tokens, over the assumed 128K
         with patch.object(transport, '_request') as call:
             result = worker.run(request)
         self.assertFalse(result['ok'])

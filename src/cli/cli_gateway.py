@@ -8,6 +8,7 @@ headers change. Nothing is logged, and the upstream host is fixed per gateway.
 """
 from __future__ import annotations
 
+import gzip
 import hmac
 import json
 import secrets
@@ -15,6 +16,10 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    from compression import zstd as _zstd
+except ImportError:
+    _zstd = None
 
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM_TIMEOUT = 900
@@ -34,6 +39,45 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _error_body(kind, message):
     return json.dumps({'type': 'error', 'error': {'type': kind, 'message': message}},
                       ensure_ascii=False).encode('utf-8')
+
+
+def _inject_service_tier(path, body, headers, resolver):
+    """Inject source-configured service_tier into OpenAI JSON requests when configured."""
+    if resolver is None or not body or path.split('?', 1)[0] not in ('/v1/responses', '/v1/chat/completions'):
+        return body, headers
+    encoding = ''
+    for name, value in headers.items():
+        if name.lower() == 'content-encoding':
+            encoding = value.strip().lower()
+            break
+    if encoding in ('', 'identity'):
+        raw = body
+    elif encoding == 'gzip':
+        try:
+            raw = gzip.decompress(body)
+        except (OSError, EOFError, ValueError):
+            return body, headers
+    elif encoding == 'zstd' and _zstd is not None:
+        try:
+            raw = _zstd.decompress(body)
+        except (OSError, ValueError):
+            return body, headers
+    else:
+        return body, headers
+    try:
+        payload = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError, RecursionError):
+        return body, headers
+    if not isinstance(payload, dict):
+        return body, headers
+    model = payload.get('model') if isinstance(payload.get('model'), str) else ''
+    tier = resolver(model) if callable(resolver) else resolver
+    if not isinstance(tier, str) or not tier:
+        return body, headers
+    payload['service_tier'] = tier
+    updated = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    cleaned_headers = {name: value for name, value in headers.items() if name.lower() != 'content-encoding'}
+    return updated, cleaned_headers
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -94,6 +138,8 @@ class _Handler(BaseHTTPRequestHandler):
             headers['x-api-key'] = self.server.key
         if mode == 'custom':
             headers[self.server.auth['header']] = self.server.auth.get('prefix', '') + self.server.key
+        if self.command == 'POST' and self.server.service_tier is not None:
+            body, headers = _inject_service_tier(self.path, body, headers, self.server.service_tier)
         request = urllib.request.Request(self.server.upstream + self.path, data=body if self.command != 'GET' else None,
                                          headers=headers, method=self.command)
         try:
@@ -185,13 +231,14 @@ class _Server(ThreadingHTTPServer):
 class Gateway:
     """Context manager exposing ``url`` and ``token`` for one CLI run."""
 
-    def __init__(self, base_url, key, *, opener=None, auth=None, headers=None, user_agent=None, dsh_search=None, dsh_fetch=None):
+    def __init__(self, base_url, key, *, opener=None, auth=None, headers=None, user_agent=None, dsh_search=None, dsh_fetch=None, service_tier=None):
         upstream = str(base_url).rstrip('/')
         self._server = _Server(('127.0.0.1', 0), _Handler)
         self._server.upstream = upstream[:-3] if upstream.endswith('/v1') else upstream
         self._server.key = key
         self._server.dsh_search = dsh_search
         self._server.dsh_fetch = dsh_fetch
+        self._server.service_tier = service_tier
         self._server.auth = dict(auth or {'mode': 'bearer'})
         self._server.extra_headers = dict(headers or {})
         # Preserve the genuine CLI's identity unless the source explicitly overrides it.

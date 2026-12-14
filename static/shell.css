@@ -78,3 +78,341 @@ body.resizing .sidebar,body.resizing .main-shell{transition:none!important}
 .sidebar-views button{border:0;background:none;font:inherit;font-size:12px;line-height:1;padding:5px 10px;border-radius:6px;cursor:pointer;color:color-mix(in srgb,var(--fg) 60%,var(--bg))}
 .sidebar-views button.active{background:var(--bg);color:var(--fg);font-weight:600;box-shadow:0 1px 3px #0000001a}
 .sidebar,#chatList,.chat-list{overflow-x:hidden}
+
+/* ---- Conversation, activity and referenced resources. */
+.message { margin-bottom:32px }
+.message.assistant { min-width:0 }
+.message-header { opacity:.78 }
+.message.user .message-header { display:none }
+.message.user>.message-content {
+  width:fit-content;
+  max-width:85%;
+  margin-left:auto;
+  padding:12px 18px;
+  border:0;
+  border-radius:20px 20px 5px 20px;
+  background:color-mix(in srgb,var(--fg) 5%,var(--bg));
+}
+.message.user>.message-content>:first-child { margin-top:0 }
+.message.user>.message-content>:last-child { margin-bottom:0 }
+.message-work {
+  --work-color:var(--text-2);
+  margin:0 0 10px 32px;
+  min-width:0;
+  font-size:13px;
+  line-height:1.7;
+  color:var(--text-2);
+}
+.message-work[hidden] { display:none }
+.message-work[data-state="running"] { --work-color:color-mix(in srgb,var(--run) 76%,var(--fg)) }
+.message-work[data-state="waiting"] { --work-color:color-mix(in srgb,var(--wait) 78%,var(--fg)) }
+.message-work[data-state="error"] { --work-color:color-mix(in srgb,#ce584c 80%,var(--fg)) }
+.message-work-summary {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:2px 7px;
+  min-width:0;
+  width:fit-content;
+  max-width:100%;
+  padding:5px 0;
+  list-style:none;
+  cursor:pointer;
+  border-radius:4px;
+}
+.message-work-summary::-webkit-details-marker { display:none }
+.message-work-summary::after {
+  content:'›';
+  order:3;
+  font-size:17px;
+  line-height:1;
+  color:var(--text-3);
+  transition:transform .16s ease;
+}
+.message-work[open]>.message-work-summary::after { transform:rotate(90deg) }
+/* State marks are drawn, not glyphs: a ring while running, a steady dot while waiting, a square once stopped. */
+.message-work-icon { order:0;flex:0 0 16px;display:inline-grid;place-items:center;height:14px;font-size:12px;line-height:1;color:var(--work-color) }
+.message-work[data-state="complete"] .message-work-icon { color:var(--text-3) }
+.message-work[data-state="running"] .message-work-icon::before {
+  content:'';width:8px;height:8px;border-radius:50%;
+  border:1.6px solid color-mix(in srgb,var(--run) 22%,var(--bg));border-top-color:var(--run);
+  animation:message-work-spin .9s linear infinite;
+}
+.message-work[data-state="waiting"] .message-work-icon::before {
+  content:'';width:7px;height:7px;border-radius:50%;background:var(--wait);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--wait) 22%,var(--bg));
+}
+.message-work[data-state="cancelled"] .message-work-icon::before { content:'';width:7px;height:7px;border-radius:1.5px;background:var(--text-3) }
+.message-work-heading { order:1;flex:0 1 auto;min-width:0;color:var(--work-color);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.message-work[data-state="complete"] .message-work-heading,.message-work[data-state="cancelled"] .message-work-heading { font-weight:400 }
+.message-work-count { order:2;color:var(--text-3);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums }
+.message-work-count:empty { display:none }
+.message-work-latest {
+  order:4;
+  flex:1 0 100%;
+  box-sizing:border-box;
+  min-width:0;
+  max-width:703px;
+  padding-left:23px;
+  display:-webkit-box;
+  overflow:hidden;
+  -webkit-line-clamp:2;
+  -webkit-box-orient:vertical;
+  overflow-wrap:anywhere;
+  padding-top:3px;
+  color:var(--text-2);
+}
+.message-work-latest:empty,.message-work[open] .message-work-latest { display:none }
+.message-work-body {
+  min-width:0;
+  margin:10px 0 14px 6px;
+  padding:0 0 1px 17px;
+  border-left:1px solid color-mix(in srgb,var(--fg) 12%,var(--bg));
+}
+.message-work-body>.process-details,.message-work-body>.tool-details,
+.message-work-body>.message-meta,.message-work-body>.progress-notes {
+  min-width:0;
+  max-width:100%;
+  margin:0 0 12px;
+  padding:0;
+  border:0;
+  background:none;
+  border-radius:0;
+}
+.message-work-body>:last-child { margin-bottom:0 }
+.message-work-body>.process-details>summary,.message-work-body>.tool-details>summary { display:none }
+.message-work-body [hidden] { display:none!important }
+.message-work-body .process-log { padding:0;max-height:none }
+.message-work-body .process-segment { padding:0;border:0;margin:0 0 12px }
+.message-work-body .process-text { font-size:13px;line-height:1.8;color:var(--text-2) }
+.message-work-body .process-text>:first-child { margin-top:0 }
+.message-work-body .process-text>:last-child { margin-bottom:0 }
+.message-work-body .process-actions { margin-top:3px }
+.process-copy { display:inline-flex;align-items:center;gap:4px }
+.process-copy svg { width:13px;height:13px }
+/* The per-segment copy button floats instead of reserving an empty line under every paragraph. */
+@media(hover:hover) {
+  .message-work-body .process-segment { position:relative }
+  .message-work-body .process-actions { position:absolute;top:-3px;right:0;margin:0 }
+  .message-work-body .process-copy { padding:2px 6px;border-radius:5px;background:var(--bg);box-shadow:0 1px 4px #0000001f }
+}
+/* The CLI's own reasoning summary: a quiet folded row ("思考了 N 秒"), opened on demand. */
+.process-thought>summary {
+  display:inline-flex;align-items:center;gap:6px;padding:1px 0;list-style:none;cursor:pointer;
+  font-size:12.5px;color:var(--text-3);border-radius:4px;
+}
+.process-thought>summary::-webkit-details-marker { display:none }
+.process-thought>summary::after { content:'›';font-size:15px;line-height:1;transition:transform .16s ease }
+.process-thought[open]>summary::after { transform:rotate(90deg) }
+.process-thought>summary:hover { color:var(--text-2) }
+.process-thought>summary:focus-visible { outline:2px solid color-mix(in srgb,var(--accent) 65%,var(--bg));outline-offset:2px }
+.process-thought-silent>.process-thought-summary { font-size:12.5px;color:var(--text-3) }  /* text withheld by the CLI: duration only */
+.message-work-body .process-thought { margin:0 0 10px }
+.message-work-body .process-thought-silent { margin-bottom:4px }
+.message-work-body .process-thought>.process-text {
+  margin:4px 0 2px 1px;padding-left:12px;border-left:2px solid color-mix(in srgb,var(--fg) 10%,var(--bg));
+  font-size:12.5px;line-height:1.75;color:var(--text-3);
+}
+@media(prefers-reduced-motion:reduce) { .process-thought>summary::after { transition:none } }
+/* Finished steps need no label; running, waiting, failed and stopped steps keep theirs. */
+.message-work-body .tool-status.complete { display:none }
+.message-work-body .progress-note { padding:4px 0;margin:0 0 8px;border:0;background:none }
+.message-work-body>.message-meta { padding-top:10px;border-top:1px solid color-mix(in srgb,var(--fg) 8%,var(--bg));gap:2px 14px }
+.message-work-body .tool-log { padding:0;max-height:min(60dvh,640px);scrollbar-width:thin }
+.message-work-body .tool-entry { border:0;margin:0 0 2px }
+.message-work-body .tool-entry>summary { align-items:center;flex-wrap:wrap;padding:7px 0;gap:5px 8px }
+.message-work-body .tool-entry>summary strong { font-size:12px;font-weight:500;flex-shrink:0 }
+.message-work-body .tool-seq { display:none }
+.message-work-body .tool-preview { flex:1 1 120px;min-width:0;font-size:12px;color:var(--text-2) }
+.message-work-body .tool-preview:empty { display:none }
+.message-work-body .tool-entry-body { min-width:0;padding:3px 0 10px 17px }
+.message-work-body .tool-readable-value.output { font-size:12px;line-height:1.65 }
+.tool-resource-list { display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-width:0;flex:1 1 180px }
+.tool-resource { display:inline-flex;align-items:center;min-width:0;max-width:100%;font-size:12px }
+.tool-resource>a { color:var(--fg);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100% }
+.tool-resource-more { color:var(--text-3);font-size:12px }
+.tool-resource .resource-image { flex-direction:row;padding:0;gap:6px;width:auto }
+.tool-resource .resource-image img { width:32px;height:24px;border-radius:3px;object-fit:cover }
+.tool-live-count { color:var(--run);font-size:12px }
+.tool-live-count:empty { display:none }
+.tool-status { font-size:12px;color:var(--text-3) }
+.tool-entry[data-status="running"]>summary .tool-status { color:var(--run) }
+.tool-entry[data-status="waiting"]>summary .tool-status { color:var(--wait) }
+
+/* Referenced objects stay directly reachable while the detailed log is folded. */
+.message-resources { margin:6px 0 16px 32px;min-width:0 }
+.message-work[open]~.message-resources { display:none }
+.message-resource-row { display:flex;align-items:baseline;gap:12px;margin:5px 0;min-width:0 }
+.message-resource-label { flex:0 0 2.5em;font-size:12px;line-height:2;color:var(--text-3) }
+.message-resource-items { display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px;min-width:0;flex:1 }
+.file-reference { position:relative;display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:0 1px;border:0;border-radius:4px;background:none;vertical-align:baseline;line-height:1.8 }
+.file-reference>.inline-icon { color:var(--text-3);flex-shrink:0 }
+.file-reference-name { font:inherit;font-size:13px;color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0;border:0;background:none;text-align:left;cursor:pointer }
+.file-reference-name:hover,.resource-link:hover { text-decoration:underline;text-underline-offset:3px }
+.file-reference>button:not(.file-reference-name) { flex-shrink:0;width:22px;height:24px;padding:2px;border:0;border-radius:4px;background:none;color:var(--text-3) }
+.file-reference>button:not(.file-reference-name):hover { color:var(--fg);background:var(--hover) }
+.message-resource-items>.file-reference { max-width:min(100%,360px) }
+.resource-link { font-size:13px;color:var(--fg);max-width:100%;overflow-wrap:anywhere;text-decoration:none;border-bottom:1px solid color-mix(in srgb,var(--fg) 20%,var(--bg)) }
+.resource-image { display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:0;border:0;background:none;color:var(--text-2);text-align:left;font:inherit;font-size:12px;cursor:pointer;border-radius:4px }
+.resource-image>.inline-icon { width:15px;height:15px;flex-shrink:0;color:var(--text-3) }
+.resource-image>span:last-child { max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.resource-image:hover>span:last-child { text-decoration:underline;text-underline-offset:3px }
+.resource-more { padding:3px 0;border:0;background:none;color:var(--text-3);font:inherit;font-size:12px;cursor:pointer }
+.message-work-summary:focus-visible,.file-reference button:focus-visible,.resource-image:focus-visible,.resource-link:focus-visible,.reference-candidate:focus-visible {
+  outline:2px solid color-mix(in srgb,var(--accent) 65%,var(--bg));outline-offset:3px;
+}
+@media(hover:hover) {
+  .file-reference>button:not(.file-reference-name) { position:absolute;bottom:100%;left:0;opacity:0;pointer-events:none;background:var(--bg);box-shadow:0 1px 5px #0002;transition:opacity .15s;z-index:2 }
+  .file-reference>button:nth-of-type(3) { left:24px }
+  .file-reference:hover>button,.file-reference:focus-within>button { opacity:1;pointer-events:auto }
+}
+
+/* A single image viewer and a path chooser use the existing modal surface. */
+.resource-preview { width:min(1080px,94vw);max-height:94dvh;padding:18px 22px }
+.resource-preview-body { min-height:140px;display:grid;place-items:center;overflow:auto;max-height:72dvh }
+.resource-preview-body>img { display:block;max-width:100%;max-height:70dvh;object-fit:contain;border-radius:4px }
+.resource-preview-path { color:var(--text-3);font-size:12px;overflow-wrap:anywhere;margin:12px 0 4px }
+.resource-preview-actions { display:flex;flex-wrap:wrap;gap:16px;margin-top:10px }
+.resource-preview-actions button { display:inline-flex;align-items:center;gap:5px;border:0;background:none;padding:3px 0;color:var(--text-2);font-size:13px;cursor:pointer }
+.resource-load-error { color:color-mix(in srgb,#ce584c 80%,var(--fg)) }
+.reference-picker { width:min(680px,94vw) }
+.reference-candidates { display:grid;gap:4px;max-height:60dvh;overflow:auto }
+.reference-candidate { display:flex;align-items:center;gap:10px;width:100%;padding:12px 8px;border:0;background:none;color:var(--fg);font:inherit;font-size:13px;text-align:left;cursor:pointer;border-radius:6px }
+.reference-candidate>span:last-child { overflow-wrap:anywhere;min-width:0 }
+.reference-candidate:hover { background:var(--hover) }
+.reference-path-form { display:flex;align-items:center;gap:8px;margin-top:14px }
+.reference-path-form>input { min-width:0;flex:1 }
+.reference-picker-actions { display:flex;flex-wrap:wrap;gap:18px;margin-top:12px }
+.reference-picker-actions>button { display:flex;align-items:center;gap:5px;border:0;background:none;color:var(--text-2);font-size:13px;padding:4px 0;cursor:pointer }
+
+/* Message prose (size, measure, headings, code, tables) lives in the reading layer at the end of this file. */
+.message.assistant>.message-content:empty { display:none }
+.message.assistant>.message-actions { margin-top:12px }
+.message.assistant>.message-status {
+  display:flex;align-items:center;gap:7px;width:fit-content;margin:14px 0 0 32px;
+  font-size:12.5px;line-height:1.5;color:color-mix(in srgb,#ce584c 82%,var(--fg));
+}
+.message.assistant>.message-status::before {
+  content:'!';display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;flex-shrink:0;
+  font-size:11px;font-weight:700;color:var(--bg);background:color-mix(in srgb,#ce584c 82%,var(--fg));
+}
+.message.assistant>.message-status.cancelled { color:var(--text-2) }
+.message.assistant>.message-status.cancelled::before { content:'';width:8px;height:8px;margin:0 3px;border-radius:2px;background:var(--text-3) }
+.message.assistant>.message-status+.message-actions { margin-top:6px }
+.messages-wrap:has(.message-work[data-state="running"],.message-work[data-state="waiting"])~.composer-area #runStatus { display:none }
+/* The waiting question follows the activity, aligned with the answer column; it sticks to either edge while a long log scrolls. */
+.message.assistant>.ask-card { bottom:8px;margin-left:32px }
+
+@keyframes message-work-spin { to { transform:rotate(360deg) } }
+@media(max-width:760px) {
+  .message { margin-bottom:26px }
+  .message.user>.message-content { max-width:92%;padding:11px 15px }
+  .message-work,.message-resources,.message.assistant>.message-status,.message.assistant>.ask-card { margin-left:0 }
+  .message-work-body { padding-left:12px }
+  .message-resource-row { gap:8px }
+  .message-resource-items { gap:5px 10px }
+  .message-work-body .tool-entry>summary { gap:5px 6px }
+  .message-work-body .tool-entry-body { padding-left:11px }
+  .message-work-body .tool-status { margin-left:auto;font-size:12px }
+  .resource-preview { padding:14px }
+}
+@media(prefers-reduced-motion:reduce) {
+  .message-work[data-state="running"] .message-work-icon::before { animation:none;border-color:var(--run) }
+  .message-work-summary::after { transition:none }
+}
+
+/* ======================================================================================
+   Reading layer (2026-12-11): the one place that sets message prose typography.
+   Sizes are em-based on --read-size, so the 阅读字号 setting scales everything together.
+   Colours are mixed from --fg/--bg like the rest of the UI, so custom backgrounds keep working.
+   ====================================================================================== */
+:root {
+  --read-size:16px;
+  --read-line:1.8;
+  --read-measure:calc(var(--read-size) * 44);   /* ≈44 CJK characters per line, in body-size units even for headings */
+  --read-font:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --read-mono:"Cascadia Mono","Cascadia Code",Consolas,"Microsoft YaHei UI",monospace;
+  --prose-ink:color-mix(in srgb,var(--fg) 88%,var(--bg));
+  --prose-strong:color-mix(in srgb,var(--fg) 95%,var(--bg));
+  --prose-soft:color-mix(in srgb,var(--fg) 70%,var(--bg));
+  --code-ink:color-mix(in srgb,var(--fg) 82%,var(--bg));
+  --code-bg:color-mix(in srgb,var(--fg) 5%,var(--bg));
+  --prose-rule:color-mix(in srgb,var(--fg) 11%,var(--bg));
+}
+:root[data-dark="true"] {
+  --prose-ink:color-mix(in srgb,var(--fg) 84%,var(--bg));
+  --prose-strong:color-mix(in srgb,var(--fg) 92%,var(--bg));
+  --code-bg:color-mix(in srgb,var(--fg) 8%,var(--bg));
+}
+:root[data-read-size="compact"] { --read-size:15px }
+:root[data-read-size="large"] { --read-size:17px }
+:root[data-read-font="noto"] { --read-font:"Segoe UI Variable Text","Segoe UI","Noto Sans SC","Microsoft YaHei UI",sans-serif }
+:root[data-read-font="serif"] { --read-font:Georgia,"Noto Serif SC","Source Han Serif SC","SimSun",serif }
+
+.message.assistant>.message-content {
+  font-family:var(--read-font);font-size:var(--read-size);line-height:var(--read-line);
+  color:var(--prose-ink);letter-spacing:normal;
+}
+.message.user>.message-content { font-family:var(--read-font);font-size:calc(var(--read-size) - 1px);line-height:1.7 }
+/* Paragraphs and list items inherit the body size (an older 14px rule used to win here). */
+.message.assistant>.message-content :is(p,li,blockquote,dd,dt),
+.message.user>.message-content :is(p,li) { font-size:inherit;line-height:inherit }
+/* Text flow keeps a comfortable measure; code, tables, figures may use the full column. */
+.message.assistant>.message-content>:is(p,ul,ol,dl,blockquote,h2,h3,h4,h5,h6,hr,.md-alert) { max-width:var(--read-measure) }
+.message.assistant>.message-content>:first-child { margin-top:0 }
+.message.assistant>.message-content>:last-child { margin-bottom:0 }
+.message.assistant>.message-content p { margin:0 0 .875em }
+.message.assistant>.message-content :is(ul,ol) { margin:.75em 0;padding-left:1.5em }
+.message.assistant>.message-content li { margin:.375em 0;padding-left:.15em }
+.message.assistant>.message-content li>:is(ul,ol) { margin:.25em 0 }
+.message.assistant>.message-content li>p { margin:0 0 .4em }
+.message.assistant>.message-content strong { color:var(--prose-strong);font-weight:600 }
+.message.assistant>.message-content a { color:var(--accent);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 35%,transparent);text-underline-offset:3px }
+/* Headings: Markdown # / ## / ### / #### render as h2 / h3 / h4 / h5. */
+.message.assistant>.message-content :is(h2,h3,h4,h5) { color:var(--prose-strong);font-weight:600;line-height:1.45;letter-spacing:normal }
+.message.assistant>.message-content h2 { font-size:1.375em;margin:1.45em 0 .55em }
+.message.assistant>.message-content h3 { font-size:1.1875em;margin:1.4em 0 .5em }
+.message.assistant>.message-content h4 { font-size:1.0625em;margin:1.3em 0 .45em }
+.message.assistant>.message-content h5 { font-size:1em;margin:1.15em 0 .4em;color:var(--prose-ink) }
+.message.assistant>.message-content blockquote {
+  margin:1em 0;padding:.1em 0 .1em 1em;border-left:3px solid color-mix(in srgb,var(--fg) 20%,var(--bg));color:var(--prose-soft);
+}
+.message.assistant>.message-content blockquote>:last-child { margin-bottom:0 }
+.message.assistant>.message-content hr { margin:1.6em 0;border:0;border-top:1px solid var(--prose-rule) }
+/* Code reads as text, not as faded decoration. */
+.message.assistant>.message-content :not(pre)>code,
+.message.user>.message-content :not(pre)>code {
+  font-family:var(--read-mono);font-size:.875em;color:var(--code-ink);background:var(--code-bg);
+  padding:.12em .38em;border-radius:4px;border:1px solid color-mix(in srgb,var(--fg) 7%,var(--bg));
+}
+.message.assistant>.message-content .code-block { min-width:0;max-width:100%;margin:1em 0 1.15em;background:var(--code-bg);border-color:var(--prose-rule) }
+.message.assistant>.message-content .code-header { font-size:12px;padding:7px 13px;color:var(--text-2) }
+.message.assistant>.message-content .code-block pre { max-width:100%;font-size:.875em;line-height:1.65;padding:12px 16px;scrollbar-width:thin }
+.message.assistant>.message-content .code-block code { font-family:var(--read-mono);font-size:inherit;color:var(--code-ink);background:none;border:0;padding:0 }
+/* Tables: same size family as prose, numbers aligned, quieter grid. */
+.message.assistant>.message-content .md-table { min-width:0;max-width:100%;margin:1em 0 1.15em;border-color:var(--prose-rule) }
+.message.assistant>.message-content .md-table table { font-size:.875em;line-height:1.65;font-variant-numeric:tabular-nums }
+.message.assistant>.message-content .md-table :is(th,td) { padding:8px 12px;border-right:0 }
+.message.assistant>.message-content .md-table thead th { color:var(--prose-strong) }
+/* Reply actions: readable without hover-only opacity. */
+.message-actions { opacity:1 }
+.message-actions button { font-size:12px;color:var(--text-3) }
+.message-actions button:hover { color:var(--fg) }
+@media(max-width:760px) {
+  :root { --read-size:15.5px }
+  :root[data-read-size="compact"] { --read-size:14.5px }
+  :root[data-read-size="large"] { --read-size:16.5px }
+}
+/* 界面配色 → 阅读：字号与字体的分段选择。 */
+.read-settings .field-label { margin-top:12px }
+.read-options { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:6px }
+.read-options>button {
+  display:flex;flex-direction:column;align-items:flex-start;gap:1px;min-width:0;padding:7px 10px;
+  border:1px solid color-mix(in srgb,var(--fg) 12%,var(--bg));border-radius:8px;background:var(--bg);
+  color:var(--fg);font:inherit;font-size:13px;text-align:left;cursor:pointer;
+}
+.read-options>button>small { font-size:11.5px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100% }
+.read-options>button:hover { background:var(--hover) }
+.read-options>button[aria-checked="true"] { border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);font-weight:600 }
+.read-options>button:focus-visible { outline:2px solid color-mix(in srgb,var(--accent) 65%,var(--bg));outline-offset:2px }
+.read-hint { margin:8px 0 0 }

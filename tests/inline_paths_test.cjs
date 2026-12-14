@@ -29,8 +29,19 @@ assert.deepStrictEqual(refs('文件在 D:\\Data\\Config\\x.json，已保存。')
 assert.deepStrictEqual(refs('路径 D:/Tools/x.py:12.'), ['D:/Tools/x.py:12']);
 assert.deepStrictEqual(refs('[说明](README.md) 与 [网页](https://example.com)'), ['README.md']);
 assert.deepStrictEqual(refs('[链接](file:///D:/Tools/a%20b.md)'), ['file:///D:/Tools/a%20b.md']);
+assert.deepStrictEqual(refs('[报告 PDF](/D:/Projects/Demo/report/main.pdf)'), ['/D:/Projects/Demo/report/main.pdf']);
+assert.deepStrictEqual(refs('[源稿](</D:/Projects/组会 (12月)/main.tex:12>)'), ['/D:/Projects/组会 (12月)/main.tex:12']);
+assert.deepStrictEqual(refs('[说明](/c:/Work/a%20b/README.md#L4)'), ['/c:/Work/a%20b/README.md#L4']);
+assert.deepStrictEqual(refs('[项目根目录](/docs/report.pdf) 与 [网络路径](//server/share/report.pdf)'), ['/docs/report.pdf', '//server/share/report.pdf']);
+assert.strictEqual(helpers.isLocalPath('/D:/Projects/report.pdf'), true);
+assert.strictEqual(helpers.isLocalPath('//D:/Projects/report.pdf'), false);
+assert.strictEqual(helpers.isLocalPath('/docs/report.pdf'), false);
 assert.deepStrictEqual(refs('[报告](<D:\\a (1)\\b.md>)'), ['D:\\a (1)\\b.md']);
 // Bare web URLs become links, never a fake "s:/" drive path.
+assert.deepStrictEqual(refs('[报告](D:/files/report (1).pdf) 后续'), ['D:/files/report (1).pdf']);
+assert.deepStrictEqual(refs('![图](images/chart (1).png)'), ['images/chart (1).png']);
+assert.deepStrictEqual(refs('查看 `config/settings.custom`、`data/output`、`Dockerfile`'), ['config/settings.custom', 'data/output', 'Dockerfile']);
+assert.deepStrictEqual(refs('文件在 \\\\server\\share\\report.txt'), ['\\\\server\\share\\report.txt']);
 function links(text) {
   const box = helpers.el('p');
   helpers.inlineText(box, text);

@@ -8,15 +8,19 @@ const evidence={checks:[],errors:[],httpErrors:[],passed:false};
 const models=ids=>ids.map(id=>({id,capabilities:['text','tools']}));
 (async()=>{
   fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[
-    {id:'ant',label:'合成 Anthropic',vendor:'Synthetic',base_url:'http://127.0.0.1:9',protocol:'anthropic',model:'claude-opus-fixture',auth:{mode:'none'},
-     options:{output_config:{effort:'medium'}},models:models(['claude-opus-fixture'])},
-    {id:'resp',label:'合成 Responses',vendor:'Synthetic',base_url:'http://127.0.0.1:9',protocol:'responses',model:'gpt-reason-fixture',auth:{mode:'none'},
-     models:models(['gpt-reason-fixture','gpt-4o-fixture'])}]}));
-  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'ant',default_model:'claude-opus-fixture'}));
+    {id:'ant',label:'合成 Anthropic',vendor:'Synthetic',base_url:'http://127.0.0.1:9',protocol:'anthropic',model:'claude-opus-5-5',auth:{mode:'none'},
+     options:{output_config:{effort:'medium'}},models:models(['claude-opus-5-5'])},
+    {id:'resp',label:'合成 Responses',vendor:'Synthetic',base_url:'http://127.0.0.1:9',protocol:'responses',model:'gpt-6.2-sol',auth:{mode:'none'},
+     models:models(['gpt-6.2-sol','gpt-4o-fixture'])}]}));
+  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'ant',default_model:'claude-opus-5-5'}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false,idle_seconds:90,daily_calls:12}));
-  fs.writeFileSync(path.join(data,'effort_catalog.json'),JSON.stringify({version:1,entries:{resp:{'gpt-reason-fixture':{
+  fs.writeFileSync(path.join(data,'effort_catalog.json'),JSON.stringify({version:1,entries:{resp:{'gpt-6.2-sol':{
     none:{ok:true},low:{ok:true},high:{ok:true},xhigh:{ok:true},medium:{ok:false,error:'HTTP 400 unsupported'}}}}}));
-  server=cp.spawn(env.pythonExe(),['-B',path.join(app,'server.py'),'--data-dir',data,'--worker',path.join(__dirname,'effort_fake_worker.py'),'--idle-seconds','0'],
+  const nativeRows='gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)';
+  const fixture=path.join(data,'agy_catalog.py');
+  fs.writeFileSync(fixture,'print('+JSON.stringify(nativeRows)+')\n');
+  const setup="import sys,runpy; sys.path.insert(0,sys.argv[1]); import mw_paths,cli_agy; cli_agy.AGY_COMMAND=[sys.executable,sys.argv[2]]; sys.argv=sys.argv[3:]; runpy.run_path(sys.argv[0],run_name='__main__')";
+  server=cp.spawn(env.pythonExe(),['-B','-c',setup,app,fixture,path.join(app,'server.py'),'--data-dir',data,'--worker',path.join(__dirname,'effort_fake_worker.py'),'--idle-seconds','0'],
     {windowsHide:true,env:{...process.env,MODELWORKBENCH_AGY_CLI:'0'},stdio:['ignore','ignore','pipe']});let stderr='';server.stderr.on('data',d=>stderr+=d);
   for(let i=0;i<80;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await wait(200);}
   if(!session)throw Error('server not ready: '+stderr);url='http://127.0.0.1:'+session.port;
@@ -52,7 +56,7 @@ const models=ids=>ids.map(id=>({id,capabilities:['text','tools']}));
   evidence.checks.push('actual-use-verifies-used-level-keeps-others');
 
   // 3. Switch to the probed Responses model: verified levels marked, rejected 中 hidden, untested kept; stale 高 stays valid.
-  await page.evaluate(()=>changeModel('resp','gpt-reason-fixture'));
+  await page.evaluate(()=>changeModel('resp','gpt-6.2-sol'));
   await page.waitForFunction(()=>state.effortCap?.provider==='resp');
   assert.deepEqual(await optionTexts(),['推理 · 默认','推理 · 关闭','推理 · 最低 · 未实测','推理 · 低','推理 · 高','推理 · 超高',
     '推理 · 极限 · 未实测','推理 · Ultra · 未实测']);
@@ -74,12 +78,29 @@ const models=ids=>ids.map(id=>({id,capabilities:['text','tools']}));
   evidence.checks.push('no-reasoning-model-hides-and-resets');
 
   // 5. Server rejects a level the model does not offer (rejected 中).
-  const rejected=await page.evaluate(async id=>{try{await api('/api/send',{chat_id:id,provider:'resp',model:'gpt-reason-fixture',text:'x',mode:'chat',effort:'medium'});return '';}catch(e){return e.message;}},chatId);
+  const rejected=await page.evaluate(async id=>{try{await api('/api/send',{chat_id:id,provider:'resp',model:'gpt-6.2-sol',text:'x',mode:'chat',effort:'medium'});return '';}catch(e){return e.message;}},chatId);
   assert(rejected.includes('不支持推理强度'),rejected);
   evidence.checks.push('server-rejects-unoffered-level');
 
+  // The actual picker gets one row from the ACP/print-model catalog. The composer
+  // changes only the effort and the server passes that separate field to the worker.
+  await page.locator('#modelPickerTrigger').click();
+  await page.locator('#modelSourceFilter').selectOption('agy_cli');
+  const neon=page.locator('#modelCatalog .model-option').filter({has:page.getByText('Gemini 4 Neon',{exact:true})});
+  await neon.waitFor();
+  assert.equal(await page.locator('#modelCatalog .model-option').count(),1);
+  await neon.click();
+  await page.waitForFunction(()=>state.effortCap?.provider==='agy_cli'&&state.effortCap?.mode==='level');
+  await page.locator('#effortSelect').selectOption('medium');
+  await page.waitForFunction(()=>state.chat?.effort==='medium'&&state.model==='gemini-4-neon');
+  assert.equal(await page.locator('#selectedModelName').textContent(),'Gemini 4 Neon');
+  await page.locator('#promptInput').fill('读取推理档位');await page.locator('#sendMessage').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#messageList .message.assistant').length>=3&&!state.runs.size);
+  assert.deepEqual([sends.at(-1).model,sends.at(-1).effort],['gemini-4-neon','medium']);
+  evidence.checks.push('agy-one-row-switch-effort-send');
+
   const recorded=fs.readFileSync(path.join(data,'effort-requests.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(recorded.map(r=>r.effort),['high','xhigh']);
+  assert.deepEqual(recorded.map(r=>r.effort),['high','xhigh','medium']);
   await wait(300);assert.deepEqual(evidence.httpErrors,['/api/send 400']);assert.deepEqual(evidence.errors,[]);evidence.passed=true;
 })().catch(e=>{evidence.failure=String(e.stack||e);evidence.toast=globalThis.lastToast;process.exitCode=1;}).finally(async()=>{
   try{await browser?.close();}catch{}try{server?.kill();}catch{}

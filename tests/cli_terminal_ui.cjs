@@ -1,5 +1,5 @@
 // A registered synthetic CLI runs inside the real Windows PTY, HTTP server and embedded xterm.
-const {loadPlaywright, pythonExe} = require('./browser_env.cjs');
+const {loadPlaywright, pythonExe, menuClick} = require('./browser_env.cjs');
 const {chromium} = loadPlaywright();
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -36,7 +36,7 @@ async function main() {
     await page.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
     await page.goto(base + '/#token=' + token + '&chat=' + chat.id);
     await page.waitForFunction(id => state.chat?.id === id, chat.id);
-    await page.locator('#cliSettingsButton').click();
+    await menuClick(page,'#cliSettingsButton');
     await page.locator('#cliTerminalOpen').click();
     await page.waitForFunction(() => document.querySelector('#cliTerminalStatus').textContent.includes('运行中'));
     const frame = page.frameLocator('#cliTerminalFrame');

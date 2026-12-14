@@ -2,7 +2,7 @@
 
 Native sign-in is owned by Codex. API mode uses a source-isolated CODEX_HOME and
 a per-run loopback token, never the upstream key in CLI arguments or config files.
-Child tools and permission responses checked against codex-cli 0.171.0-alpha.13.
+Public message and progress shapes checked against codex-cli 0.174.0-alpha.17.
 """
 from __future__ import annotations
 from contextlib import nullcontext
@@ -26,6 +26,7 @@ PROTOCOL = 'cli_codex'
 LABEL = 'Codex CLI'
 SUPPORTS_INPUT = True
 SUPPORTS_IMAGES = True
+SEND_NOW_MODE = 'steer'
 CODEX_COMMAND = None
 _MODELS_LOCK = threading.Lock()
 _MODELS_CACHE = {'at': 0, 'models': []}
@@ -37,15 +38,15 @@ INFO_LABELS = {'version': '版本', 'help': 'CLI 帮助', 'mcp': 'MCP 服务', '
 OPTION_SCHEMA = [
     {'key': 'sandbox', 'type': 'select', 'default': 'workspace-write', 'label': '完全访问时的执行范围',
      'choices': [['workspace-write', '工作目录可写'], ['danger-full-access', '全部文件（不提供系统沙箱）']],
-     'hint': '沿用普通项目工作；需要扩大范围时仍由审批策略处理。不会申请管理员权限。'},
+     'hint': '要免逐次审批，可选“全部文件”，并将审批方式设为“范围内直接执行”。命令以当前系统用户身份运行。'},
     {'key': 'approval', 'type': 'select', 'default': 'on-request', 'label': '审批方式',
-     'choices': [['on-request', '需要时在工作台询问'], ['untrusted', '仅信任预先允许的命令'], ['never', '不询问，拒绝超出范围的操作']]},
+     'choices': [['on-request', '需要时在工作台询问'], ['untrusted', '仅信任预先允许的命令'], ['never', '范围内直接执行，越界拒绝（never）']]},
     {'key': 'effort', 'type': 'select', 'default': 'high', 'label': '思考强度',
      'choices': [[v, v or 'CLI 默认'] for v in ('', *EFFORTS)]},
     {'key': 'web_search', 'type': 'select', 'default': 'cached', 'label': '网页搜索',
      'choices': [['cached', '缓存搜索'], ['live', '实时搜索'], ['disabled', '关闭']]},
     {'key': 'network_access', 'type': 'bool', 'default': False, 'label': '工作目录沙箱允许联网',
-     'hint': '关闭时，命令需要网络可通过审批提出请求。搜索工具单独设置。'},
+     'hint': '仅作用于工作目录沙箱。选全部文件时命令可使用当前用户的网络。网页搜索单独设置。'},
     {'key': 'add_dirs', 'type': 'lines', 'default': [], 'label': '附加可写目录'},
     {'key': 'resume', 'type': 'bool', 'default': True, 'label': '同一对话续接 Codex 会话'},
     {'key': 'timeout', 'type': 'int', 'default': 0, 'min': 0, 'max': 86400, 'label': '整轮等待上限（秒，0 不限）'},
@@ -104,6 +105,9 @@ def _desktop_command():
 
 
 def available(): return find_codex() is not None
+
+def send_now_enabled(options=None):
+    return True  # A live Codex turn accepts turn/steer independently of the saved sandbox.
 def default_options(): return cli_agy.validate_options({}, OPTION_SCHEMA, 'Codex')
 def validate_options(values): return cli_agy.validate_options(values, OPTION_SCHEMA, 'Codex')
 def load_options(data_dir): return common.options(data_dir, 'codex', OPTION_SCHEMA)
@@ -230,7 +234,17 @@ def info(what, timeout=30, *, data_dir=None, item=None, workspace=None):
             process.close()
 
 
-def build_command(base, item, options, mode, gateway=None, *, interactive=False):
+def gateway_context_window(item, model):
+    """The window Codex should assume for a gateway model; 0 when MW does not know it.
+
+    Codex only knows its own model families. Through the MW gateway (relay GPT or a
+    non-OpenAI model such as grok) it needs model_context_window to compact in time.
+    """
+    import providers
+    return providers.context_window_for(item, model) if isinstance(model, str) and model else 0
+
+
+def build_command(base, item, options, mode, gateway=None, *, interactive=False, model=''):
     command = list(base)
     if not interactive:
         command += ['app-server', '--listen', 'stdio://']
@@ -246,6 +260,9 @@ def build_command(base, item, options, mode, gateway=None, *, interactive=False)
                        'model_providers.mw_gateway.wire_api': 'responses',
                        'model_providers.mw_gateway.requires_openai_auth': False,
                        'model_providers.mw_gateway.supports_websockets': False})
+        window = gateway_context_window(item, model)
+        if window:
+            config['model_context_window'] = window
     for key, value in config.items():
         command += ['-c', key + '=' + json.dumps(value, ensure_ascii=False)]
     return command
@@ -295,6 +312,13 @@ def user_input(request):
     return blocks
 
 
+class RPCError(RuntimeError):
+    def __init__(self, method, error):
+        self.code = error.get('code')
+        self.detail = cli_agy.redact(error.get('message', ''), 300)
+        super().__init__('Codex 控制请求失败：' + method + '；' + self.detail)
+
+
 class RPC:
     def __init__(self, process, notify, approval):
         self.process, self.notify, self.approval = process, notify, approval
@@ -327,7 +351,7 @@ class RPC:
             self.dispatch(self.process.receive())
         response = self.responses.pop(identity)
         if 'error' in response:
-            raise RuntimeError('Codex 控制请求失败：' + method + '；' + cli_agy.redact(response['error'].get('message', ''), 300))
+            raise RPCError(method, response['error'])
         return response.get('result', {})
 
 
@@ -339,11 +363,54 @@ class Turn:
         self.status = None
         self.final = []
         self.streamed = []
+        self.image_paths = []
         self.error = ''
         self.usage = {}
         self.command = ''
         self.thread_id = None
         self.children = {}
+        self.finished_turns = set()
+        self.output_deltas = {}
+        self.tool_items = {}
+        self.completed_tools = set()
+        self.thought = common.ThoughtTracker(emit)  # the reasoning summary Codex shows its own user
+        self.quiet_since = self.thought.clock()  # last visible output of the main thread
+
+    def tool_progress(self, thread, item_id, kind, origin, **updates):
+        identity = self.call_id(thread, item_id)
+        if identity in self.completed_tools:
+            return
+        item = {**self.tool_items.get(identity, {'id': item_id, 'type': kind}), **updates}
+        self.tool_items[identity] = item
+        args = {key: value for key, value in item.items() if key not in (
+            'aggregatedOutput', 'result', 'output', 'contentItems', 'results', 'error', 'failure',
+            'agentsStates', 'progressMessage')}
+        result = dict(item)
+        preview = self.output_deltas.get(identity, '')
+        if preview:
+            result['aggregatedOutput'] = cli_claude._clip(preview, cli_claude.TOOL_OUTPUT_LIMIT)
+        if item.get('progressMessage'):
+            result['text'] = item['progressMessage']
+        self.emit('tool', name='codex_' + kind, call_id=identity, arguments=args,
+                  status='running', result=result, **origin)
+
+    def plan_update(self, thread, turn_id, plan, explanation, origin):
+        todos = [{'content': step['step'], 'status': {'inProgress': 'in_progress'}.get(step['status'], step['status'])}
+                 for step in plan if isinstance(step, dict) and isinstance(step.get('step'), str)
+                 and step.get('status') in ('pending', 'inProgress', 'completed')]
+        self.emit('tool', name='cli_plan', call_id=self.call_id(thread, 'plan-' + str(turn_id or 'current')),
+                  arguments={'todos': todos, 'explanation': explanation if isinstance(explanation, str) else ''},
+                  status='complete', result={'ok': True}, **origin)
+
+    def answer(self):
+        text = '\n\n'.join(x for x in self.final if x.strip())
+        if text:
+            return text
+        text = ''.join(self.streamed)
+        paths = [path for path in self.image_paths if path not in text]
+        if paths:
+            text = '\n\n'.join(filter(None, (text.strip(), 'Codex 已生成图片。\n' + '\n'.join(paths))))
+        return text
 
     def bind_child(self, child, parent, call_id='', label=''):
         if parent != self.thread_id and parent not in self.children:
@@ -363,6 +430,8 @@ class Turn:
         thread = params.get('threadId')
         if thread and thread != self.thread_id and thread not in self.children:
             return {'error': {'code': -32000, 'message': '请求来自未绑定到当前任务的线程。'}}
+        if thread == self.thread_id and self.turn_id and params.get('turnId') not in (None, self.turn_id):
+            return {'error': {'code': -32000, 'message': '该请求不属于活动轮次。'}}
         origin = dict(self.children.get(thread, {}))
         if isinstance(params.get('itemId'), str):
             origin['related_call_id'] = self.call_id(thread, params['itemId'])
@@ -378,25 +447,35 @@ class Turn:
                     reason = cli_agy.redact(params.get('reason') or '', 300)
                     cwd = cli_agy.redact(params.get('cwd') or '', 350)
                     question = f'Codex 请求本轮附加权限。\n工作目录：{cwd}\n{detail}\n原因：{reason}'
-                    answer = self.host.ask(question, ['允许', '拒绝'], origin)
+                    answer = self.host.ask(question, ['允许', '拒绝'], origin, interaction_kind='permission')
                     if answer and answer.strip().lower() in cli_claude._YES:
                         granted = requested
             return {'result': {'permissions': granted, 'scope': 'turn'}}
         if method in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
-            if self.host.mode != 'full' or self.host.approval == 'deny':
-                decision = 'decline'
-            elif self.host.approval == 'allow':
-                decision = 'accept'
-            else:
-                text = 'Codex 请求批准：\n' + cli_agy.redact(json.dumps(params, ensure_ascii=False), 1800)
-                answer = self.host.ask(text, ['允许', '拒绝'], origin)
-                decision = 'accept' if answer and answer.strip().lower() in cli_claude._YES else 'decline'
+            offered = params.get('availableDecisions')
+            decline = 'cancel' if isinstance(offered, list) and 'decline' not in offered and 'cancel' in offered else 'decline'
+            decision = decline
+            if self.host.mode == 'full' and self.host.approval != 'deny' and (offered is None or 'accept' in offered):
+                # Only offer a one-time decision, and only if the full action can be shown.
+                fields = ('command', 'cwd', 'reason', 'kind', 'networkApprovalContext', 'additionalPermissions', 'grantRoot')
+                details = json.dumps({key: params[key] for key in fields if params.get(key) is not None}, ensure_ascii=False)
+                if len(details) > 3000:
+                    return {'result': {'decision': decline}}
+                text = 'Codex 请求批准本次操作：\n' + cli_agy.redact(details, 3000)
+                answer = self.host.ask(text, ['允许', '拒绝'], origin, interaction_kind='permission')
+                if answer and answer.strip().lower() in cli_claude._YES:
+                    decision = 'accept'
             return {'result': {'decision': decision}}
         if method == 'item/tool/requestUserInput':
             answers = {}
-            for question in params.get('questions', [])[:8]:
-                choices = [x.get('label', '') for x in question.get('options') or []]
-                answer = self.host.ask('Codex：' + str(question.get('question', '')), choices, origin)
+            questions = params.get('questions') or []
+            if any(q.get('isSecret') for q in questions):
+                return {'error': {'code': -32000, 'message': '此问题要求秘密输入，不能通过会保存答案的普通问答卡提交。'}}
+            for question in questions:
+                choices = [x['label'] for x in question.get('options') or []]
+                title = str(question.get('question', ''))
+                descriptions = [x['label'] + '：' + x['description'] for x in question.get('options') or [] if x.get('description')]
+                answer = self.host.ask('\n'.join(['Codex：' + title, *descriptions]), choices, origin)
                 if answer is None:
                     return {'error': {'code': -32000, 'message': '用户回答不可用；请继续遵守既有权限。'}}
                 answers[question['id']] = {'answers': [answer]}
@@ -412,14 +491,49 @@ class Turn:
         origin = self.children.get(thread, {})
         if thread and self.thread_id and thread != self.thread_id and not origin:
             return
-        if origin and method not in ('item/started', 'item/completed'):
+        message_turn = (params.get('turn') or {}).get('id') or params.get('turnId')
+        if not origin and message_turn and (message_turn in self.finished_turns or self.turn_id and message_turn != self.turn_id):
+            return
+        if origin and method not in ('item/started', 'item/completed', 'item/commandExecution/outputDelta',
+                                     'item/fileChange/outputDelta', 'item/fileChange/patchUpdated',
+                                     'item/mcpToolCall/progress', 'turn/plan/updated'):
             return  # Never mix a child's answer, token counters or completion into its parent.
         if method == 'turn/started':
             self.turn_id = params.get('turn', {}).get('id')
+            self.quiet_since = self.thought.clock()
+        elif method == 'item/reasoning/summaryTextDelta':
+            if isinstance(params.get('delta'), str):
+                self.thought.add(params['delta'])
+        elif method == 'item/reasoning/summaryPartAdded':
+            if type(params.get('summaryIndex')) is int and params['summaryIndex'] > 0 and self.thought.parts:
+                self.thought.add('\n\n')
         elif method == 'item/agentMessage/delta':
+            self.thought.finish(since=self.quiet_since if self.thought.active else None)
             text = params.get('delta', '')
             self.streamed.append(text)
             self.emit('delta', text=text)
+            self.quiet_since = self.thought.clock()
+        elif method in ('item/commandExecution/outputDelta', 'item/fileChange/outputDelta'):
+            item_id, delta = params.get('itemId'), params.get('delta')
+            if isinstance(item_id, str) and isinstance(delta, str):
+                key = self.call_id(thread, item_id)
+                if key in self.completed_tools:
+                    return
+                previous = self.output_deltas.get(key, '')
+                limit = cli_claude.TOOL_OUTPUT_LIMIT
+                if len(previous) <= limit:
+                    self.output_deltas[key] = (previous + delta[:limit + 1])[:limit + 1]
+                    kind = 'commandExecution' if method == 'item/commandExecution/outputDelta' else 'fileChange'
+                    self.tool_progress(thread, item_id, kind, origin)
+        elif method == 'item/mcpToolCall/progress':
+            if isinstance(params.get('itemId'), str) and isinstance(params.get('message'), str):
+                self.tool_progress(thread, params['itemId'], 'mcpToolCall', origin, progressMessage=params['message'])
+        elif method == 'item/fileChange/patchUpdated':
+            if isinstance(params.get('itemId'), str) and isinstance(params.get('changes'), list):
+                self.tool_progress(thread, params['itemId'], 'fileChange', origin, changes=params['changes'])
+        elif method == 'turn/plan/updated':
+            if isinstance(params.get('plan'), list):
+                self.plan_update(thread, params.get('turnId') or self.turn_id, params['plan'], params.get('explanation'), origin)
         elif method in ('item/started', 'item/completed'):
             item = params.get('item') or {}
             kind, identity = item.get('type'), item.get('id', 'codex-item')
@@ -427,6 +541,18 @@ class Turn:
             if kind == 'collabAgentToolCall' and item.get('tool') == 'spawnAgent':
                 for child in item.get('receiverThreadIds') or []:
                     self.bind_child(child, thread, identity)
+            if kind == 'reasoning' and not origin:
+                if method == 'item/started':
+                    self.thought.start()
+                else:
+                    summary = [part for part in item.get('summary') or [] if isinstance(part, str)]
+                    # Codex announces reasoning late; the quiet stretch before it is thinking time.
+                    self.thought.finish('\n\n'.join(summary), since=self.quiet_since)
+                    self.quiet_since = self.thought.clock()
+                return
+            if not origin and kind != 'reasoning':
+                self.thought.finish(since=self.quiet_since if self.thought.active else None)
+                self.quiet_since = self.thought.clock()
             if kind == 'subAgentActivity':
                 if item.get('kind') == 'started':
                     self.bind_child(item.get('agentThreadId'), thread, identity, item.get('agentPath'))
@@ -434,23 +560,64 @@ class Turn:
                     self.emit('tool', name='codex_subAgentActivity', status='complete', call_id=identity,
                               arguments={'activity':item.get('kind'),'agent':item.get('agentPath')},
                               result={'activity':item.get('kind')}, **origin)
-            elif not origin and method == 'item/completed' and kind == 'agentMessage':
-                if item.get('phase') != 'commentary':
+            elif method == 'item/completed' and kind == 'agentMessage':
+                if origin:
+                    if item.get('text'):
+                        label = origin.get('agent_label') or origin.get('agent_id') or '未命名'
+                        self.emit('text', text='子代理 ' + label + '\n\n' + item['text'],
+                                  segment={'final': False}, **origin)
+                elif item.get('phase') != 'commentary':
                     self.final.append(item.get('text', ''))
                 elif item.get('text'):
                     self.emit('text', text=item['text'], segment={'final': False})
+            elif method == 'item/completed' and kind == 'plan' and item.get('text'):
+                label = '子代理 ' + (origin.get('agent_label') or origin.get('agent_id')) + '\n\n' if origin else ''
+                self.emit('text', text=label + item['text'], segment={'final': False}, **origin)
             elif not origin and method == 'item/completed' and kind == 'exitedReviewMode':
                 self.final.append(item.get('review', ''))
             elif not origin and kind == 'contextCompaction' and method == 'item/completed' and self.command == 'compact':
                 self.final.append('Codex 已完成当前会话的上下文整理。')
             elif kind in ('commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall',
-                          'collabAgentToolCall', 'imageView', 'imageGeneration'):
-                failed = item.get('status') in ('failed', 'declined') or item.get('success') is False
+                          'collabAgentToolCall', 'imageView', 'imageGeneration', 'functionCallOutput'):
+                if identity in self.completed_tools and method == 'item/started':
+                    return
+                item = {**self.tool_items.get(identity, {}), **item}
+                if method == 'item/completed':
+                    self.completed_tools.add(identity)
+                    self.tool_items.pop(identity, None)
+                else:
+                    self.tool_items[identity] = item
+                native_result = item.get('result')
+                failed = (item.get('status') in ('failed', 'declined', 'cancelled') or item.get('success') is False
+                          or bool(item.get('error') or item.get('failure'))
+                          or (kind == 'commandExecution' and item.get('exitCode') not in (None, 0))
+                          or (isinstance(native_result, dict) and native_result.get('isError') is True))
                 status = 'running' if method == 'item/started' else ('error' if failed else 'complete')
-                args = {k: v for k, v in item.items() if k not in ('aggregatedOutput', 'result')}
+                args = {k: v for k, v in item.items() if k not in ('aggregatedOutput', 'result', 'output', 'contentItems',
+                                                                   'results', 'error', 'failure', 'agentsStates')}
                 event = {'name': 'codex_' + kind, 'call_id': identity, 'arguments': args, 'status': status}
                 if status != 'running':
                     event['result'] = item
+                    preview = self.output_deltas.pop(identity, '')
+                    if preview and not item.get('aggregatedOutput'):
+                        event['result'] = {**item, 'aggregatedOutput': cli_claude._clip(preview, cli_claude.TOOL_OUTPUT_LIMIT)}
+                    if failed and kind != 'imageGeneration':
+                        problem = item.get('error') or item.get('failure')
+                        if isinstance(problem, dict):
+                            problem = problem.get('message') or problem.get('description')
+                        if not problem and kind == 'commandExecution' and item.get('exitCode') is not None:
+                            problem = '退出码 ' + str(item['exitCode'])
+                        if not problem and isinstance(native_result, dict):
+                            problem = '\n'.join(block['text'] for block in native_result.get('content') or []
+                                                if isinstance(block, dict) and isinstance(block.get('text'), str))
+                        event['result'] = {**event['result'], 'error_summary': cli_agy.redact(problem or str(item.get('status') or '失败'), 600)}
+                    if (kind == 'imageGeneration' and item.get('status') == 'completed' and not item.get('failure')
+                            and isinstance(item.get('savedPath'), str) and item['savedPath'].strip()):
+                        # Codex has saved the image. Keep its path and metadata in the receipt
+                        # without copying the inline image through the journal, UI and history.
+                        event['result'] = {k: v for k, v in item.items() if k != 'result'}
+                        if not origin and item['savedPath'] not in self.image_paths:
+                            self.image_paths.append(item['savedPath'])
                 self.emit('tool', **event, **origin)
         elif method == 'thread/tokenUsage/updated':
             usage = (params.get('tokenUsage') or {}).get('last') or {}
@@ -459,6 +626,7 @@ class Turn:
             if type(usage.get('reasoningOutputTokens')) is int:
                 self.usage['output_tokens_details'] = {'reasoning_tokens': usage['reasoningOutputTokens']}
         elif method == 'turn/completed':
+            self.thought.finish()
             turn = params.get('turn') or {}
             self.status, self.done = turn.get('status'), True
             self.error = cli_agy.redact((turn.get('error') or {}).get('message', ''))
@@ -470,12 +638,88 @@ class Turn:
             self.error = cli_agy.redact((params.get('error') or {}).get('message', ''))
 
 
+def drive_turns(rpc, state, host, session, effort, timeout):
+    """Follow a live turn, steering explicit immediate notes and starting queued turns on the same thread."""
+    deadline = time.monotonic() + timeout if timeout else None
+    pending, immediate = {}, set()
+    answers, usage = [], {}
+    turns, next_poll, wait_for_completion = 1, time.monotonic() + .1, False
+    while True:
+        if deadline and time.monotonic() >= deadline:
+            if state.turn_id and not state.done:
+                rpc.call('turn/interrupt', {'threadId': session, 'turnId': state.turn_id}, timeout=5)
+            raise TimeoutError('Codex 超过本轮等待上限，已请求中断。')
+        if not state.done:
+            rpc.dispatch(rpc.process.receive())
+        if state.done and state.status != 'completed':
+            raise RuntimeError('Codex 未完成本轮（' + str(state.status) + '）' + (': ' + state.error if state.error else ''))
+        if host.interactive and (state.done or time.monotonic() >= next_poll):
+            next_poll = time.monotonic() + .1
+            for note in host.inbox.take():
+                kind = note.get('kind', 'note')
+                if kind == 'flush':
+                    immediate.add(note.get('input_id'))
+                elif kind == 'note':
+                    pending[note['id']] = note
+                    if note.get('send_now', True):
+                        immediate.add(note['id'])
+                # Answers belong only to their matching waiting card.
+        if state.done:
+            if state.turn_id:
+                state.finished_turns.add(state.turn_id)
+            answers.append(state.answer())
+            for key, amount in state.usage.items():
+                if isinstance(amount, dict):
+                    nested = usage.setdefault(key, {})
+                    for name, value in amount.items():
+                        nested[name] = nested.get(name, 0) + value
+                else:
+                    usage[key] = usage.get(key, 0) + amount
+            if not pending:
+                return '\n\n'.join(answer for answer in answers if answer.strip()), usage, turns
+            batch = list(pending.values())
+            state.turn_id, state.status, state.done, state.command, state.error = None, None, False, '', ''
+            state.final.clear()
+            state.streamed.clear()
+            state.image_paths.clear()
+            state.usage = {}
+            call = {'threadId': session, 'input': steer_input(batch)}
+            if effort:
+                call['effort'] = effort
+            response = rpc.call('turn/start', call)
+            state.turn_id = (response.get('turn') or {}).get('id') or state.turn_id
+            if not state.turn_id:
+                raise RuntimeError('Codex 未确认补充所在的新轮次。')
+            turns += 1
+            wait_for_completion = False
+        else:
+            batch = [note for key, note in pending.items() if key in immediate]
+            if not batch or not state.turn_id or wait_for_completion:
+                continue
+            try:
+                response = rpc.call('turn/steer', {'threadId': session, 'expectedTurnId': state.turn_id, 'input': steer_input(batch)})
+            except RPCError as error:
+                if error.code != -32600 or error.detail != 'no active turn to steer':
+                    raise
+                # The server explicitly rejected the steer. Wait for its terminal event, then deliver once.
+                wait_for_completion = True
+                continue
+            if response.get('turnId') != state.turn_id:
+                raise RuntimeError('Codex 未确认补充送达指定轮次。')
+        ids = [note['id'] for note in batch]
+        state.emit('input_ack', ids=ids)
+        for key in ids:
+            pending.pop(key)
+            immediate.discard(key)
+
+
 def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     base = find_codex()
     if not base:
         emit('error', code='cli_codex_missing', stage='input', text='未找到 Codex CLI。')
         return 1
-    if request.get('delegation_depth'):
+    import cli_registry
+    if cli_registry.unsupported_delegation(request):
         emit('error', code='cli_codex_delegation', stage='input', text='工作台子任务暂不使用 Codex 外壳。')
         return 1
     import reasoning_effort
@@ -506,9 +750,10 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     process = None
     try:
         manager = nullcontext(None) if native_auth else Gateway(item['base_url'], common.source_key(item),
-            auth=item.get('auth'), headers=item.get('headers'), user_agent=item.get('user_agent'))
+            auth=item.get('auth'), headers=item.get('headers'), user_agent=item.get('user_agent'),
+            service_tier=common.service_tier_resolver(item))
         with manager as gateway:
-            process = common.JsonProcess(build_command(base, item, options, mode, gateway), request['workspace'],
+            process = common.JsonProcess(build_command(base, item, options, mode, gateway, model=model), request['workspace'],
                                          child_env(request['data_dir'], item, gateway))
             host.alive = lambda: process.process.poll() is None
             rpc = RPC(process, state.notify, state.approval)
@@ -565,32 +810,12 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                     params['effort'] = options['effort']
                 result = rpc.call('turn/start', params)
                 state.turn_id = result.get('turn', {}).get('id') or state.turn_id
-            deadline = time.monotonic() + options['timeout'] if options['timeout'] else None
-            while not state.done:
-                if deadline and time.monotonic() >= deadline:
-                    if state.turn_id:
-                        rpc.call('turn/interrupt', {'threadId': session, 'turnId': state.turn_id}, timeout=5)
-                    raise TimeoutError('Codex 超过本轮等待上限，已请求中断。')
-                event = process.receive()
-                rpc.dispatch(event)
-                if event and event.get('_idle') and host.interactive and state.turn_id and not state.done:
-                    notes = host.inbox.take()
-                    if notes:
-                        try:
-                            rpc.call('turn/steer', {'threadId': session, 'expectedTurnId': state.turn_id,
-                                'input': steer_input(notes)})
-                        except Exception:
-                            host.inbox.queue = notes + list(getattr(host.inbox, 'queue', []))
-                            raise
-                        emit('input_ack', ids=[note['id'] for note in notes])
-            if state.status != 'completed':
-                raise RuntimeError('Codex 未完成本轮（' + str(state.status) + '）' + (': ' + state.error if state.error else ''))
-            text = '\n\n'.join(x for x in state.final if x.strip()) or ''.join(state.streamed)
+            text, usage, turns = drive_turns(rpc, state, host, session, options['effort'], options['timeout'])
             if not text.strip():
                 raise RuntimeError('Codex 未返回可见结果。')
-            if state.usage:
-                emit('usage', raw=state.usage, protocol='responses', step=1)
-            emit('result', text=text, usage=state.usage, returned_model=model, steps=1)
+            if usage:
+                emit('usage', raw=usage, protocol='responses', step=turns)
+            emit('result', text=text, usage=usage, returned_model=model, steps=turns)
             if linked:
                 cli_links.mark_sent(linked, session)
             return 0

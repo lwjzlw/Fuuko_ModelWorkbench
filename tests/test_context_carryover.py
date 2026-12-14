@@ -121,7 +121,8 @@ class ContextCarryoverTests(unittest.TestCase):
 
 class ContextBudgetSettingTests(unittest.TestCase):
     def test_default_and_bounds(self):
-        self.assertEqual(registry.context_budget(registry.normalize(record())), registry.DEFAULT_CONTEXT_CHARS)
+        # Unset: the long-context token assumption, no character budget (2026-12-06).
+        self.assertIsNone(registry.context_budget(registry.normalize(record())))
         self.assertEqual(registry.context_budget(registry.normalize(record(context_chars=300000))), 300000)
         for bad in (19999, 1000001, True, 1.5, '50000', -1):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

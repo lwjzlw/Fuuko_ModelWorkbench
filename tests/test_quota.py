@@ -173,7 +173,7 @@ class QuotaProbeTests(unittest.TestCase):
         self.assertEqual(result['kind'], 'token_only')
         self.assertIsNone(result['balance'])
         self.assertAlmostEqual(result['used']['amount'], 14.2453)
-        self.assertIn('账户余额需登录站点', result['note'])
+        self.assertIn('余额看站点', result['note'])
         self.assertIsNone(result['account_key'])
 
     def test_relay_limited_token_is_marked_as_token_scope(self):
@@ -193,7 +193,7 @@ class QuotaProbeTests(unittest.TestCase):
         result = quota.check(source(self.stub.base, 'relay'), key=KEY, adapter='relay')
         self.assertEqual(result['status'], 'unsupported')
         self.assertEqual(result['error'], '')
-        self.assertIn('没有向 API 密钥开放的余额接口', result['note'])
+        self.assertIn('没有可查询的余额接口', result['note'])
         self.assertTrue(self.stub.seen('/v1/usage'), 'the Sub2API usage endpoint is tried last')
 
     def test_sub2api_usage_reports_the_keys_remaining_quota(self):
@@ -216,6 +216,21 @@ class QuotaProbeTests(unittest.TestCase):
         rejected = quota.check(source(self.stub.base + '/v1', 'relay'), key=KEY, adapter='relay')
         self.assertEqual(rejected['status'], 'unauthorized')
         self.assertNotIn(KEY, json.dumps(rejected, ensure_ascii=False))
+
+    def test_sub2api_wallet_is_one_account_balance(self):
+        # Both group keys of one Sub2API account answer with the same wallet.
+        self.stub.route('/v1/usage', {
+            'balance': 90.79199242, 'remaining': 90.79199242, 'unit': 'USD',
+            'planName': '钱包余额', 'isValid': True,
+            'usage': {'total': {'actual_cost': 314.71, 'requests': 2588}}})
+        result = quota.check(source(self.stub.base + '/v1', 'relay'), key=KEY, adapter='relay')
+        self.assertEqual((result['status'], result['kind'], result['scope']), ('ok', 'balance', 'account'), result)
+        self.assertAlmostEqual(result['balance']['amount'], 90.792)
+        self.assertEqual(result['balance']['unit'], 'USD')
+        self.assertIsNone(result['used'], 'per-key usage totals must not become account usage')
+        self.assertIsNone(result['total'])
+        self.assertIsNone(result['account_key'], 'the page merges identical wallet readings itself')
+        self.assertIn('钱包余额', result['extra'][0])
 
     def test_local_and_unknown_cli_are_unsupported(self):
         local = quota.check(source('http://127.0.0.1:18081/v1', 'local_llm'))
@@ -304,7 +319,8 @@ class QuotaOpenAiTests(unittest.TestCase):
         self.assertEqual(result['used'], {'amount': 0.8, 'unit': 'USD'})
         self.assertEqual(result['used_label'], '近 30 天已用')
         self.assertIsNone(result['balance'])
-        self.assertIn('platform.openai.com/settings/billing', result['note'])
+        self.assertIn('Admin', result['note'])
+        self.assertTrue(result['link'].startswith('https://platform.openai.com/'))
         self.assertIn('start_time=', self.stub.seen('/v1/organization/costs')[0][2])
 
     def test_ordinary_secret_key_points_to_web_billing(self):
@@ -319,7 +335,7 @@ class QuotaOpenAiTests(unittest.TestCase):
         self.assertEqual((result['status'], result['kind']), ('unsupported', 'web_only'), result)
         self.assertEqual(result['error'], '')
         self.assertTrue(result['link'].startswith('https://platform.openai.com/'))
-        self.assertIn('官方账单页', result['note'])
+        self.assertIn('普通密钥', result['note'])
         self.assertNotIn('api.usage.read', json.dumps(result, ensure_ascii=False))
 
     def test_monthly_estimate_rides_on_the_web_only_card(self):
@@ -358,6 +374,14 @@ class QuotaOpenAiTests(unittest.TestCase):
         self.assertEqual(quota.adapter_for(source('https://api.openai.com/v1', 'o')), 'openai')
         self.assertEqual(quota.adapter_for(source('https://api.openai.azure.com/openai/v1', 'a')),
                          'relay')
+
+    def test_bailian_is_console_only(self):
+        item = source('https://dashscope.aliyuncs.com/compatible-mode/v1', 'ali')
+        self.assertEqual(quota.adapter_for(item), 'bailian')
+        result = quota.check(item, key='sk-test')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertEqual(result['link'], 'https://bailian.console.aliyun.com/')
+        self.assertIn('余额', result['note'])
 
 
 class QuotaEstimateTests(unittest.TestCase):
@@ -427,9 +451,130 @@ class QuotaEstimateTests(unittest.TestCase):
         self.assertIsNone(normalize({}))
         self.assertIsNone(normalize({'monthly_usd': 0, 'reset_day': 8}))
         for bad in ({'monthly_usd': -1}, {'monthly_usd': 100, 'reset_day': 31},
-                    {'monthly_usd': 'x'}, {'extra': 1}, []):
+                    {'monthly_usd': 'x'}, {'extra': 1}, [],
+                    {'monthly_usd': 100, 'reset_day': 8, 'correction_usd': 1.1}):
             with self.assertRaises(ValueError):
                 normalize(bad)
+        self.assertEqual(normalize({'grant_usd': 42, 'grant_date': '2026-11-01'}),
+                         {'grant_usd': 42.0, 'grant_date': '2026-11-01'})
+        for bad in ({'grant_usd': 42}, {'grant_usd': 42, 'grant_date': '2026-13-01'},
+                    {'grant_usd': 42, 'grant_date': 'x'},
+                    {'grant_usd': 42, 'monthly_usd': 10, 'reset_day': 1}):
+            with self.assertRaises(ValueError):
+                normalize(bad)
+
+    def test_read_tolerates_unknown_quota_estimate_keys(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        previous_data = providers._DATA
+        self.addCleanup(setattr, providers, '_DATA', previous_data)
+        providers.configure(folder.name)
+        (Path(folder.name) / 'providers.json').write_text(json.dumps({
+            'schema_version': 1,
+            'providers': [
+                {'id': 'openai', 'label': 'OpenAI', 'protocol': 'responses',
+                 'base_url': 'https://api.openai.com/v1',
+                 'quota_estimate': {'monthly_usd': 100, 'reset_day': 8, 'future_key': 1}},
+                {'id': 'other', 'label': 'Other', 'protocol': 'chat_completions',
+                 'base_url': 'https://example.invalid/v1'},
+            ],
+        }), encoding='utf-8')
+        items = providers._read()
+        self.assertEqual([item['id'] for item in items], ['openai', 'other'])
+        self.assertEqual(providers.get_provider('other')['id'], 'other')
+        self.assertEqual(providers.get_provider('openai')['quota_estimate'],
+                         {'monthly_usd': 100.0, 'reset_day': 8})
+
+    def test_one_time_period_adjustment_applies_only_to_matching_cycle(self):
+        import sqlite3
+        tz = timezone(timedelta(hours=8))
+        path = self.make_db([])
+        root = path.parent
+        previous_quota_data = quota._DATA
+        previous_providers_data = providers._DATA
+        self.addCleanup(setattr, quota, '_DATA', previous_quota_data)
+        self.addCleanup(setattr, providers, '_DATA', previous_providers_data)
+        self.addCleanup(quota._CACHE.clear)
+        quota._CACHE.clear()
+        quota._DATA = None
+        quota.configure(root)
+        quota.set_period_adjustment('openai', '2026-12-08', -1.02)
+
+        item = {'id': 'openai', 'label': 'OpenAI 官方', 'protocol': 'responses',
+                'base_url': 'https://api.openai.com/v1',
+                'quota_estimate': {'monthly_usd': 100.0, 'reset_day': 8}}
+        now_dec9 = datetime(2026, 12, 9, 13, tzinfo=tz)
+        value = quota.estimate(item, now=now_dec9, db_path=path)
+        self.assertEqual(value['balance'], {'amount': 98.98, 'unit': 'USD'})
+        self.assertEqual(value['used'], {'amount': 0.0, 'unit': 'USD'})
+        self.assertEqual(value['total'], {'amount': 100.0, 'unit': 'USD'})
+        self.assertEqual(value['adjustment'], {'period_start': '2026-12-08', 'delta_usd': -1.02})
+        self.assertIn('含本期一次性月初修正 -$1.02', value['note'])
+
+        usage = [{'input_tokens': 100_000, 'cache_read_tokens': 0, 'output_tokens': 10_000}]
+        one = (100_000 * 2.0 + 10_000 * 10.0) / 1e6
+        db = sqlite3.connect(path)
+        db.execute('INSERT INTO messages VALUES (?,?,?,?)',
+                   ('m1', 'openai', 'gpt-6.1-sol', '2026-12-15T00:00:00.000000Z'))
+        db.execute('INSERT INTO message_usage VALUES (?,?)', ('m1', json.dumps(usage)))
+        db.commit()
+        db.close()
+
+        now_dec20 = datetime(2026, 12, 20, 12, tzinfo=tz)
+        value_dec20 = quota.estimate(item, now=now_dec20, db_path=path)
+        self.assertAlmostEqual(value_dec20['used']['amount'], round(one, 4))
+        self.assertAlmostEqual(value_dec20['balance']['amount'], round(98.98 - one, 4))
+        self.assertIn('含本期一次性月初修正 -$1.02', value_dec20['note'])
+
+        # Next reset cycle ignores the December one-time adjustment.
+        now_jan8 = datetime(2027, 1, 8, 12, tzinfo=tz)
+        value_jan8 = quota.estimate(item, now=now_jan8, db_path=path)
+        self.assertEqual(value_jan8['balance'], {'amount': 100.0, 'unit': 'USD'})
+        self.assertEqual(value_jan8['used'], {'amount': 0.0, 'unit': 'USD'})
+        self.assertNotIn('adjustment', value_jan8)
+        self.assertEqual(value_jan8['note'], quota.ESTIMATE_NOTE)
+
+        # cached() recomputes the live local estimate without calling upstream.
+        cached_row = dict(quota._base_result(item, 'openai'), status='unsupported', kind='web_only',
+                          estimate={'balance': {'amount': 100.0, 'unit': 'USD'},
+                                    'used': {'amount': 0.0, 'unit': 'USD'},
+                                    'total': {'amount': 100.0, 'unit': 'USD'}})
+        quota._CACHE['openai'] = cached_row
+        orig_estimate = quota.estimate
+        with patch.object(providers, 'providers', return_value=[item]), \
+             patch.object(quota, 'estimate', side_effect=lambda p: orig_estimate(p, now=now_dec20, db_path=path)):
+            snap_dec20 = quota.cached()
+        live_est = snap_dec20['accounts'][0]['result']['estimate']
+        self.assertAlmostEqual(live_est['balance']['amount'], round(98.98 - one, 4))
+        self.assertIn('含本期一次性月初修正 -$1.02', live_est['note'])
+
+        with patch.object(providers, 'providers', return_value=[item]), \
+             patch.object(quota, 'estimate', side_effect=lambda p: orig_estimate(p, now=now_jan8, db_path=path)):
+            snap_jan8 = quota.cached()
+        live_est_jan8 = snap_jan8['accounts'][0]['result']['estimate']
+        self.assertEqual(live_est_jan8['balance'], {'amount': 100.0, 'unit': 'USD'})
+        self.assertNotIn('adjustment', live_est_jan8)
+
+        self.assertEqual(quota.set_period_adjustment('openai', '2026-12-08', 0), {})
+
+    def test_one_time_grant_counts_spend_from_its_start_date(self):
+        tz = timezone(timedelta(hours=8))
+        now = datetime(2026, 11, 20, tzinfo=tz)
+        usage = [{'input_tokens': 100_000, 'cache_read_tokens': 0, 'output_tokens': 10_000}]
+        path = self.make_db([
+            ('bailian', 'gpt-6.1-sol', '2026-11-10T00:00:00.000000Z', usage),
+            ('bailian', 'gpt-6.1-sol', '2026-10-01T00:00:00.000000Z', usage),  # before the grant
+            ('other', 'gpt-6.1-sol', '2026-11-10T00:00:00.000000Z', usage),    # other source
+        ])
+        item = {'id': 'bailian', 'quota_estimate': {'grant_usd': 42.0, 'grant_date': '2026-11-01'}}
+        value = quota.estimate(item, now=now, db_path=path)
+        one = (100_000 * 2.0 + 10_000 * 10.0) / 1e6
+        self.assertEqual(value['period'], 'grant')
+        self.assertNotIn('reset_at', value)
+        self.assertAlmostEqual(value['used']['amount'], round(one, 4))
+        self.assertAlmostEqual(value['balance']['amount'], round(42.0 - one, 4))
+        self.assertEqual(value['total'], {'amount': 42.0, 'unit': 'USD'})
+        self.assertEqual(value['requests'], 1)
 
 
 class QuotaCliTests(unittest.TestCase):

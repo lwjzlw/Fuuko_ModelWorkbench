@@ -34,7 +34,7 @@ import attachments
 import server
 import transport
 from store import Store
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=')
@@ -108,39 +108,60 @@ class AttachmentTests(unittest.TestCase):
                 self.assertIn('仅提取文字',meta['warning'])
                 self.assertIn(text,attachments.load_blocks(record)[0]['text'])
 
-    def test_truncated_text_and_docx_have_explicit_notice(self):
-        for name,raw in [('long.txt',('x'*22000).encode()),('long.docx',docx_bytes(['y'*22000]))]:
+    def test_text_and_docx_keep_complete_extracted_text(self):
+        for name,raw in [('long.txt',('x'*220000).encode()),('long.docx',docx_bytes(['y'*220000]))]:
             with self.subTest(name=name):
                 meta,record = self.create(name,raw)
-                self.assertIn('20000',meta['warning'])
-                self.assertIn('已截断',record['extracted_text'])
-                self.assertLess(len(record['extracted_text']),22000)
+                self.assertNotIn('20000',meta.get('warning', ''))
+                self.assertNotIn('已截断',record['extracted_text'])
+                self.assertEqual(len(record['extracted_text']),220000)
 
     def test_exact_limit_document_does_not_silently_drop_later_paragraph(self):
         meta,record = self.create('boundary.docx',docx_bytes(['a'*20000,'LATER_PARAGRAPH']))
-        self.assertNotIn('LATER_PARAGRAPH',record['extracted_text'])
-        self.assertIn('20000',meta['warning'])
-        self.assertIn('已截断',record['extracted_text'])
+        self.assertIn('LATER_PARAGRAPH',record['extracted_text'])
+        self.assertNotIn('20000',meta.get('warning', ''))
+        self.assertNotIn('已截断',record['extracted_text'])
 
-    def test_empty_scanned_pdf_reports_actionable_error_and_removes_copy(self):
-        with self.assertRaisesRegex(ValueError,'扫描 PDF'):
-            self.create('scanned.pdf',pdf_bytes())
-        folder = self.store.data_dir/'attachments'
-        self.assertEqual(list(folder.iterdir()),[])
+    def test_pdf_text_includes_pages_after_the_old_page_limit(self):
+        writer = PdfWriter()
+        source = PdfReader(io.BytesIO(pdf_bytes('PAGE_CONTENT')))
+        for _ in range(201):
+            writer.add_page(source.pages[0])
+        raw = io.BytesIO()
+        writer.write(raw)
+        _, record = self.create('long.pdf', raw.getvalue())
+        self.assertIn('[第 201 页]', record['extracted_text'])
+        self.assertEqual(record['extracted_text'].count('PAGE_CONTENT'), 201)
+
+    def test_scanned_pdf_keeps_original_with_honest_parsing_status(self):
+        meta, record = self.create('scanned.pdf',pdf_bytes())
+        self.assertIn('尚未解析',meta['warning'])
+        self.assertIn('模型收到文件名和此状态', record['extracted_text'])
+        self.assertTrue(attachments.checked_path(self.store,record).is_file())
         with self.store._connection() as db:
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM attachments').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM attachments').fetchone()[0],1)
 
-    def test_invalid_names_types_content_and_size_leave_no_rows(self):
-        cases = [('tool.exe',b'MZfixture'),('../bad.txt',b'x'),('CON.txt',b'x'),('bad:name.txt',b'x'),
-                 ('space.txt ',b'x'),('bad.png',b'not an image'),('binary.txt',b'hello\0world'),
-                 ('bad.pdf',b'not pdf'),('bad.docx',b'not zip'),('empty.txt',b'')]
+    def test_invalid_filesystem_names_leave_no_rows(self):
+        cases = [('../bad.txt',b'x'),('CON.txt',b'x'),('bad:name.txt',b'x'),('space.txt ',b'x')]
         for name,raw in cases:
             with self.subTest(name=name):
                 with self.assertRaises(ValueError): self.create(name,raw)
-        with patch.object(attachments,'MAX_FILE',4):
-            with self.assertRaises(ValueError): self.create('large.txt',b'12345')
         with self.store._connection() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM attachments').fetchone()[0],0)
+
+    def test_large_empty_unknown_and_misnamed_files_are_preserved(self):
+        large = PNG + b'\0' * (10 * 1024 * 1024)
+        meta, record = self.create('actual-image.unknown', large)
+        self.assertEqual((meta['kind'], meta['mime']), ('image', 'image/png'))
+        self.assertEqual(base64.b64decode(attachments.load_blocks(record)[-1]['data']), large)
+        meta, record = self.create('empty.txt', b'')
+        self.assertEqual(meta['size'], 0)
+        self.assertIn('空文件', record['extracted_text'])
+        _, record = self.create('document.unknown', b'FULL_TEXT_FOR_UNKNOWN_EXTENSION')
+        self.assertEqual(record['extracted_text'], 'FULL_TEXT_FOR_UNKNOWN_EXTENSION')
+        meta, record = self.create('binary.custom', b'hello\0world')
+        self.assertIn('尚未解析', meta['warning'])
+        self.assertEqual(attachments.checked_path(self.store, record).read_bytes(), b'hello\0world')
 
     def test_changed_image_fails_and_text_encoding_is_preserved(self):
         _,record = self.create('picture.png',PNG)
@@ -232,8 +253,7 @@ class AttachmentHTTPTests(unittest.TestCase):
         self.assertEqual(self.upload('one.png',PNG,headers={'Host':'attacker.invalid'})[0],403)
         self.assertEqual(self.upload('one.png',PNG,headers={'Origin':'https://attacker.invalid'})[0],403)
         self.assertEqual(self.upload('one.png',PNG,headers={'Content-Type':'text/plain'})[0],400)
-        with patch.object(attachments,'MAX_FILE',4):
-            self.assertEqual(self.upload('too-large.txt',b'12345')[0],400)
+        self.assertEqual(self.upload('arbitrary.custom', b'12345')[0],200)
         self.assertEqual(self.upload('../bad.txt',b'fixture')[0],400)
         code,data = self.upload('one.png',PNG); self.assertEqual(code,200,data)
         path = '/api/attachment?'+urlencode({'id':data['attachment']['id']})

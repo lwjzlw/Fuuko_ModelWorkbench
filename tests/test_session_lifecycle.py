@@ -49,6 +49,7 @@ class LifecycleTests(unittest.TestCase):
         app._output_budget = lambda provider, model: 1000
         app._accepts_cli_input = lambda provider: False
         app._handoff_pressure = lambda context, request: {}
+        app._save_team_selection = lambda chat_id, selection: None  # team store not under test
         for cli in (False, True):
             app._is_cli_source = lambda provider: cli
             chat = self.store.create_chat(self.project['id'], 'fixture', 'model')

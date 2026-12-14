@@ -186,7 +186,7 @@ class ContinuityMemoryTests(unittest.TestCase):
         with patch.object(self.memory,'search',side_effect=changed_after_search):
             self.assertEqual(self.memory.recall(self.project,'fixture','exact','target'),[])
 
-    def test_consolidation_over_source_limit_rejects_without_dropping_old_evidence(self):
+    def test_consolidation_preserves_all_evidence_past_thirty_sources(self):
         old=self.note('target prior collection',actor='auto')
         sources=[self.message('Synthetic target original evidence number '+str(i)) for i in range(30)]
         refs=[{'chat_id':self.chat,'message_id':m['id'],'quote':m['content'],'time':m['updated_at'],
@@ -201,10 +201,15 @@ class ContinuityMemoryTests(unittest.TestCase):
                        'evidence':[{'message_id':source['id'],'quote':source['content']}]}]}
         with self.store._connection() as db:
             snapshot={accepted['id']:dict(db.execute('SELECT * FROM recall_documents WHERE id=?',(accepted['id'],)).fetchone())}
-        with self.assertRaisesRegex(ValueError,'超过30'):
-            self.memory.apply_maintenance(batch,plan,snapshot)
+        candidate=self.memory.apply_maintenance(batch,plan,snapshot)[0]
         self.assertEqual(self.get(accepted)['source_refs'],refs)
-        self.assertEqual(self.ids(status='all'),{accepted['id']})
+        combined=self.get(candidate)['source_refs']
+        self.assertEqual(len(combined),31)
+        for ref in refs:self.assertIn(ref,combined)
+        self.assertTrue(any(ref['message_id']==source['id'] and ref['quote']==source['content'] for ref in combined))
+        updated=self.transition(candidate,'accept')
+        self.assertEqual(self.get(updated)['source_refs'],combined)
+        self.assertEqual(self.ids(),{updated['id']})
 
     def test_reusing_same_source_deduplicates_after_hash_binding(self):
         source=self.message('Synthetic target repeated consolidation evidence')

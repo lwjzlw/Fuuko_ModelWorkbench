@@ -86,6 +86,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.get(old['id'])['content'],'fresh user edit')
         self.assertEqual(self.get(old['id'])['status'],'active')
 
+    def test_many_relations_still_check_late_conflicts_and_duplicates(self):
+        old=[self.note('old value '+str(i)) for i in range(22)]
+        ids=[item['id'] for item in old]
+        values={'supersedes':ids[:-1],'conflicts_with':ids,'related_revisions':dict.fromkeys(ids,1)}
+        candidate=self.note('replacement',actor='auto',metadata=values)
+        with self.assertRaisesRegex(ValueError,'冲突'):self.transition(candidate,'accept')
+        self.assertEqual(self.get(ids[0])['status'],'active')
+        with self.assertRaises(ValueError):
+            self.note('invalid',actor='auto',metadata={**values,'conflicts_with':ids+ids[-1:]})
+        accepted=self.transition(candidate,'accept',{'supersedes':ids})
+        self.assertEqual(accepted['status'],'active')
+        self.assertEqual(self.get(ids[-1])['status'],'superseded')
+
     def test_relation_requires_exact_scope_and_target_revision(self):
         other=self.note('foreign',model='other')
         with self.assertRaises(ValueError):self.note('target',actor='auto',metadata={'supersedes':[other['id']]})

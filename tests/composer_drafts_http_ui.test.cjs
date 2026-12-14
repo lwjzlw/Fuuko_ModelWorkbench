@@ -5,7 +5,7 @@ const root=path.resolve(__dirname,'..'),data=fs.mkdtempSync(path.join(os.tmpdir(
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 let server,browser,session,base;const errors=[];
 async function api(route,body){const response=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'X-Workbench-Token':session.token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const json=await response.json();assert.equal(response.status,200,JSON.stringify(json));return json;}
-async function open(chat){const context=await browser.newContext({viewport:{width:1280,height:900}});const page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));await page.goto(base+'/#token='+session.token+'&chat='+chat.id);await page.locator('#promptInput').waitFor();return {context,page};}
+async function open(chat){const context=await browser.newContext({viewport:{width:1280,height:900}});const page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));await page.goto(base+'/#token='+session.token+'&chat='+chat.id);await page.locator('#promptInput').waitFor();await page.waitForFunction(id=>state.chat?.id===id,chat.id);return {context,page};}
 async function main(){
   fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'api_fixture',label:'Synthetic API',protocol:'anthropic',base_url:'https://synthetic.invalid',model:'fixture-model',auth:{mode:'none'},models:['fixture-model']}]}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false}));

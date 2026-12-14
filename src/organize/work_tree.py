@@ -7,6 +7,7 @@ files are read except the optional status/work_items.json import.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import uuid
@@ -15,7 +16,7 @@ from organization_store import OrganizationError, identity, keys, now, text
 
 STEP_STATES = ('pending', 'active', 'done', 'blocked')
 FLAT_GOAL_LIMIT = 8      # More substantive goals than this (or any workstream) → workstream board.
-MAX_STEPS, MAX_CHATS_IN_TREE = 40, 12
+MAX_CHATS_IN_TREE = 12
 ATTENTION_DAYS = 45      # Older open goals stay in the tree but leave the inbox.
 
 
@@ -177,7 +178,7 @@ class WorkTree:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=ATTENTION_DAYS)).isoformat()
         rows = []
         for goal in goals:
-            if not goal['attention'] or not goal['substantive'] or goal['activity_at'] < cutoff:
+            if not goal['attention'] or not goal['substantive'] or (goal['attention'] != 'you' and goal['activity_at'] < cutoff):
                 continue
             rows.append({'id': goal['id'], 'project_id': goal['project_id'],
                          'project_name': project_name or (names or {}).get(goal['project_id'], ''),
@@ -211,9 +212,9 @@ class WorkTree:
         return {'goal': goal}
 
     # ------------------------------------------------------------------ writes
-    def _audited(self, item_id, revision, operation, apply, actor='user'):
+    def _audited(self, item_id, revision, operation, apply, actor='user', *, db=None):
         """Run apply(db, row) on one goal with revision check, revision bump and an audit event."""
-        with self.org.connection(True) as db:
+        with (self.org.connection(True) if db is None else nullcontext(db)) as db:
             row = self.org.checked(db, item_id, revision) if revision is not None else self.org.row(db, item_id)
             before = self.org.snapshot(db, row['id'])
             apply(db, row)
@@ -339,8 +340,8 @@ class WorkTree:
 
     @staticmethod
     def _plan(steps):
-        if not isinstance(steps, list) or len(steps) > MAX_STEPS:
-            raise OrganizationError('arguments', f'计划最多 {MAX_STEPS} 步。')
+        if not isinstance(steps, list):
+            raise OrganizationError('arguments', '计划须为步骤列表。')
         clean = []
         for step in steps:
             if not isinstance(step, dict) or set(step) - {'title', 'status'} or 'title' not in step:
@@ -367,17 +368,21 @@ class WorkTree:
         keys(body, {'id', 'revision', 'steps'}, {'id', 'revision', 'steps'})
         return {'item': self.set_plan(body['id'], body['steps'], body['revision'])}
 
-    def apply_closeout(self, item_id, payload):
+    def apply_closeout(self, item_id, payload, *, db=None):
         """Assistant closeout → goal next step / pending / state. Never marks a goal done."""
         def apply(db, row):
             pending = [p for p in payload.get('pending', []) if isinstance(p, str) and p.strip()]
             values = {'waiting_on': '；'.join(pending)[:2000]}
             if payload.get('next_action', '').strip():
                 values['next_action'] = payload['next_action'].strip()[:4000]
+            elif row['next_action']:
+                previous = db.execute('SELECT payload FROM task_closeouts WHERE item_id=? ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 1', (item_id,)).fetchone()
+                if previous and row['next_action'] == json.loads(previous['payload']).get('next_action'):
+                    values['next_action'] = ''
             if row['state'] in ('triage', 'active', 'waiting', 'done'):
                 values['state'] = 'waiting' if pending else 'active'
             db.execute('UPDATE organization_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE id=?', (*values.values(), row['id']))
-        return self._audited(item_id, None, 'closeout', apply, actor='assistant')
+        return self._audited(item_id, None, 'closeout', apply, actor='assistant', db=db)
 
 
 GET_ROUTES = ('/api/work-tree', '/api/work-inbox', '/api/work-goal')

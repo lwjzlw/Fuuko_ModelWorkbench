@@ -29,7 +29,7 @@ TOOLS = {'organize': 'session_organize', 'closeout': 'session_closeout'}
 ORGANIZE_ALIASES = {'formal_item_id': 'item_id', 'formal_revision': 'revision',
                     'formal_item_revision': 'revision'}
 ORGANIZE_FIELDS = {'title', 'title_revision', 'work_item', 'note', 'formal_action',
-                   'item_id', 'revision', 'fields', 'plan', 'work_path', 'work_node'}
+                   'item_id', 'revision', 'fields', 'plan', 'work_path', 'work_node', 'work_revision', 'plan_offset'}
 
 
 def organize_arguments(arguments):
@@ -164,15 +164,15 @@ def instructions():
             '精炼标题传 title 和刚查到的 title_revision；所有来源的标题都可修改，版本冲突先重查。'
             '正式归属已初建，不重复创建；更新参数为 formal_action=update、item_id（查询结果 formal_item.id）、'
             'revision（查询结果 formal_item.revision）及 fields；title_revision 只用于标题，不是工作项版本。'
-            '工作树按工作内容生长，不按项目或会话：organize 的查询结果 work_paths 列出已有工作；多步任务在 organize 里写 work_path（如“工作台/界面/工作地图”）和 plan（[{title,status}]，阶段完成时更新），'
-            'closeout 也写 work_path，指明这次工作属于哪一项（复用已有路径，不存在的会自动长出）。'
+            'organize 查 work_node 的已有步骤、进度与待办。按新要求接续，沿用同一节点。新主题参考 work_paths 并指定 work_path（如“工作台/界面/工作地图”）。'
+            '多步任务写 plan（[{title,status}]），阶段完成时更新，已有计划传 work_revision=work_node.revision。长计划按 next_plan_offset 传 plan_offset 继续读。closeout 默认沿用当前节点。'
             f'收尾用 `python "{script}" closeout --input <文件>`，action=record，category=code/config/mixed/analysis/artifact，summary及必要changes/checks/backups/activation/pending。'
             'checks无原始回执关联时只作为声明；不能把登记等同验收。两个命令不需要或接受数据库路径、会话ID、口令。'
             '仅本轮有效；不能枚举环境或打印桥凭据。若调用失败如实记录，不伪称已改标题或已登记。')
 
 
 @contextmanager
-def session(request, emit):
+def session(request, emit, *, work_notes=None):
     previous = {key: os.environ.get(key) for key in (ENV_URL, ENV_TOKEN)}
     if not enabled(request):
         # A nested read/chat/delegated worker must not inherit a parent full
@@ -189,6 +189,10 @@ def session(request, emit):
     bridge = Bridge(request, emit)
     os.environ.update({ENV_URL: bridge.url, ENV_TOKEN: bridge.token})
     try:
+        if work_notes is not None and not request.get('cli_command'):
+            work = bridge.native.store.work_graph.turn_context(bridge.native)
+            if work:
+                work_notes.append(work)
         yield instructions()
     finally:
         for key, value in previous.items():

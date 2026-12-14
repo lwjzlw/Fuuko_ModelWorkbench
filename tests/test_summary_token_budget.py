@@ -107,6 +107,11 @@ class SummaryTokenWorkerTests(unittest.TestCase):
         item['context_window_tokens'] = 0
         with patch.dict(providers.KNOWN_CONTEXT_CAPABILITIES, {'exact-fixture': reference}):
             self.assertEqual(handoff_worker.summary_input_token_limit(item, 'exact-fixture'), 32768 - overhead)
+        # Unregistered: the long-context assumption, a total window with the output reserved.
+        self.assertEqual(handoff_worker.summary_input_token_limit(item, 'exact-fixture'),
+                         providers.ASSUMED_CONTEXT_WINDOW_TOKENS - 4096 - overhead)
+        # Only a configured legacy character budget leaves the summarizer without a token limit.
+        item['context_chars'] = 50000
         self.assertIsNone(handoff_worker.summary_input_token_limit(item, 'exact-fixture'))
 
     def test_small_known_window_material_fits_actual_wire_and_preserves_inputs(self):

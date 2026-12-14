@@ -23,6 +23,67 @@ class Inbox:
 
 
 class KimiTests(unittest.TestCase):
+    def test_public_progress_and_plan_survive_without_repeating_in_final_answer(self):
+        self.assertEqual(self.run_case('progress_and_plan'), 0)
+        self.assertEqual(self.events[-1]['text'], 'Only the final answer.')
+        progress = [event for event in self.events if event['type'] == 'text']
+        self.assertEqual([event['text'] for event in progress], ['Public progress before reading.'])
+        self.assertTrue(all(event['segment']['final'] is False for event in progress))
+        plans = [event for event in self.events if event['type'] == 'tool' and event['name'] == 'cli_plan']
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[0]['call_id'], plans[1]['call_id'])
+        self.assertEqual([row['status'] for row in plans[0]['arguments']['todos']], ['in_progress', 'pending'])
+        self.assertEqual([row['status'] for row in plans[1]['arguments']['todos']], ['completed', 'completed'])
+
+    def test_plan_statuses_and_run_local_identity_remain_structured(self):
+        def client():
+            value = object.__new__(kimi._Acp)
+            value.session, value.accept_updates, value.tools = 'parent', True, {}
+            value.emit = self.emit
+            return value
+
+        first = client()
+        update = {'method': 'session/update', 'params': {'sessionId': 'parent', 'update': {
+            'sessionUpdate': 'plan', 'entries': [{'content': 'Read fixture', 'status': 'completed'},
+                {'content': 'Wait for input', 'status': 'blocked'}, {'content': 'Verify fixture', 'status': 'in_progress'}]}}}
+        first._event(update)
+        first._event(update)
+        second = client()
+        second._event(update)
+        plans = [event for event in self.events if event['type'] == 'tool' and event['name'] == 'cli_plan']
+        self.assertEqual(len(plans), 3)
+        self.assertEqual(plans[0]['call_id'], plans[1]['call_id'])
+        self.assertNotEqual(plans[0]['call_id'], plans[2]['call_id'])
+        self.assertEqual([row['status'] for row in plans[0]['arguments']['todos']], ['completed', 'pending', 'in_progress'])
+        self.assertIn('blocked', plans[0]['arguments']['explanation'])
+
+    def test_other_session_text_cannot_enter_parent_answer(self):
+        client = object.__new__(kimi._Acp)
+        client.session, client.accept_updates, client.text, client.output_size = 'parent', True, [], 0
+        client.emit = self.emit
+        client._event({'method': 'session/update', 'params': {'sessionId': 'child', 'update': {
+            'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Child-only text'}}}})
+        self.assertEqual(client.text, [])
+        self.assertEqual(self.events, [])
+
+    def test_acp_tool_identity_sparse_updates_failure_and_bounded_details(self):
+        acp = object.__new__(kimi._Acp)
+        acp.emit, acp.tools = self.emit, {}
+        acp._tool_event({'toolCallId':'native-1','name':'Shell','title':'Preparing command','status':'pending',
+                         'rawInput':{'command':'echo fixture','password':'sensitive_fixture','source_text':'x'*90000}})
+        acp._tool_event({'toolCallId':'native-1','title':'Running echo','rawInput':None,'locations':[{'path':'input.txt'}],
+                         'content':[{'type':'content','content':{'type':'text','text':'first line\nsecond line'}}]})
+        acp._tool_event({'toolCallId':'native-1','status':'failed','rawOutput':None})
+        for event in self.events:
+            self.assertEqual((event['name'],event['call_id']),('kimi·Shell','native-1'))
+            self.assertEqual(event['arguments']['input']['command'],'echo fixture')
+            self.assertNotIn('sensitive_fixture',str(event))
+            self.assertLess(len(json.dumps(event)),20000)
+        self.assertEqual(self.events[-1]['result']['error']['message'],'first line\nsecond line')
+        self.assertEqual(self.events[-1]['arguments']['locations'],[{'path':'input.txt'}])
+        acp._tool_event({'toolCallId':'native-2','name':'Read','status':'completed','rawOutput':False})
+        self.assertIs(self.events[-1]['result']['result']['output'],False)
+
     def test_agent_id_comes_only_from_the_native_agent_header(self):
         acp = object.__new__(kimi._Acp)
         acp.session, acp.accept_updates, acp.tools = 'parent', True, {}
@@ -75,13 +136,17 @@ class KimiTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError): kimi.validate_options(value)
         self.assertFalse(kimi.describe(self.data)['supports_steer'])
 
+    def test_large_acp_initialize_response_allows_turn_to_complete(self):
+        self.assertEqual(self.run_case('large_init'), 0)
+        self.assertEqual(self.events[-1]['text'], 'new answer')
+
     def test_success_tools_rules_and_binding(self):
         self.assertEqual(self.run_case(rules='使用简体中文并保留证据'), 0)
         self.assertTrue(kimi.load_conversation(self.data, 'chat1').startswith('fake-'))
         final = self.events[-1]
         self.assertEqual(final['type'], 'result'); self.assertEqual(final['text'], 'new answer')
         self.assertEqual(final['completion_basis'], 'cli_terminal_only')
-        self.assertTrue(any(e.get('status') == 'complete' and e.get('name') == 'Read' for e in self.events))
+        self.assertTrue(any(e.get('status') == 'complete' and e.get('name') == 'kimi·Read' for e in self.events))
         prompt = next(c for c in self.calls() if c.get('method') == 'session/prompt')['params']['prompt']
         self.assertIn('使用简体中文并保留证据', prompt[0]['text'])
         self.assertTrue(any(c.get('method') == 'session/close' for c in self.calls()))
@@ -169,7 +234,7 @@ class KimiTests(unittest.TestCase):
         def emit(kind, **values):
             self.emit(kind, **values)
             if kind == 'tool' and values.get('status') == 'waiting':
-                self.inbox.notes.append({'id': 'human1', 'text': 'Approve once'})
+                self.inbox.notes.append({'id':'human1','kind':'answer','question_id':values['call_id'],'text':'Approve once'})
         self.assertEqual(self.run_case('permission', emit=emit), 0)
         reply = next(c for c in self.calls() if c.get('id') == 'permission-1')
         self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': 'approve_once'})
@@ -192,7 +257,7 @@ class KimiTests(unittest.TestCase):
             if kind == 'tool' and values.get('status') == 'waiting':
                 identity = 'fresh-reject-' + str(len(answers) + 1)
                 answers.append(identity)
-                self.inbox.notes.append({'id': identity, 'text': 'Reject'})
+                self.inbox.notes.append({'id':identity,'kind':'answer','question_id':values['call_id'],'text':'Reject'})
 
         with patch.object(kimi._Acp, '_permission', permission):
             self.assertEqual(self.run_case('permission', emit=emit), 0)
@@ -219,7 +284,8 @@ class KimiTests(unittest.TestCase):
             self.emit(kind, **values)
             if kind == 'tool' and values.get('status') == 'waiting':
                 waiting.append(values['call_id'])
-                self.inbox.notes.append({'id': 'fresh-' + str(len(waiting)), 'text': 'Reject'})
+                self.inbox.notes.extend([{'id':'outdated','kind':'answer','question_id':'old-question','text':'Approve once'},
+                    {'id':'fresh-' + str(len(waiting)),'kind':'answer','question_id':values['call_id'],'text':'Reject'}])
                 if len(waiting) == 1:
                     self.inbox.notes.append({'id': 'extra-after-first-question', 'text': 'Approve once'})
 
@@ -232,6 +298,7 @@ class KimiTests(unittest.TestCase):
                                                   {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'}]}})
         self.assertEqual(len(set(waiting)), 2)
         self.assertEqual([r['result']['outcome']['optionId'] for r in replies], ['reject', 'reject'])
+        self.assertTrue(all(event['arguments']['interaction_kind'] == 'permission' for event in self.events if event['type']=='tool'))
         self.assertEqual([e['ids'] for e in self.events if e['type'] == 'input_ack'], [['fresh-1'], ['fresh-2']])
         self.assertEqual([n['id'] for n in client.pending],
                          ['queued-before-1', 'extra-after-first-question', 'queued-before-2'])
@@ -245,7 +312,7 @@ class KimiTests(unittest.TestCase):
         self.log.write_text('', encoding='utf-8')
         def emit(kind, **values):
             self.emit(kind, **values)
-            if kind == 'tool' and values.get('status') == 'waiting': self.inbox.notes.append({'id': 'human2', 'text': 'Blue'})
+            if kind == 'tool' and values.get('status') == 'waiting': self.inbox.notes.append({'id':'human2','kind':'answer','question_id':values['call_id'],'text':'Blue'})
         self.assertEqual(self.run_case('question', emit=emit), 0)
         reply = next(c for c in self.calls() if c.get('id') == 'permission-1')
         self.assertEqual(reply['result']['outcome']['optionId'], 'q0_opt_0')
@@ -289,7 +356,7 @@ class KimiTests(unittest.TestCase):
                 def emit(kind, **values):
                     self.emit(kind, **values)
                     if kind == 'tool' and values.get('status') == 'waiting':
-                        self.inbox.notes.append({'id': 'human-' + scenario, 'text': answer})
+                        self.inbox.notes.append({'id':'human-' + scenario,'kind':'answer','question_id':values['call_id'],'text':answer})
                 self.assertEqual(self.run_case(scenario, emit=emit), 0)
                 reply = next(c for c in self.calls() if c.get('id') == 'permission-1')
                 self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': expected})
@@ -317,7 +384,7 @@ class KimiTests(unittest.TestCase):
     def test_arbitrary_free_text_does_not_approve(self):
         def emit(kind, **values):
             self.emit(kind, **values)
-            if kind == 'tool' and values.get('status') == 'waiting': self.inbox.notes.append({'id': 'human3', 'text': 'write anything'})
+            if kind == 'tool' and values.get('status') == 'waiting': self.inbox.notes.append({'id':'human3','kind':'answer','question_id':values['call_id'],'text':'write anything'})
         self.assertEqual(self.run_case('permission', emit=emit), 0)
         reply = next(c for c in self.calls() if c.get('id') == 'permission-1')
         self.assertEqual(reply['result']['outcome']['outcome'], 'cancelled')
@@ -345,7 +412,9 @@ class KimiTests(unittest.TestCase):
         self.assertIn('Stop and check the tests first.', prompts[1]['params']['prompt'][0]['text'])
         result = self.events[-1]
         self.assertEqual((result['type'], result['steps']), ('result', 2))
-        self.assertTrue(result['text'].startswith('partial work\n\nfollow-up answer:'), result['text'])
+        self.assertTrue(result['text'].startswith('follow-up answer:'), result['text'])
+        progress = [event for event in self.events if event['type'] == 'text']
+        self.assertEqual([event['text'] for event in progress], ['partial work'])
         self.assertIn('now1', [i for e in self.events if e['type'] == 'input_ack' for i in e['ids']])
         self.assertTrue(any('打断' in e.get('text', '') for e in self.events if e['type'] == 'status'))
 
@@ -354,12 +423,15 @@ class KimiTests(unittest.TestCase):
             self.emit(kind, **values)
             if kind == 'delta' and values['text'] == 'partial work':
                 self.inbox.notes.append({'id': 'q1', 'kind': 'note', 'text': 'Queued follow-up.', 'send_now': False})
+                self.inbox.notes.append({'id': 'q2', 'kind': 'note', 'text': 'Leave this queued.'})
             if kind == 'status' and '已收到补充' in values.get('text', ''):
                 self.inbox.notes.append({'id': 'f1', 'kind': 'flush', 'text': '', 'send_now': True, 'input_id': 'q1'})
         self.assertEqual(self.run_case('long_turn', emit=emit), 0)
         prompts = [c for c in self.calls() if c.get('method') == 'session/prompt']
-        self.assertEqual(len(prompts), 2)
+        self.assertEqual(len(prompts), 3)
         self.assertEqual([b['text'] for b in prompts[1]['params']['prompt'] if b['type'] == 'text'][0].count('Queued follow-up.'), 1)
+        self.assertNotIn('Leave this queued.',str(prompts[1]))
+        self.assertIn('Leave this queued.',str(prompts[2]))
         self.assertEqual(sum(c.get('method') == 'session/cancel' for c in self.calls()), 1)
 
     def test_send_now_is_the_default_and_can_switch_back_to_queueing(self):
@@ -368,8 +440,9 @@ class KimiTests(unittest.TestCase):
         self.assertEqual((info['supports_send_now'], info['send_now_mode']), (True, 'interrupt'))
         self.assertTrue(cli_registry.capabilities(self.item, self.data)['supports_send_now'])
         kimi.save_options(self.data, {'supplement': 'queue'})
-        self.assertFalse(kimi.describe(self.data)['supports_send_now'])
-        self.assertFalse(cli_registry.capabilities(self.item, self.data)['supports_send_now'])
+        self.assertTrue(kimi.describe(self.data)['supports_send_now'])
+        self.assertFalse(kimi.describe(self.data)['default_send_now'])
+        self.assertTrue(cli_registry.capabilities(self.item, self.data)['supports_send_now'])
         with self.assertRaises(ValueError):
             kimi.validate_options({'supplement': 'steer'})
         # An unreadable settings file must not break the source list; the default applies.
@@ -432,6 +505,18 @@ class KimiTests(unittest.TestCase):
                 gateway = SimpleNamespace(url='http://127.0.0.1:1', token='fixture')
                 private = kimi.child_env(self.data, self.item, gateway, 'fixture-model')
                 self.assertTrue(Path(private['KIMI_CODE_HOME']).is_relative_to(self.data))
+
+    def test_api_context_size_follows_the_model_window(self):
+        # 2026-12-06: before, every API model got the 262144 fallback option (1M Claude included).
+        gateway = SimpleNamespace(url='http://127.0.0.1:1', token='fixture')
+        def size(model, **item):
+            env = kimi.child_env(self.data, {**self.item, 'id': 'kimi-api', **item}, gateway, model)
+            text = (Path(env['KIMI_CODE_HOME']) / 'config.toml').read_text(encoding='utf-8')
+            return int(text.split('max_context_size = ')[1].split()[0])
+        self.assertEqual(size('claude-opus-5-5'), 1000000)
+        self.assertEqual(size('gpt-6.2-sol'), 922000)
+        self.assertEqual(size('claude-opus-5-5', context_window_tokens=65536), 65536)  # source declaration first
+        self.assertEqual(size('fixture-model'), kimi.default_options()['api_context_tokens'])  # fallback option
 
     def test_private_api_environment_clears_ambient_model_overrides(self):
         with patch.dict(os.environ, {'KIMI_MODEL_API_KEY': 'ambient-secret', 'KIMI_MODEL_NAME': 'unexpected', 'KIMI_CODE_CUSTOM_HEADERS': 'Authorization: secret'}):

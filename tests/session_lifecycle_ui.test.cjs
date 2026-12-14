@@ -20,6 +20,11 @@ async function main(){
  await page.waitForFunction(title=>document.querySelector('#currentWorkItem').textContent.includes(title),item.title,{timeout:2000});
  await api('/api/work-item/update',{id:item.id,revision:item.revision,next_action:'Synthetic next action'});await page.evaluate(id=>loadChat(id),chat.id);
  await page.waitForFunction(()=>document.querySelector('#currentWorkItem').textContent.includes('Synthetic next action'),{},{timeout:2000});
+ // A delayed end-of-run notification can also arrive after the last updateView().
+ const latest=(await api('/api/work-item/for-chat?chat_id='+chat.id)).item;
+ await api('/api/work-item/update',{id:item.id,revision:latest.revision,next_action:'After final render'});
+ await page.evaluate(id=>workTreeChanged(id,true),chat.id);
+ await page.waitForFunction(()=>document.querySelector('#currentWorkItem').textContent.includes('After final render'),{},{timeout:2000});
  assert.equal((await api('/api/work-items?project_id='+project.id)).items.length,1);assert.deepEqual(errors,[]);console.log('session_lifecycle_ui OK: first HTTP send creates item/title and same-chat reload refreshes organization');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server){try{await api('/api/shutdown',{});}catch{}for(let i=0;i<30&&server.exitCode===null;i++)await delay(100);if(server.exitCode===null)server.kill();await delay(200);}fs.rmSync(data,{recursive:true,force:true});});

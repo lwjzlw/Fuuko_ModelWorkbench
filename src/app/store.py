@@ -22,17 +22,8 @@ MAX_MEMORY_CHARS = 100_000
 MAX_TOOLS_CHARS = 16 * 1024 * 1024  # UTF-8 payload bytes; name kept for compatibility.
 MAX_TOOL_ARGUMENT_CHARS = 50_000
 MAX_TOOL_RESULT_CHARS = 300_000
-MAX_NATIVE_BYTES = 8 * 1024 * 1024
-MAX_PROCESS_SEGMENT_CHARS = 200_000
-MAX_PROCESS_SEGMENTS = 1024
-MAX_PROCESS_TOTAL_CHARS = 4_000_000
-PROCESS_TRUNCATED_MARKER = '\n[本段过程文字超过 200000 字符，已截断保存。]'
-MAX_NATIVE_MESSAGES = 10000
-MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
-MAX_MESSAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024
-MAX_ATTACHMENT_COUNT = 8
-MAX_CONTEXT_IMAGE_BYTES = 20 * 1024 * 1024
-MAX_CONTEXT_IMAGES = 64
+MAX_NATIVE_BYTES = float('inf')
+MAX_NATIVE_MESSAGES = float('inf')
 IMAGE_CONTEXT_COST = 4000
 MAX_RECOVERY_CONTEXT_CHARS = 24000
 MESSAGE_STATUSES = {"complete", "pending", "streaming", "error", "cancelled"}
@@ -305,7 +296,7 @@ def _now():
 
 
 def _text(value, name, maximum, *, empty=False, strip=False):
-    if not isinstance(value, str) or "\x00" in value or len(value) > maximum:
+    if not isinstance(value, str) or "\x00" in value or (maximum is not None and len(value) > maximum):
         raise ValueError(name + "类型或长度无效。")
     if not empty and not value.strip():
         raise ValueError(name + "不能为空。")
@@ -374,7 +365,7 @@ def validate_native_state(value):
     except (TypeError,ValueError,UnicodeError,RecursionError):
         raise ValueError('原生状态必须是可编码的 JSON 数据。') from None
     if len(encoded)>MAX_NATIVE_BYTES:
-        raise ValueError('原生状态超过 8 MiB，未截断或静默丢弃。')
+        raise ValueError('原生状态超过显式配置的归档容量，完整历史仍已保留。')
     return payload
 
 
@@ -496,6 +487,9 @@ class Store:
             # Per-chat reasoning level ('' follows the source/CLI setting).
             if 'effort' not in {row['name'] for row in db.execute('PRAGMA table_info(chats)')}:
                 db.execute("ALTER TABLE chats ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
+            # Duration of a 'thought' process segment (the CLI's own "Thought for N s"); NULL otherwise.
+            if 'elapsed_ms' not in {row['name'] for row in db.execute('PRAGMA table_info(message_process)')}:
+                db.execute('ALTER TABLE message_process ADD COLUMN elapsed_ms INTEGER NULL')
             # Existing user rows were created only by the desktop user API.
             db.execute("UPDATE messages SET origin=CASE WHEN role='user' THEN 'human' ELSE 'assistant' END WHERE origin='legacy'")
             # User-created cross-chat links: the link itself is the read-only authorization.
@@ -802,7 +796,9 @@ class Store:
             saved_attachments = {}
             for row in attachment_rows:
                 saved_attachments.setdefault(row['message_id'],[]).append(self._attachment_metadata(row))
-            process_rows = db.execute('''SELECT p.message_id,p.seq,p.step,p.kind,p.text,p.created_at
+            # Read-only stores skip migrations, so an older database may lack the column.
+            elapsed = 'p.elapsed_ms' if 'elapsed_ms' in {r['name'] for r in db.execute('PRAGMA table_info(message_process)')} else 'NULL AS elapsed_ms'
+            process_rows = db.execute('''SELECT p.message_id,p.seq,p.step,p.kind,p.text,p.created_at,''' + elapsed + '''
                 FROM message_process p JOIN messages m ON m.id=p.message_id WHERE m.chat_id=?
                 ORDER BY p.message_id,p.seq''',(chat_id,)).fetchall()
             context_rows = db.execute('''SELECT c.message_id,c.payload FROM message_context c
@@ -831,8 +827,10 @@ class Store:
                 except (ValueError, TypeError):
                     continue
             for row in process_rows:
-                saved_process.setdefault(row['message_id'],[]).append(
-                    {'seq':row['seq'],'step':row['step'],'kind':row['kind'],'text':row['text'],'created_at':row['created_at']})
+                item = {'seq':row['seq'],'step':row['step'],'kind':row['kind'],'text':row['text'],'created_at':row['created_at']}
+                if row['elapsed_ms'] is not None:
+                    item['elapsed_ms'] = row['elapsed_ms']
+                saved_process.setdefault(row['message_id'],[]).append(item)
             for message in result["messages"]:
                 message['attachments'] = saved_attachments.get(message['id'],[])
                 if message["role"] == "assistant":
@@ -1218,7 +1216,7 @@ class Store:
         if not isinstance(record,dict):
             raise ValueError('附件记录无效。')
         identity, project_id = _id(record.get('id')), _id(record.get('project_id'))
-        name = _text(record.get('name'),'附件名称',255,strip=True)
+        name = _text(record.get('name'),'附件名称',None,strip=True)
         if any(ord(char)<32 for char in name) or '/' in name or '\\' in name or name in ('.','..'):
             raise ValueError('附件名称须为不含路径的文件名。')
         mime = _text(record.get('mime'),'附件 MIME',120)
@@ -1228,12 +1226,12 @@ class Store:
         if kind not in ('text','image') or (kind=='image' and mime not in ('image/png','image/jpeg','image/webp','image/gif')):
             raise ValueError('附件类型无效。')
         size = record.get('size')
-        if type(size) is not int or not 1<=size<=MAX_ATTACHMENT_SIZE:
-            raise ValueError('单个附件须在 1 字节到 10 MiB 之间。')
-        extracted = _text(record.get('extracted_text',''),'附件提取文本',22000,empty=True)
-        warning = _text(record.get('warning',''),'附件提取提示',1000,empty=True)
+        if type(size) is not int or size < 0:
+            raise ValueError('附件大小须为非负整数字节数。')
+        extracted = _text(record.get('extracted_text',''),'附件提取文本',None,empty=True)
+        warning = _text(record.get('warning',''),'附件提取提示',None,empty=True)
         try:
-            candidate = Path(_text(record.get('path'),'附件存储路径',4096)).resolve(strict=True)
+            candidate = Path(_text(record.get('path'),'附件存储路径',None)).resolve(strict=True)
             root = (self.data_dir/'attachments').resolve()
             candidate.relative_to(root)
             if not candidate.is_file() or candidate.stat().st_size!=size:
@@ -1258,8 +1256,6 @@ class Store:
 
     def get_attachment_metadata(self, attachment_id):
         return self._attachment_metadata(self.get_attachment(attachment_id))
-
-    MAX_DRAFT_TEXT, MAX_DRAFT_FILES = 200_000, 32
 
     def drafts(self):
         """All saved composer drafts; attachments that no longer exist are dropped."""
@@ -1290,11 +1286,12 @@ class Store:
         project_id = _id(project_id)
         if chat_key != 'new':
             chat_key = _id(chat_key)
-        text = _text(text, '草稿', self.MAX_DRAFT_TEXT, empty=True)
-        if (not isinstance(files, (list, tuple)) or len(files) > self.MAX_DRAFT_FILES
-                or any(not isinstance(item, str) or not item or len(item) > 1024 or '\x00' in item for item in files)):
+        text = _text(text, '草稿', None, empty=True)
+        if (not isinstance(files, (list, tuple))
+                or any(not isinstance(item, str) or not item or '\x00' in item for item in files)):
             raise ValueError('草稿里的文件路径无效。')
-        if (not isinstance(attachment_ids, (list, tuple)) or len(attachment_ids) > MAX_ATTACHMENT_COUNT
+        if (not isinstance(attachment_ids, (list, tuple))
+                or any(not isinstance(item, str) for item in attachment_ids)
                 or len(set(attachment_ids)) != len(attachment_ids)):
             raise ValueError('草稿附件无效。')
         attachment_ids = [_id(item) for item in attachment_ids]
@@ -1322,10 +1319,10 @@ class Store:
 
     def attach_message(self, message_id, attachment_ids):
         identity = _id(message_id)
-        if (not isinstance(attachment_ids,list) or len(attachment_ids)>MAX_ATTACHMENT_COUNT
+        if (not isinstance(attachment_ids,list)
                 or any(not isinstance(item,str) for item in attachment_ids)
                 or len(set(attachment_ids))!=len(attachment_ids)):
-            raise ValueError('每条消息最多关联 8 个不同附件。')
+            raise ValueError('消息附件须为不同附件 ID 组成的列表。')
         attachment_ids = [_id(item) for item in attachment_ids]
         with self._connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1342,8 +1339,6 @@ class Store:
                 if row is None or row['project_id']!=message['project_id']:
                     raise ValueError('附件不存在或不属于本消息项目。')
                 records.append(row)
-            if sum(row['size'] for row in records)>MAX_MESSAGE_ATTACHMENT_BYTES:
-                raise ValueError('每条消息的附件总大小不得超过 20 MiB。')
             for position, attachment_id in enumerate(attachment_ids):
                 db.execute('INSERT OR IGNORE INTO message_attachments(message_id,attachment_id,position) VALUES(?,?,?)',(identity,attachment_id,position))
             return [self._attachment_metadata(row) for row in records]
@@ -1450,8 +1445,11 @@ class Store:
         except (TypeError, RecursionError):
             raise ValueError('外置命令输出必须是有效 JSON 数据。') from None
 
-    def save_process_segment(self, message_id, seq, step, text, kind='text'):
+    def save_process_segment(self, message_id, seq, step, text, kind='text', elapsed_ms=None):
         """Persist one public process segment the model already showed the UI.
+
+        kind 'thought' is the CLI's own displayed reasoning summary: shown in the
+        activity log only and excluded from model-facing material (handoffs).
 
         Idempotent per (message_id, seq): a re-delivered segment is ignored, while
         identical text from a different step is kept. Only an in-progress assistant
@@ -1459,30 +1457,25 @@ class Store:
         Returns {'saved': bool, 'truncated': bool}.
         """
         identity = _id(message_id)
-        if type(seq) is not int or not 1 <= seq <= MAX_PROCESS_SEGMENTS:
+        if type(seq) is not int or seq < 1:
             raise ValueError('过程段序号无效。')
-        if type(step) is not int or not 1 <= step <= 1024:
+        if type(step) is not int or step < 1:
             raise ValueError('过程段步骤号无效。')
-        if kind not in ('text',):
+        if kind not in ('text', 'thought'):
             raise ValueError('过程段类型无效。')
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError('过程段文字不能为空。')
-        truncated = len(text) > MAX_PROCESS_SEGMENT_CHARS
-        if truncated:
-            text = text[:MAX_PROCESS_SEGMENT_CHARS - len(PROCESS_TRUNCATED_MARKER)] + PROCESS_TRUNCATED_MARKER
+        if elapsed_ms is not None and (type(elapsed_ms) is not int or not 0 <= elapsed_ms <= 86_400_000 or kind != 'thought'):
+            raise ValueError('过程段耗时无效。')
+        if not isinstance(text, str) or (not text.strip() and not (kind == 'thought' and elapsed_ms is not None)):
+            raise ValueError('过程段文字不能为空。')  # a thought may be a bare duration
         with self._connection() as db:
             message = db.execute('SELECT role,status FROM messages WHERE id=?', (identity,)).fetchone()
             if message is None or message['role'] != 'assistant':
                 raise ValueError('过程记录必须关联已有助手消息。')
             if message['status'] not in ('pending', 'streaming'):
                 raise ValueError('已结束的回复不再接受过程记录。')
-            used = db.execute('SELECT COALESCE(SUM(LENGTH(text)),0) FROM message_process WHERE message_id=?',
-                              (identity,)).fetchone()[0]
-            if used + len(text) > MAX_PROCESS_TOTAL_CHARS:
-                raise ValueError('本轮过程记录超过 4000000 字符限制。')
-            saved = db.execute('''INSERT OR IGNORE INTO message_process(message_id,seq,step,kind,text,created_at)
-                VALUES(?,?,?,?,?,?)''', (identity, seq, step, kind, text, _now())).rowcount == 1
-        return {'saved': saved, 'truncated': truncated}
+            saved = db.execute('''INSERT OR IGNORE INTO message_process(message_id,seq,step,kind,text,created_at,elapsed_ms)
+                VALUES(?,?,?,?,?,?,?)''', (identity, seq, step, kind, text, _now(), elapsed_ms)).rowcount == 1
+        return {'saved': saved, 'truncated': False}
 
     def save_native_state(self, message_id, state):
         """Private transport state. Never joined into get_chat or UI tool history."""
@@ -1575,7 +1568,7 @@ class Store:
             'reason': reason, **result, 'adopted_by_request': 'unknown',
             'notice': 'installed 仅表示持久化安装；缺少请求采用证据时为 unknown。不返回摘要正文。'}
 
-    def update_chat(self, chat_id, **allowed):
+    def update_chat(self, chat_id, *, select_ordinary=False, **allowed):
         if any(key not in {"title", "provider", "model", "archived", "effort"} for key in allowed):
             raise ValueError("只能修改标题、模型选择、推理强度或归档状态。")
         if "effort" in allowed:
@@ -1587,8 +1580,19 @@ class Store:
         if "archived" in allowed and not isinstance(allowed["archived"], bool):
             raise ValueError("archived 必须是布尔值。")
         with self._connection() as db:
+            # An explicit switch out of a project team saves the new model and clears
+            # the chat's team choice together, including on validation or write errors.
+            if select_ordinary:
+                if not ('provider' in allowed and 'model' in allowed):
+                    raise ValueError('请提供完整的模型与来源。')
+                team_db = self.data_dir / 'project-teams.sqlite3'
+                if not team_db.is_file():
+                    raise ValueError('项目组记录暂不可用，请稍后重试。')
+                db.execute('ATTACH DATABASE ? AS team_state', (str(team_db),))
             db.execute('BEGIN IMMEDIATE')
             old = self._chat(db, chat_id)
+            if select_ordinary:
+                db.execute("INSERT OR REPLACE INTO team_state.team_chat_selection(chat_id,selection) VALUES(?, 'null')", (chat_id,))
             _selection(allowed.get("provider", old["provider"]), allowed.get("model", old["model"]))
             if allowed:
                 values = dict(allowed, updated_at=_now())
@@ -1878,7 +1882,7 @@ class Store:
         return source_sha256
 
     def get_history_evidence(self, chat_id, provider, model, message_id, call_id='', offset=0, limit=8000,
-                             *, expected_sha256=''):
+                             *, expected_sha256='', include_question=False):
         _selection(provider, model)
         self._validate_evidence_hash(expected_sha256)
         if (not isinstance(call_id, str) or len(call_id) > 300 or '\x00' in call_id
@@ -1888,7 +1892,20 @@ class Store:
             row, text, tools = self._history_evidence_data(db, chat_id, provider, model, message_id, call_id)
         source_sha256 = self._evidence_hash(text, expected_sha256)
         end = min(len(text), offset + limit)
-        return {'chat_id': chat_id, 'message_id': message_id, 'call_id': call_id,
+        details = {}
+        if include_question and call_id:
+            # The hash and offsets still refer to the receipt. A reply such as
+            # "the second one" also needs its original question and option order.
+            from checkpoint_facts import question_context
+            from context_state import safe_text
+            entry = next((t for t in tools if t.get('call_id') == call_id), {})
+            if entry.get('name') == 'ask_user' and entry.get('status') == 'complete':
+                # This is context for the returned receipt, not a verification
+                # verdict. Native-only archives may retain JSON arguments.
+                question = question_context(entry.get('arguments'), safe_text)
+                if question is not None:
+                    details['question_context'] = json.dumps(question, ensure_ascii=False)
+        return {**details, 'chat_id': chat_id, 'message_id': message_id, 'call_id': call_id,
                 'role': row['role'], 'status': row['status'], 'provider': row['provider'], 'model': row['model'],
                 'content': text[offset:end], 'offset': offset, 'next_offset': end if end < len(text) else None,
                 'total_chars': len(text), 'truncated': offset > 0 or end < len(text),
@@ -2239,18 +2256,17 @@ class Store:
             prepared[index] = (content, native)
             return prepared[index]
         def pick(room):
-            chosen, used, image_bytes, image_count = [], 0, 0, 0
+            chosen, used = [], 0
             for index in reversed(range(len(rows))):
                 row = rows[index]
                 content, native = prepare(index)
                 files = attached.get(row['id'],[])
-                images = [item for item in files if item['kind']=='image']
-                next_image_bytes = image_bytes+sum(item['size'] for item in images)
-                next_image_count = image_count+len(images)
                 cost = message_cost(content, row['role'], old_notes.get(row['id'], ''), files)
                 if native is not None:
                     # A complete tool sequence is one indivisible history item.
-                    cost = max(cost,cost_text(json.dumps(native['trace'],ensure_ascii=False,separators=(',',':'))))
+                    from request_budget import measure
+                    metrics = measure({'model': model, 'messages': native['trace']})
+                    cost = max(cost, metrics['input_token_estimate' if token_mode else 'request_chars'])
                     replayable = native.get('replayable', True)
                     has_previous_user = index > 0 and rows[index - 1]['role'] == 'user'
                     if not replayable or (used + cost > room and has_previous_user):
@@ -2273,14 +2289,13 @@ class Store:
                                 reason='budget' if replayable else 'checkpoint')
                             native = None
                             cost = message_cost(content, row['role'])
-                if used + cost > room or next_image_bytes>MAX_CONTEXT_IMAGE_BYTES or next_image_count>MAX_CONTEXT_IMAGES:
+                if used + cost > room:
                     if not chosen:
-                        raise ValueError("最新完整消息超过上下文或图像预算；请缩短消息、减少附件或提高文本预算，历史未删除。")
+                        raise ValueError("最新完整消息超过上下文预算；请提高来源的上下文预算或缩短本次内容，历史已保留。")
                     break
                 chosen.append((index, {'message':{"role": row["role"], "content": content},
                                       'message_id':row['id'],'native':native,'attachments':files}, cost))
                 used += cost
-                image_bytes, image_count = next_image_bytes, next_image_count
             chosen.reverse()
             # Start at a user message so truncation never leaves an orphan answer.
             while chosen and chosen[0][1]['message']["role"] == "assistant":

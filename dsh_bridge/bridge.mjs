@@ -29,7 +29,6 @@ const MAX_OUTPUT_BYTES = Number(process.env.MW_DSH_MAX_OUTPUT_BYTES || 65536)
 const DEFAULT_TIMEOUT_MS = Number(process.env.MW_DSH_DEFAULT_TIMEOUT_MS || 30000)
 const MAX_TIMEOUT_MS = 600000
 const STOP_GRACE_MS = Number(process.env.MW_DSH_STOP_GRACE_MS || 500)
-const MAX_LINE_BYTES = 1024 * 1024
 let poisoned = null
 
 const tools = new Map()
@@ -216,7 +215,6 @@ async function shutdown(id) {
 
 const rl = createInterface({ input: process.stdin })
 rl.on('line', (line) => {
-  if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) return fail(null, 'bad_request', 'request line too large')
   let req
   try { req = JSON.parse(line) } catch { return fail(null, 'bad_request', 'invalid JSON line') }
   const id = req.id ?? null

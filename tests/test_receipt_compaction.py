@@ -98,7 +98,10 @@ class ReceiptCompactionTests(unittest.TestCase):
                 restored=transport.AgentSession('fixture','fixture-model',[{'role':'user','content':'synthetic task'},{'role':'assistant','content':'done'},{'role':'user','content':'next'}],tools=[{'name':'run_command','description':'fixture','parameters':{'type':'object','properties':{}}}],native_turns=[{'index':1,**state}])
                 self.assertIn('output_evidence',json.dumps(restored.history))
         self.assertEqual(fixture.tools.tool_ledger,before)
-        self.assertEqual(fixture.tools.history_evidence(**result['output_evidence']['read_arguments']),text_before)
+        again=fixture.tools.history_evidence(**result['output_evidence']['read_arguments'])
+        # A second complete read of one location carries the readback-guard notice (2026-12-06).
+        self.assertIn('readback_notice',again)
+        self.assertEqual({k:v for k,v in again.items() if k!='readback_notice'},text_before)
         wrong=dict(result['output_evidence']['read_arguments'],expected_sha256='0'*64)
         with self.assertRaises(ValueError): fixture.tools.history_evidence(**wrong)
 

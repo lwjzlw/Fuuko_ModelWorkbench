@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 import plugin_preview as preview
 
 
@@ -133,16 +135,19 @@ class PreviewFallbackTests(unittest.TestCase):
         self.assertEqual(attempts[0]['status'], 'incomplete_or_invalid_png')
         self.assertEqual(attempts[1]['status'], 'ok')
 
-    def test_oversized_png_is_bounded_and_can_fall_back(self):
+    def test_complete_png_above_five_mib_is_returned(self):
+        text = b'Comment\x00' + b'x' * (5 * 1024 * 1024)
+        chunk = struct.pack('>I', len(text)) + b'tEXt' + text + struct.pack('>I', zlib.crc32(b'tEXt' + text))
+        large = self.png[:-12] + chunk + self.png[-12:]
         @contextmanager
         def runner(command, timeout):
             output = Path(next(value.split('=', 1)[1] for value in command if value.startswith('--screenshot=')))
-            output.write_bytes(self.png + b'excess' if command[0] == 'edge.exe' else self.png)
+            output.write_bytes(large)
             yield subprocess.CompletedProcess(command, 0, b'', b'')
-        with patch.object(preview, 'MAX_IMAGE_BYTES', len(self.png)):
-            raw, attempts = self.render(runner)
-        self.assertEqual(raw, self.png)
-        self.assertEqual(attempts[0]['status'], 'image_too_large')
+        raw, attempts = self.render(runner)
+        self.assertEqual(raw, large)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]['status'], 'ok')
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows private Job ownership')

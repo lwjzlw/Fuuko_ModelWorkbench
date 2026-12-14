@@ -230,7 +230,8 @@ class ProcessLifecycleTests(unittest.TestCase):
             def emit(kind, **values):
                 events.append({'type': kind, **values})
                 if kind == 'tool' and values.get('status') == 'waiting' and pending:
-                    inbox.queue.append({'id': str(len(events)), 'text': pending.pop(0)})
+                    inbox.queue.append({'id': str(len(events)), 'text': pending.pop(0),
+                                        'kind': 'answer', 'question_id': values['call_id']})
 
             host = cli_claude._Host(emit, inbox, mode, {'approval': approval})
             mapper = cli_claude._Mapper(emit)

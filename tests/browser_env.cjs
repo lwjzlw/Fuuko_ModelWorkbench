@@ -29,7 +29,14 @@ function outputDir(name){
 }
 
 // Rarely used buttons live in "⋯" menus (same element, moved). Open the containing menu, then click.
-async function menuClick(page,selector){await page.evaluate(s=>globalThis.MWShell?.reveal?.(s),selector);await page.locator(selector).click();}
+async function menuClick(page,selector){
+  const target=page.locator(selector);
+  if(await target.evaluate(n=>Boolean(n.closest('#conversationMaintenance')))){
+    await page.locator('#configure').evaluate(b=>b.click());
+    await page.locator('#conversationMaintenance>summary').click();
+  }else await page.evaluate(s=>globalThis.MWShell?.reveal?.(s),selector);
+  await target.click();
+}
 // "Is this action offered right now" for a button that may sit in a closed menu.
 async function available(page,selector){return page.evaluate(s=>{const n=document.querySelector(s);return Boolean(n&&!n.hidden&&!n.closest('[hidden]:not(.mw-menu)'));},selector);}
 

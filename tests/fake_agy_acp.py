@@ -44,7 +44,8 @@ for line in sys.stdin:
                 'message': 'Unknown sessionId' if scenario == 'missing_session' else 'Authentication required'}})
             continue
         session = params.get('sessionId', session)
-        result(identity, {'sessionId': session, 'models': {'availableModels': [{'modelId': 'fixture-model'}]}})
+        result(identity, {'sessionId': session, 'models': {'availableModels': [
+            {'modelId': name} for name in ('fixture-model', 'gemini-4-neon-high', 'gemini-4-neon-medium')]}})
     elif method in ('session/set_mode', 'session/set_model', 'session/set_config_option', 'session/close'):
         result(identity, {})
     elif method == 'session/prompt':
@@ -57,7 +58,7 @@ for line in sys.stdin:
         elif scenario in ('steer', 'error') and turns == 1:
             pending = identity
             event({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Working. '}})
-        elif scenario in ('steer', 'error') and turns > 1:
+        elif scenario in ('steer', 'error') and turns == 2:
             finish(identity, 'Follow-up: ' + text)
             finish(pending, ' Done.')
         elif scenario == 'question' and turns == 1:

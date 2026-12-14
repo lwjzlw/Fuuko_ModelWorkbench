@@ -56,9 +56,13 @@ async function main(){
  await page.selectOption('#modelSourceFilter','responses_fixture');
  assert.deepEqual(await page.locator('.model-option-main>strong').allTextContents(),['fresh-model']);
  await page.locator('[data-close-dialog="modelDialog"]').click();
- await page.evaluate(()=>openCliSettings(state.provider));assert.equal(await page.locator('.cli-group-title').count(),3);
+ await page.evaluate(()=>openCliSettings(state.provider));assert(await page.locator('[data-cli-key="effort"]').isVisible());
+ assert(await page.locator('[data-cli-key="timeout"]').isHidden());
+ await page.locator('#cliDialog').screenshot({path:path.join(output,'simple-cli.png')});
+ await page.locator('.cli-advanced>summary').click();assert(await page.locator('[data-cli-key="timeout"]').isVisible());
+ await page.locator('#cliPresets>summary').click();
  await page.locator('#cliResetDefaults').click();assert.equal(await page.locator('[data-cli-key="effort"]').inputValue(),'medium');assert(!requests.some(r=>r.path==='/api/cli/options'&&r.body));
- await page.locator('#cliSaveOptions').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='medium');assert.equal(requests.find(r=>r.path==='/api/cli/options'&&r.body).body.values.effort,'medium');
+ await page.locator('#cliSaveOptions').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='medium');assert.deepEqual(requests.find(r=>r.path==='/api/cli/options'&&r.body).body.values,describe().defaults);
  await page.locator('#cliApplyProfile').click();await page.waitForFunction(()=>cliPanel.data.values.effort==='high');assert(requests.some(r=>r.path==='/api/cli/profile'&&r.body.apply===true));
  await page.screenshot({path:path.join(output,'settings-desktop.png')});
  await page.locator('#cliCommandsTab').click();assert.equal(await page.locator('.cli-command-row').count(),4);await page.locator('.cli-command-row').filter({hasText:'/login'}).getByRole('button',{name:'查看说明'}).click();assert.match(await page.locator('#cliCommandOutput').textContent(),/本机终端/);assert(!requests.some(r=>r.path==='/api/send'));

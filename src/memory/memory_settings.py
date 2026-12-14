@@ -6,7 +6,16 @@ import threading
 import uuid
 
 LOCK=threading.RLock()
-DEFAULTS={'version':1,'auto_enabled':True,'semantic_enabled':True,'idle_seconds':90,'daily_calls':12}
+DEFAULTS={'version':1,'auto_enabled':True,'semantic_enabled':True,'idle_seconds':90}
+
+
+def _validated(values):
+    if (type(values['version']) is not int or values['version']!=1
+            or any(type(values[k]) is not bool for k in ('auto_enabled','semantic_enabled'))):
+        raise ValueError('记忆设置无效。')
+    if type(values['idle_seconds']) is not int or values['idle_seconds']<0:
+        raise ValueError('整理空闲时间须为非负整数秒。')
+    return values
 
 
 def read(data_dir):
@@ -14,24 +23,20 @@ def read(data_dir):
     if not path.exists():return dict(DEFAULTS)
     if path.stat().st_size>4096:raise ValueError('记忆设置文件过大。')
     value=json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(value,dict) or set(value)-set(DEFAULTS):raise ValueError('记忆设置无效。')
-    result={**DEFAULTS,**value}
-    if type(result['version']) is not int or result['version']!=1 or any(type(result[k]) is not bool for k in ('auto_enabled','semantic_enabled')):
-        raise ValueError('记忆设置无效。')
-    if type(result['idle_seconds']) is not int or not 30<=result['idle_seconds']<=3600:
-        raise ValueError('整理空闲时间须为30到3600秒。')
-    if type(result['daily_calls']) is not int or not 1<=result['daily_calls']<=100:
-        raise ValueError('每日后台模型调用上限须为1到100次。')
-    return result
+    if not isinstance(value,dict):raise ValueError('记忆设置无效。')
+    # Old versions wrote a daily quota. Reading settings never rewrites the file.
+    value.pop('daily_calls',None)
+    if set(value)-set(DEFAULTS):raise ValueError('记忆设置无效。')
+    return _validated({**DEFAULTS,**value})
 
 
 def update(data_dir,values):
-    if not isinstance(values,dict) or set(values)-{'auto_enabled','semantic_enabled','idle_seconds','daily_calls'}:
+    if isinstance(values,dict) and 'daily_calls' in values:
+        raise ValueError('记忆整理已取消每日次数限制，请移除 daily_calls。')
+    if not isinstance(values,dict) or set(values)-{'auto_enabled','semantic_enabled','idle_seconds'}:
         raise ValueError('记忆设置字段无效。')
     with LOCK:
-        current=read(data_dir);candidate={**current,**values}
-        if any(type(candidate[k]) is not bool for k in ('auto_enabled','semantic_enabled')) or type(candidate['idle_seconds']) is not int or not 30<=candidate['idle_seconds']<=3600 or type(candidate['daily_calls']) is not int or not 1<=candidate['daily_calls']<=100:
-            raise ValueError('记忆设置取值无效。')
+        candidate=_validated({**read(data_dir),**values})
         directory=Path(data_dir);directory.mkdir(parents=True,exist_ok=True)
         path=directory/'memory_settings.json';temp=path.with_name('memory-settings-'+uuid.uuid4().hex+'.tmp')
         try:

@@ -48,14 +48,46 @@ def _automatic(sources: list) -> dict:
     return {'provider': source.get('id', ''), 'model': source.get('model', '') or '', 'source': 'auto'}
 
 
+def _picker_id(source, wanted=''):
+    if not _configured(source) or source.get('picker_unavailable'):
+        return ''
+    if not source.get('picker_filtered'):
+        return wanted or source.get('model', '')
+    rows = source.get('models', [])
+    for row in rows:
+        if wanted == row['id'] or wanted in (row.get('effort_variants') or {}).values():
+            return row['id']
+    if (not rows and source.get('builtin') and source.get('models_loaded') is False
+            and wanted and wanted == source.get('model')):
+        import providers
+        initial = providers.picker_catalog(source, [providers.model_metadata(wanted)])
+        if initial:
+            return initial[0]['id']
+    return ''
+
+
 def effective(data_dir: Path, sources: list) -> dict:
     """The default to use now: {'provider', 'model', 'source': 'user'|'legacy'|'auto'}."""
     saved = _read(data_dir)
     provider, model = saved.get('default_provider'), saved.get('default_model')
     if isinstance(provider, str) and isinstance(model, str) and model.strip():
         source = next((s for s in sources if isinstance(s, dict) and s.get('id') == provider), None)
-        if source is not None and _configured(source):
+        selected = _picker_id(source, model) if source else ''
+        if selected:
+            # Legacy agy defaults may carry the effort in the native ID. The
+            # picker renders its family, but new unattended runs still need the
+            # exact saved route until the user chooses a new default.
             return {'provider': provider, 'model': model, 'source': 'user' if saved.get(CHOSEN_KEY) is True else 'legacy'}
+    if any(s.get('picker_filtered') for s in sources):
+        # Prefer the saved source when only its default model lost eligibility.
+        for source in sorted(sources, key=lambda s: (s.get('id') != provider, not s.get('default'))):
+            if not _configured(source) or source.get('picker_unavailable'):
+                continue
+            selected = _picker_id(source, source.get('model'))
+            rows = source.get('models', [])
+            if selected or rows:
+                return {'provider': source['id'], 'model': selected or rows[0]['id'], 'source': 'auto'}
+        return {'provider': '', 'model': '', 'source': 'auto'}
     return _automatic(sources)
 
 
@@ -81,6 +113,8 @@ def save(data_dir: Path, value, sources: list) -> dict:
         raise ValueError('请先连接这个模型来源，再设为默认。')
     if not model or len(model) > MAX_MODEL_CHARS or '*' in model or any(ord(c) < 32 for c in model):
         raise ValueError('请提供可调用的精确模型名。')
+    if source.get('picker_filtered') and not _picker_id(source, model):
+        raise ValueError('请选择当前目录里可用的 Agent 模型。')
     settings['default_provider'], settings['default_model'] = provider, model
     settings[CHOSEN_KEY] = True
     _write(data_dir, settings)

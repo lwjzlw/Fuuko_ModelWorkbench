@@ -36,6 +36,17 @@ def _has_winpty():
 
 @unittest.skipUnless(os.name == 'nt', 'Windows ConPTY')
 class ConsoleTests(unittest.TestCase):
+    def test_agy_terminal_resolves_base_and_effort(self):
+        import cli_agy
+        from unittest.mock import patch
+        native = {'id':'agy_cli', 'protocol':'cli_agy', 'auth':{'mode':'none'}}
+        rows = [{'id': 'claude-opus-5-5-low'}, {'id': 'claude-opus-5-5-high'}]
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            with patch.object(cli_agy, 'find_agy', return_value=[sys.executable]), patch.object(cli_agy, 'list_models', return_value=rows):
+                argv, _ = terminal.launch_spec(stack, native, 'claude-opus-5-5', folder, folder, 'terminal1', effort='low')
+        self.assertEqual(argv[argv.index('--model') + 1], 'claude-opus-5-5-low')
+        self.assertNotIn('--effort', argv)
+
     @unittest.skipUnless(_has_winpty(), 'pywinpty 未安装')
     def test_echo_resize_and_natural_exit(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -36,7 +36,7 @@ class FakeNative:
 @unittest.skipUnless(shutil.which('git'),'Git unavailable')
 class GitTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='work-plugin-git-',dir=ROOT/'work')
+        self.temp=tempfile.TemporaryDirectory(prefix='work-plugin-git-')
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name); self.native=FakeNative(self.root)
         self.run_git('init','-q')

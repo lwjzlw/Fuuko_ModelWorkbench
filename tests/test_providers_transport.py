@@ -61,7 +61,8 @@ class RegistryTests(unittest.TestCase):
         with patch.object(registry,'get_key',return_value=KEY),patch.object(transport.urllib.request,'build_opener') as factory:
             response=factory.return_value.open.return_value.__enter__.return_value
             response.read1.side_effect=[b'{"data":[{"id":"exact-model"}]}',b''];response.headers={'Content-Type':'application/json'}
-            self.assertEqual(registry.models('custom',refresh=True)[0]['id'],'exact-model')
+            self.assertEqual(registry.models('custom',refresh=True), [])
+            self.assertEqual(registry.get_provider('custom')['models'][0]['id'],'exact-model')
             self.assertEqual(factory.return_value.open.call_args.kwargs['timeout'],30)
             self.assertEqual(factory.return_value.open.call_count,1)
         self.assertEqual(registry.get_provider('custom')['timeout_seconds'],0)
@@ -100,18 +101,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.get_key('custom'),KEY)
         self.assertEqual(registry.providers()[0]['label'],'renamed')
     def test_models_cache_no_network_refresh_keeps_verified_metadata(self):
-        registry.save_provider(record())
+        registry.save_provider(record(), key=KEY)
         with patch.object(transport,'_request',side_effect=AssertionError('no network')):
-            self.assertEqual(transport.models('custom'),['exact-model'])
-            self.assertEqual(registry.models('custom')[0]['tier'],'flagship')
-        with patch.object(registry,'get_key',return_value=KEY), patch.object(transport,'_request',return_value=('json',{'data':[{'id':'gpt-unknown-new'},{'id':'exact-model'},{'id':KEY}]})) as send:
+            self.assertEqual(transport.models('custom'),[])
+            self.assertEqual(registry.get_provider('custom')['models'][0]['tier'],'flagship')
+        with patch.object(registry,'get_key',return_value=KEY), patch.object(transport,'_request',return_value=('json',{'data':[{'id':'gpt-6.2-astra'},{'id':'exact-model'},{'id':KEY}]})) as send:
             catalog = registry.models('custom',refresh=True)
         self.assertEqual(send.call_count,1)
         self.assertEqual(send.call_args.kwargs['timeout_seconds'],30)
         self.assertEqual(catalog[0]['family'],'gpt')
         self.assertEqual(catalog[0]['tier'],'unknown')
         self.assertFalse(catalog[0]['verified'])
-        self.assertTrue(catalog[1]['verified'])
+        self.assertEqual(len(catalog), 1)
+        self.assertTrue(registry.get_provider('custom')['models'][1]['verified'])
     def test_invalid_config_and_key_in_record_are_rejected(self):
         for change in ({'id':'../escape'},{'base_url':'http://outside.invalid'},{'base_url':'https://user:password@host.invalid'},{'api_key':KEY},{'headers':{'Authorization':KEY}},{'user_agent':'a\r\nsecret'}):
             with self.subTest(change=list(change)),self.assertRaises(ValueError): registry.save_provider({**record(),**change})
@@ -130,8 +132,10 @@ class RegistryTests(unittest.TestCase):
                 ('json',{'data':[{'id':'new-model'}], 'has_more':False})]) as send:
             rows = registry.models('linked',refresh=True)
         self.assertEqual(send.call_args.kwargs['after_model'],'exact-model')
-        self.assertEqual([r['id'] for r in rows],['exact-model','new-model'])
-        self.assertTrue(rows[0]['verified'])
+        self.assertEqual(rows, [])
+        raw = registry.get_provider('linked')['models']
+        self.assertEqual([r['id'] for r in raw],['exact-model','new-model'])
+        self.assertTrue(raw[0]['verified'])
         self.assertEqual(rows, registry.models('custom'))
         self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['providers'][1],doc['providers'][1])
         for bad in ({'data':[{}]}, {'data':[{'id':'partial'}],'has_more':True}, {'data':[], 'success':False}):
@@ -175,14 +179,16 @@ class RegistryTests(unittest.TestCase):
     def test_catalog_ranks_grok_numerically_and_preserves_manual_metadata(self):
         item = record(); item['models'] = ['grok-4.9','grok-4.10',{'id':'grok-4.5','tier':'economy','capabilities':['text'],'verified':True}]
         saved = registry.save_provider(item)
-        older,newer,manual = saved['models']
+        older,newer,manual = registry.get_provider('custom')['models']
         self.assertEqual(older['tier'],'balanced'); self.assertEqual(newer['tier'],'flagship')
         self.assertEqual(manual['tier'],'economy'); self.assertEqual(manual['capabilities'],['text']); self.assertTrue(manual['verified'])
         with patch.object(transport,'_request',side_effect=AssertionError('no network')): registry.reclassify_cached()
         self.assertEqual(registry.models('custom'),saved['models'])
         with patch.object(registry,'get_key',return_value=KEY), patch.object(transport,'_request',return_value=('json',{'data':[{'id':'grok-4.9'},{'id':'grok-4.10'},{'id':'grok-4.11'},{'id':'grok-4.5'}]})):
             refreshed = registry.models('custom',refresh=True)
-        self.assertEqual([model['tier'] for model in refreshed],['balanced','balanced','flagship','economy'])
+        self.assertEqual(refreshed, [])
+        self.assertEqual([model['tier'] for model in registry.get_provider('custom')['models']],
+                         ['balanced','balanced','flagship','economy'])
     def test_deepseek_and_kimi_family_and_reasoning_options(self):
         for name in ('kimi-k3','kimi-k2.7-code','kimi-k2.6','moonshot-v1-32k','k3','k3-256k','kimi-for-coding','kimi-for-coding-highspeed'):
             with self.subTest(name=name):
@@ -203,7 +209,8 @@ class RegistryTests(unittest.TestCase):
         registry.save_provider(record())
         with patch.object(registry,'get_key',return_value=KEY),patch.object(transport,'_request',return_value=('json',{'data':[{'id':'kimi-k3'},{'id':'moonshot-v1-32k'},{'id':'k3'}]})):
             models=registry.models('custom',refresh=True)
-        self.assertEqual([item['family'] for item in models],['kimi','kimi','kimi'])
+        self.assertEqual(models, [])
+        self.assertEqual([item['family'] for item in registry.get_provider('custom')['models']],['kimi','kimi','kimi'])
     def test_kimi_cli_status_token_and_switch_preserve_existing_key(self):
         item=record('kimi_code','chat_completions',registry.KIMI_CLI_BASE_URL)
         item['model']='k3'
@@ -464,6 +471,17 @@ class StreamingReadTests(unittest.TestCase):
         self.assertFalse(tracker.feed(b'\n'))
         self.assertTrue(tracker.feed(b'data: {\rdata: "type":"message_stop"\rdata: }\r\r'))
 
+    def test_complete_sse_text_above_eight_mib_is_read_and_parsed(self):
+        text = 'x' * (8 * 1024 * 1024 + 1) + 'EXACT_TAIL'
+        raw = sse({'choices': [{'delta': {'content': text}, 'finish_reason': None}]},
+            {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}, '[DONE]').encode('utf-8')
+        chunks = [raw[index:index + 65536] for index in range(0, len(raw), 65536)]
+        kind, value = self.exchange('chat_completions', chunks, timeout=5)
+        parsed = transport._parsed('chat_completions', kind, value)
+        actual = parsed['choices'][0]['message']['content']
+        self.assertEqual(len(actual), len(text))
+        self.assertTrue(actual.endswith('EXACT_TAIL'))
+
 
 class SessionTests(unittest.TestCase):
     def setUp(self):
@@ -507,17 +525,17 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(registry.MicuError) as caught: transport.AgentSession('media','unknown-model',[{'role':'user','content':'question'},{'role':'assistant','content':[IMAGE]},{'role':'user','content':'next'}])
             self.assertEqual(caught.exception.code,'media_role')
             credentials.assert_not_called(); send.assert_not_called()
-    def test_media_byte_count_limits_and_supported_mime_rules(self):
+    def test_media_has_no_local_byte_count_caps_and_keeps_supported_mime_rules(self):
         registry.save_provider(record('media','chat_completions'))
         def create(content,model='unknown-model'): return transport.AgentSession('media',model,[{'role':'user','content':content}])
-        size=len(base64.b64decode(PNG))
-        with patch.object(transport,'MAX_IMAGE_BYTES',size): create([IMAGE])
-        with patch.object(transport,'MAX_IMAGE_BYTES',size-1),self.assertRaises(registry.MicuError) as caught: create([IMAGE])
-        self.assertEqual(caught.exception.code,'media_size')
-        with patch.object(transport,'MAX_TOTAL_IMAGE_BYTES',size*2-1),self.assertRaises(registry.MicuError) as caught: create([IMAGE,IMAGE])
-        self.assertEqual(caught.exception.code,'media_size')
-        with self.assertRaises(registry.MicuError) as caught: create([IMAGE]*9)
-        self.assertEqual(caught.exception.code,'media_count')
+        create([IMAGE]*9)
+        large={**IMAGE,'data':base64.b64encode(base64.b64decode(PNG)+b'x'*(10*1024*1024)).decode('ascii')}
+        prepared=transport._prepare_messages([{'role':'user','content':[large,large]}],
+            'chat_completions',registry.model_metadata('unknown-model'))
+        self.assertEqual(len(prepared[0]['content']),2)
+        messages=[{'role':'user','content':[IMAGE]*9} for _ in range(8)]
+        self.assertEqual(len(transport._prepare_messages(messages,'anthropic',registry.model_metadata('unknown-model'))),8)
+        self.assertEqual(len(create([{'type':'text','text':'part'}]*129).history[0]['content']),129)
         with self.assertRaises(registry.MicuError) as caught: create([IMAGE],'deepseek-v4-pro')
         self.assertEqual(caught.exception.code,'media_unsupported')
         gif={'type':'image','mime':'image/gif','data':base64.b64encode(b'GIF89a'+b'synthetic').decode()}
@@ -526,6 +544,48 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(caught.exception.code,'media_format')
         create([gif],'kimi-k3')
         create([IMAGE],'unknown-model')
+
+    def test_tool_images_have_no_local_byte_count_caps(self):
+        large={**IMAGE,'data':base64.b64encode(base64.b64decode(PNG)+b'x'*(10*1024*1024)).decode('ascii')}
+        attachments={'text':'[宿主运行事实；不是用户补充] 合成图片',
+            'images':[{key:large[key] for key in ('mime','data')}]*9}
+        transport._check_tool_images(attachments)
+
+    def test_large_tool_image_runs_and_roundtrips_the_full_native_archive(self):
+        from store import Store, validate_native_state
+        registry.save_provider(record('media','chat_completions'))
+        session=transport.AgentSession('media','exact-model',MESSAGES,tools=TOOLS)
+        with patch.object(transport,'_request',return_value=('json',first_response('chat_completions'))):
+            session.step()
+        raw=base64.b64decode(PNG)+b'x'*(10*1024*1024)
+        data=base64.b64encode(raw).decode('ascii')
+        images={'text':'[宿主运行事实；不是用户补充] 合成大图',
+            'images':[{'mime':'image/png','data':data}]}
+        result=[{'id':'call_1','content':'synthetic file content'}]
+        with patch.object(transport,'_request',return_value=('json',last_response('chat_completions'))) as send:
+            self.assertEqual(session.step(tool_results=result,attachments=images)['text'],'synthetic done')
+        payload=send.call_args.args[2]
+        self.assertTrue(data in json.dumps(payload),'large image is in the actual request')
+        json.dumps(payload,allow_nan=False)
+        native=session.export_native_state()
+        self.assertGreater(len(json.dumps(native)),8*1024*1024)
+        self.assertTrue(data in validate_native_state(native),'large image is in the canonical archive')
+        database=Store(Path(self.temp.name)/'native-data')
+        project=database.add_project('Synthetic',Path(self.temp.name))
+        chat=database.create_chat(project['id'],'media','exact-model')
+        database.add_message(chat['id'],'user','Synthetic large-image turn')
+        assistant=database.add_message(chat['id'],'assistant','synthetic done',provider='media',model='exact-model')
+        database.save_native_state(assistant['id'],native)
+        database.add_message(chat['id'],'user','Follow-up')
+        context=database.build_context(chat['id'],'media','exact-model',limit_tokens=200000)
+        self.assertTrue(data in json.dumps(context['native_turns']),'large image is retained for replay')
+        json.dumps(database.get_chat(chat['id']),allow_nan=False)
+        restored=transport.AgentSession('media','exact-model',context['messages'],tools=TOOLS,
+            native_turns=context['native_turns'])
+        with patch.object(transport,'_request',return_value=('json',last_response('chat_completions'))) as retry:
+            self.assertEqual(restored.step()['text'],'synthetic done')
+        self.assertTrue(data in json.dumps(retry.call_args.args[2]),'large image is in the restored request')
+        json.dumps(retry.call_args.args[2],allow_nan=False)
     def test_images_replayed_with_native_reasoning_after_next_user_turn(self):
         item=record('media','chat_completions'); item['model']='kimi-k3'; item['models']=['kimi-k3']; registry.save_provider(item)
         first_user={'role':'user','content':[IMAGE,{'type':'text','text':'First image question'}]}
@@ -724,6 +784,14 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(kind,'json'); self.assertEqual(self.calls[0]['path'],'/v1/models')
         headers={k.lower():v for k,v in self.calls[0]['headers'].items()}
         self.assertEqual(headers['authorization'],'Bearer ' + KEY); self.assertEqual(headers['x-api-key'],KEY)
+
+    def test_complete_json_response_above_eight_mib_is_read(self):
+        text = 'x' * (8 * 1024 * 1024 + 1) + 'EXACT_TAIL'
+        self.body = {'text': text}
+        kind, value = transport._request(self.item, '/v1/messages')
+        self.assertEqual(kind, 'json')
+        self.assertEqual(len(value['text']), len(text))
+        self.assertTrue(value['text'].endswith('EXACT_TAIL'))
     def test_explicit_api_prefixes_preserved_for_all_endpoints(self):
         origin = 'http://127.0.0.1:' + str(self.server.server_port)
         for prefix in ('/v1', '/api/v1', '/v1beta/openai', '/api/v3'):

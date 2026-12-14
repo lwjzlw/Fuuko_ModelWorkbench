@@ -82,16 +82,16 @@ class MemoryAPITests(unittest.TestCase):
 
     def test_settings_roundtrip_persistent(self):
         status, data = self.request('POST', '/api/memory/settings', {'auto_enabled': False,
-            'semantic_enabled': False, 'idle_seconds': 75, 'daily_calls': 3})
+            'semantic_enabled': False, 'idle_seconds': 75})
         self.assertEqual(status, 200, data)
         saved = memory_settings.read(self.data)
-        self.assertEqual(saved['idle_seconds'], 75); self.assertEqual(saved['daily_calls'], 3)
+        self.assertEqual(saved['idle_seconds'], 75); self.assertNotIn('daily_calls', saved)
         self.assertEqual(data['settings'], saved)
         self.assertEqual(self.calls, [])
 
     def test_invalid_settings_and_unauthorized_run_do_not_mutate(self):
         before = memory_settings.read(self.data)
-        for body in ({'auto_enabled': 'false'}, {'daily_calls': 0}, {'idle_seconds': True}, {'unknown': True}):
+        for body in ({'auto_enabled': 'false'}, {'daily_calls': 12}, {'idle_seconds': True}, {'idle_seconds': -1}, {'unknown': True}):
             self.assertEqual(self.request('POST', '/api/memory/settings', body)[0], 400)
             self.assertEqual(memory_settings.read(self.data), before)
         self.assertEqual(self.request('POST', '/api/memory/run', {}, auth=False)[0], 401)

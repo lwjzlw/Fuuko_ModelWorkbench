@@ -198,6 +198,14 @@ class BridgeTests(unittest.TestCase):
                 c.load(PURE, sha(PURE))
             self.assertEqual(cm.exception.code, "already_loaded")
 
+    def test_large_request_and_reply_within_configured_tool_budget(self):
+        text = 'x' * (1024 * 1024 + 1)
+        with dsh_compat.BridgeClient(max_output_bytes=5 * 1024 * 1024) as c:
+            c.load(PURE, sha(PURE))
+            result = c.call("repeat", {"s": text, "n": 4}, timeout_ms=5000)
+            self.assertTrue(result["value"] == text * 4)
+            self.assertFalse(c.status()["poisoned"])
+
     def test_output_cap(self):
         with dsh_compat.BridgeClient(max_output_bytes=1024) as c:
             c.load(PURE, sha(PURE))

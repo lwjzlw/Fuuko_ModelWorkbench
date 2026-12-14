@@ -398,7 +398,6 @@ class LongMemory:
                 refs.append({'chat_id':chat_id,'message_id':message_id,'time':source_row['updated_at'],
                              'sha256':lifecycle.source_hash(source_row['content'])})
                 refs=list({json.dumps(ref,sort_keys=True,ensure_ascii=False):ref for ref in refs}.values())
-                if len(refs)>30:raise ValueError('合并来源超过30条，请拆分条目；未丢弃已有证据。')
                 db.execute('UPDATE recall_documents SET source_refs=? WHERE id=?',(json.dumps(refs),identity))
             lifecycle.write_metadata(db,identity,values)
             row=db.execute('SELECT * FROM recall_documents WHERE id=?',(identity,)).fetchone()
@@ -413,7 +412,7 @@ class LongMemory:
     def apply_maintenance(self,batch,plan,snapshot):
         """Validate every proposal, then stage candidates without changing active notes."""
         from native_tools import SECRET_PATTERN
-        if not isinstance(plan,dict) or set(plan)!={'notes'} or not isinstance(plan['notes'],list) or len(plan['notes'])>8:
+        if not isinstance(plan,dict) or set(plan)!={'notes'} or not isinstance(plan['notes'],list):
             raise ValueError('后台整理格式无效。')
         sources={row['message_id']:row for row in batch['source']};edits=[];touched=set()
         for proposed in plan['notes']:
@@ -426,7 +425,7 @@ class LongMemory:
             if not isinstance(title,str) or not title.strip() or len(title)>200 or not isinstance(content,str) or not content.strip() or len(content)>2000:
                 raise ValueError('后台条目内容或长度无效。')
             if SECRET_PATTERN.search(title+'\n'+content):raise ValueError('后台条目疑似包含凭据，未保存。')
-            if not isinstance(evidence,list) or not 1<=len(evidence)<=6 or not isinstance(merges,list) or len(merges)>10 or any(not isinstance(i,str) for i in merges):
+            if not isinstance(evidence,list) or not evidence or not isinstance(merges,list) or any(not isinstance(i,str) for i in merges):
                 raise ValueError('后台条目依据无效。')
             refs=[]
             for ref in evidence:
@@ -458,9 +457,9 @@ class LongMemory:
         changes=[]
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            bound_sources={}
+            bound_sources={};source_hashes={};human_filter=human_chat_clause(db)+human_message_clause(db)
             for source in batch['source']:
-                current_source=db.execute('SELECT m.*,c.project_id,c.archived,p.archived AS project_archived FROM messages m JOIN chats c ON c.id=m.chat_id JOIN projects p ON p.id=c.project_id WHERE m.id=?'+human_chat_clause(db)+human_message_clause(db),(source['message_id'],)).fetchone()
+                current_source=db.execute('SELECT m.*,c.project_id,c.archived,p.archived AS project_archived FROM messages m JOIN chats c ON c.id=m.chat_id JOIN projects p ON p.id=c.project_id WHERE m.id=?'+human_filter,(source['message_id'],)).fetchone()
                 if current_source is None or current_source['archived'] or current_source['project_archived'] or current_source['status']!='complete' or current_source['updated_at']!=source['time'] or (current_source['chat_id'],current_source['project_id'],current_source['provider'],current_source['model'])!=(batch['chat_id'],batch['project_id'],batch['provider'],batch['model']):
                     raise ValueError('来源在整理期间已变更，本批没有写入。')
                 bound_sources[source['message_id']]=current_source
@@ -472,15 +471,18 @@ class LongMemory:
                 identity=edit['id']
                 for ref in edit['refs']:
                     source=bound_sources.get(ref['message_id'])
-                    if source is not None and ref.get('time')==source['updated_at']:
-                        ref.setdefault('sha256',lifecycle.source_hash(source['content']))
+                    if source is not None and ref.get('time')==source['updated_at'] and 'sha256' not in ref:
+                        key=ref['message_id']
+                        if key not in source_hashes:source_hashes[key]=lifecycle.source_hash(source['content'])
+                        ref['sha256']=source_hashes[key]
                 edit['refs']=list({json.dumps(ref,sort_keys=True,ensure_ascii=False):ref for ref in edit['refs']}.values())
-                if len(edit['refs'])>30:raise ValueError('合并来源超过30条，请拆分条目；未丢弃已有证据。')
                 if edit['metadata']['assertion_type']=='user_reported':
                     has_human=False
-                    for ref in edit['refs']:
-                        source=db.execute("SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=? AND m.role='user'"+human_chat_clause(db)+human_message_clause(db),(ref['message_id'],)).fetchone()
-                        has_human=has_human or source is not None
+                    for message_id in dict.fromkeys(ref['message_id'] for ref in edit['refs']):
+                        source=db.execute("SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=? AND m.role='user'"+human_filter,(message_id,)).fetchone()
+                        if source is not None:
+                            has_human=True
+                            break
                     if not has_human:raise ValueError('用户说法类型必须有真实用户原文依据。')
                 duplicates=db.execute("SELECT * FROM recall_documents WHERE kind='note' AND scope='model' AND project_id=? AND provider=? AND model=? AND title=? AND content=? AND archived=0 AND lifecycle_status IN ('candidate','active')",
                         (batch['project_id'],batch['provider'],batch['model'],edit['title'],edit['content'])).fetchone()
@@ -606,5 +608,4 @@ class LongMemory:
             output.append(selected)
             if item['kind']=='archive':seen_messages.add(item['message_id'])
             if selected.get('turn_context'):seen_messages.add(neighbor['message_id'])
-            if len(output)>=6:break
         return output

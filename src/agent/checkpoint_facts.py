@@ -39,6 +39,55 @@ def _hash(value):
     return value if isinstance(value, str) and _HASH.fullmatch(value) else None
 
 
+def question_context(arguments, redact):
+    """Public question and ordered choices only, never permission or plan decisions.
+
+    Chat Completions and Responses retain JSON argument strings. Anthropic
+    and the host ledger normally supply a dict. Redact before re-encoding.
+    """
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return None
+    if (not isinstance(arguments, dict) or set(arguments) - {'question', 'options', 'interaction_kind'}
+            or arguments.get('interaction_kind', 'question') != 'question'):
+        return None
+    question = arguments.get('question')
+    options = arguments.get('options', [])
+    if (not isinstance(question, str) or not question.strip() or '\x00' in question or len(question) > 4000
+            or not isinstance(options, list) or len(options) > 6
+            or any(not isinstance(s, str) or not s.strip() or '\x00' in s or len(s) > 200 for s in options)):
+        return None
+    return {'question': redact(question), 'options': [redact(s) for s in options]}
+
+
+def clarification(item, payload, redact):
+    """Recognize only a completed direct ask_user with an already checked receipt ID.
+
+    An archived preview has no reliable answer text. Keep its question and
+    require readback instead of reconstructing a decision from the preview.
+    """
+    if (item['name'] != 'ask_user' or item['status'] != 'complete' or payload.get('ok') is not True
+            or payload.get('evidence_saved', True) is not True or 'error' in payload):
+        return None
+    fields = question_context(item.get('arguments'), redact)
+    if not fields:
+        return None
+    if payload.get('truncated') is True:
+        ref = payload.get('full_result_evidence')
+        if (isinstance(ref, dict) and ref.get('kind') == 'command_output'
+                and ref.get('message_id') == payload['evidence']['message_id']
+                and ref.get('call_id') == item['call_id'] and _hash(ref.get('source_sha256'))):
+            return {**fields, 'answer_archived': True}
+        return None
+    result = payload.get('result')
+    if (not isinstance(result, dict) or set(result) != {'answer', 'from'} or result['from'] != 'user'
+            or not isinstance(result['answer'], str) or not result['answer'].strip() or '\x00' in result['answer']):
+        return None
+    return {**fields, 'answer': redact(result['answer'])}
+
+
 def _path(value, redact):
     if not isinstance(value, str) or not value or any(ord(ch) < 32 for ch in value):
         return None

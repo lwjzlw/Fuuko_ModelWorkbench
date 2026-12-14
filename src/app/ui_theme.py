@@ -21,7 +21,7 @@ FILE_NAME = 'ui_theme.json'
 MODES = ('mono', 'system', 'custom')
 MONO_ACCENT = '#1f1f1f'
 DEFAULT_BACKGROUND = '#ffffff'
-DEFAULT = {'mode': 'mono', 'accent': MONO_ACCENT, 'background': DEFAULT_BACKGROUND, 'invert': False}
+DEFAULT = {'mode': 'mono', 'accent': MONO_ACCENT, 'background': DEFAULT_BACKGROUND, 'invert': False, 'read_size': 'standard', 'read_font': 'system'}
 _HEX = re.compile(r'^#[0-9a-f]{6}$')
 
 
@@ -46,7 +46,15 @@ def _normalise(value) -> dict:
     invert = value.get('invert', False)
     if not isinstance(invert, bool):
         raise ValueError('反色设置须为 true 或 false。')
+    read_size = value.get('read_size', 'standard')
+    read_font = value.get('read_font', 'system')
+    if read_size not in ('compact', 'standard', 'large'):
+        raise ValueError('阅读字号须为 compact、standard 或 large。')
+    if read_font not in ('system', 'noto', 'serif'):
+        raise ValueError('阅读字体须为 system、noto 或 serif。')
     return {
+        'read_size': read_size,
+        'read_font': read_font,
         'mode': mode,
         'accent': _colour(value.get('accent'), MONO_ACCENT),
         'background': _colour(value.get('background'), DEFAULT_BACKGROUND),

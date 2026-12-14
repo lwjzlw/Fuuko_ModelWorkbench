@@ -39,6 +39,7 @@ from collections import deque
 from contextlib import nullcontext
 from pathlib import Path
 
+import cli_adapter_common
 import cli_agy
 import cli_links
 import cli_rules
@@ -57,7 +58,6 @@ PROMPT_LIMIT = 49152
 POLL_SECONDS = 0.4
 EFFORTS = cli_agy.EFFORTS
 FORBIDDEN_FLAGS = ('--dangerously-skip-permissions',)
-MAX_LINE = cli_agy.MAX_LINE
 ARG_LIMIT, ERROR_LIMIT, STDERR_TAIL = 300, 600, 400
 TOOL_OUTPUT_LIMIT = 2000
 PROBE_TIMEOUT = 80  # Inside model_probe's 90-second host limit, so the CLI is never orphaned.
@@ -592,6 +592,18 @@ class _Mapper:
         self.tools = {}
         self.agents = {}  # Agent/Task call id -> readable label for its subagent's tools.
         self.block_started = False
+        self.stream_message_id = ''
+        self.streamed_message = False
+        self.stream_block_index = -1
+        self.stream_blocks = {}  # stream index -> streamed text of that text block
+        self.stream_used = set()  # stream indexes already matched by an assistant event
+        self.thinking_blocks = set()  # stream indexes of thinking blocks in the current message
+        self.thoughts_shown = set()  # thinking texts already emitted for the current message
+        self.thought = cli_adapter_common.ThoughtTracker(emit)
+        self.silent_thought = None  # duration of a streamed thinking block whose text was withheld
+        self.quiet_since = self.thought.clock()  # last visible output (start, text, tool call or result)
+        self.assistant_text_seen = set()
+        self.system_status = ''
 
     def feed(self, line):
         """Map one stdout line; returns the parsed event (or None) so the host can answer control requests."""
@@ -610,13 +622,16 @@ class _Mapper:
         kind = event.get('type')
         if kind == 'system' and event.get('subtype') == 'init':
             self._init(event)
-        elif kind == 'stream_event' and not event.get('parent_tool_use_id'):
+        elif kind == 'system':
+            self._system(event)
+        elif kind == 'stream_event' and not _call_origin(event):
             self._stream(event.get('event') if isinstance(event.get('event'), dict) else {})
         elif kind == 'assistant':
             self._assistant(event)
         elif kind == 'user':
             self._user(event)
         elif kind == 'result':
+            self._settle_thought()
             self.result = event
             self.results += 1
             if isinstance(event.get('result'), str) and event['result'].strip():
@@ -629,6 +644,7 @@ class _Mapper:
         return event
 
     def _init(self, event):
+        self.quiet_since = self.thought.clock()
         identity = event.get('session_id')
         if isinstance(identity, str) and _SESSION_ID.fullmatch(identity):
             self.session_id = identity
@@ -643,24 +659,107 @@ class _Mapper:
         if isinstance(value, str) and _MODEL_ID.fullmatch(value):
             self.model = value
 
+    def _system(self, event):
+        subtype = event.get('subtype')
+        text = ''
+        if subtype == 'background_tasks_changed' and isinstance(event.get('tasks'), list):
+            count = len(event['tasks'])
+            text = f'Claude Code 有 {count} 项后台任务运行中。' if count else 'Claude Code 后台任务已退出运行列表，正在接收后续结果。'
+        elif subtype in ('task_started', 'task_progress', 'task_notification'):
+            label = event.get('description') or event.get('summary') or event.get('task_id')
+            label = _redact_lines(label, 180) if isinstance(label, str) else ''
+            if subtype == 'task_notification':
+                state = {'completed': '已完成', 'failed': '失败', 'stopped': '已停止'}.get(event.get('status'), '已返回通知')
+                text = 'Claude Code 后台任务' + state
+            else:
+                text = 'Claude Code 后台任务' + ('已启动' if subtype == 'task_started' else '运行中')
+            if label:
+                text += ' · ' + label
+        elif subtype == 'session_state_changed':
+            text = {'running': 'Claude Code 正在处理…', 'requires_action': 'Claude Code 正在等待操作或回答。'}.get(event.get('state'), '')
+        if text and text != self.system_status:
+            self.system_status = text
+            self.emit('status', text=text)
+
     def _stream(self, event):
         kind = event.get('type')
         if kind == 'message_start' and isinstance(event.get('message'), dict):
+            self._settle_thought()
             self._note_model(event['message'].get('model'))
+            self.stream_message_id = event['message'].get('id') or ''
+            self.streamed_message = False
+            self.stream_block_index = -1
+            self.stream_blocks = {}
+            self.stream_used = set()
+            self.thinking_blocks = set()
+            self.thoughts_shown = set()
         elif kind == 'content_block_start':
+            self.stream_block_index = event.get('index', self.stream_block_index + 1)
             block = event.get('content_block')
-            if isinstance(block, dict) and block.get('type') == 'text':
+            block_type = block.get('type') if isinstance(block, dict) else None
+            self._settle_thought()  # always before the next block can stream text
+            if block_type == 'thinking':
+                self.thinking_blocks.add(self.stream_block_index)
+                self.thought.start()
+            if block_type == 'text':
                 self.block_started = True
+        elif kind == 'content_block_stop':
+            if event.get('index', self.stream_block_index) in self.thinking_blocks:
+                self._close_thought()
         elif kind == 'content_block_delta':
             delta = event.get('delta')
+            if isinstance(delta, dict) and delta.get('type') == 'thinking_delta' and isinstance(delta.get('thinking'), str):
+                self.thought.add(delta['thinking'])
             if isinstance(delta, dict) and delta.get('type') == 'text_delta' and isinstance(delta.get('text'), str):
+                self._settle_thought()
                 text = delta['text']
+                index = event.get('index', max(0, self.stream_block_index))
+                if type(index) is int:
+                    self.stream_blocks[index] = self.stream_blocks.get(index, '') + text
                 if self.block_started and self.text and text:
                     text = '\n\n' + text
                 if text:
                     self.block_started = False
+                    self.streamed_message = True
                     self.text.append(text)
                     self.emit('delta', text=text)
+                    self.quiet_since = self.thought.clock()
+
+    def _close_thought(self):
+        """A streamed thinking block ended. Streamed text is emitted now; withheld text keeps
+        only the duration until the complete block (which may carry it) or the next block."""
+        if not self.thought.active:
+            return
+        text, elapsed = self.thought.stop()
+        # The model was thinking for the whole quiet stretch before the block arrived.
+        elapsed = max(elapsed or 0, round(max(0.0, self.thought.clock() - self.quiet_since) * 1000))
+        if text:
+            self.thoughts_shown.add(' '.join(text.split()))
+            self.thought.emit_segment(text, elapsed)
+        else:
+            self.silent_thought = elapsed
+
+    def _settle_thought(self):
+        self._close_thought()
+        if self.silent_thought is not None:
+            elapsed, self.silent_thought = self.silent_thought, None
+            self.thought.emit_segment('', elapsed)
+
+    def _streamed_prefix(self, text):
+        """Longest unmatched streamed text block that this assistant block continues.
+
+        Claude Code sends one assistant event per content block, so a block's index
+        inside the event (always 0) is not its stream index; match by content instead.
+        """
+        best = None
+        for index, streamed in self.stream_blocks.items():
+            if index not in self.stream_used and streamed and text.startswith(streamed):
+                if best is None or len(streamed) > len(self.stream_blocks[best]):
+                    best = index
+        if best is not None:
+            self.stream_used.add(best)
+            return self.stream_blocks[best]
+        return ''
 
     @staticmethod
     def _blocks(event):
@@ -670,9 +769,51 @@ class _Mapper:
 
     def _assistant(self, event):
         message = event.get('message')
-        if not event.get('parent_tool_use_id') and isinstance(message, dict):
+        message_origin = _call_origin(event)
+        parent = message_origin.get('parent_call_id')
+        if parent in self.agents:
+            message_origin['agent_label'] = self.agents[parent]
+        if not message_origin and isinstance(message, dict):
             self._note_model(message.get('model'))
+        message_id = message.get('id') if isinstance(message, dict) else None
+        identity = message_id or event.get('uuid')
+        identity = identity if isinstance(identity, str) else ''
+        same_message = not message_id or not self.stream_message_id or message_id == self.stream_message_id
+        streamed = self.streamed_message and same_message
         for block in self._blocks(event):
+            if block.get('type') == 'thinking' and not message_origin:
+                thinking = (block.get('thinking') if isinstance(block.get('thinking'), str) else '').strip()
+                if self.silent_thought is not None:
+                    # The complete block of a just-streamed thought: its text (if any) with the measured duration.
+                    elapsed, self.silent_thought = self.silent_thought, None
+                    if thinking:
+                        self.thoughts_shown.add(' '.join(thinking.split()))
+                    self.thought.emit_segment(thinking, elapsed)
+                elif thinking and ' '.join(thinking.split()) not in self.thoughts_shown and not (same_message and self.thinking_blocks):
+                    self.thoughts_shown.add(' '.join(thinking.split()))  # never streamed: show it once
+                    self.thought.emit_segment(thinking, None)
+                continue
+            if block.get('type') == 'text' and isinstance(block.get('text'), str):
+                key = (parent, message_origin.get('agent_id'), identity, block['text'])
+                if identity and key in self.assistant_text_seen:
+                    continue
+                if identity:
+                    self.assistant_text_seen.add(key)
+                text = block['text']
+                if text.strip() and message_origin:
+                    label = message_origin.get('agent_label') or message_origin.get('agent_id') or parent or '未命名'
+                    self.emit('text', text='子代理 ' + _redact_lines(label, 150) + '\n\n' + _redact_lines(text, 16000),
+                              segment={'final': False}, **message_origin)
+                elif text:
+                    self._settle_thought()
+                    prefix = self._streamed_prefix(text) if streamed else ''
+                    remaining = text[len(prefix):]
+                    if remaining:
+                        remaining = ('\n\n' if self.text and not prefix else '') + remaining
+                        self.text.append(remaining)
+                        self.emit('delta', text=remaining)
+                        self.quiet_since = self.thought.clock()
+                continue
             if block.get('type') != 'tool_use' or not isinstance(block.get('id'), str):
                 continue
             call_id = 'cc-' + block['id'][:64]
@@ -688,9 +829,17 @@ class _Mapper:
                 self.agents[call_id] = label
                 origin['target_agent_label'] = label
             self.tools[call_id] = name, arguments, origin
+            if not origin:
+                self._settle_thought()
             self.emit('tool', name=name, status='running', call_id=call_id, arguments=arguments, **origin)
+            if not origin:
+                self.quiet_since = self.thought.clock()
+        # Stream state lives until the next message_start: Claude Code delivers one
+        # assistant event per content block of the same streamed message.
 
     def _user(self, event):
+        if not _call_origin(event):
+            self.quiet_since = self.thought.clock()
         for block in self._blocks(event):
             if block.get('type') != 'tool_result' or not isinstance(block.get('tool_use_id'), str):
                 continue
@@ -835,12 +984,21 @@ class _Host:
         return self.inbox is not None and getattr(self.inbox, 'enabled', False)
 
     # -- supplements
-    def deliver_notes(self, writer):
+    def deliver_notes(self, writer, *, turn_done=False):
         """Forward queued mid-run supplements; True when at least one reached the CLI."""
         if not self.interactive or writer.closed:
             return False
-        notes = self.inbox.take()
-        delivered = [note for note in notes if writer.send(user_message(note_message(note)))]
+        items = self.inbox.take()
+        promoted = {item.get('input_id') for item in items if item.get('kind') == 'flush'}
+        delivered = []
+        for note in items:
+            if note.get('kind', 'note') != 'note':
+                continue
+            if turn_done or note.get('send_now', True) or note['id'] in promoted:
+                if writer.send(user_message(note_message(note))):
+                    delivered.append(note)
+                    continue
+            self.inbox.queue.append(note)
         if delivered:
             self.notes_sent += len(delivered)
             self.emit('input_ack', ids=[note['id'] for note in delivered])
@@ -848,17 +1006,19 @@ class _Host:
         return bool(delivered)
 
     # -- asking the human
-    def _wait_answer(self):
+    def _wait_answer(self, call_id, pending_notes):
         while True:
             items = self.inbox.take()
-            if items:
-                self.inbox.queue = items[1:] + list(getattr(self.inbox, 'queue', []))
-                return items[0]
+            pending_notes.extend(item for item in items if item.get('kind') != 'answer')
+            answer = next((item for item in items if item.get('kind') == 'answer'
+                           and item.get('question_id') == call_id), None)
+            if answer is not None:
+                return answer
             if not self.alive():
                 return None
             self.sleep(POLL_SECONDS)
 
-    def ask(self, question, options, origin=None):
+    def ask(self, question, options, origin=None, *, interaction_kind='question'):
         """One ask_user card; returns the answer text, or None when nobody can answer."""
         if not self.interactive:
             return None
@@ -867,7 +1027,8 @@ class _Host:
         origin = origin or {}
         if origin.get('agent_id'):
             question = '子代理 ' + origin['agent_id'] + ' · ' + question
-        arguments = {'question': _clip(question, 4000), 'options': [_clip(item, 200) for item in options][:6]}
+        arguments = {'question': _clip(question, 4000), 'options': [_clip(item, 200) for item in options][:6],
+                     'interaction_kind': interaction_kind}
         # A queued supplement (even "允许") predates this question and cannot
         # authorize it. Preserve it for normal delivery after the fresh answer.
         pending_notes = self.inbox.take()
@@ -878,7 +1039,7 @@ class _Host:
             if held:
                 self.awake.release()
             try:
-                answer = self._wait_answer()
+                answer = self._wait_answer(call_id, pending_notes)
             finally:
                 if held:
                     self.awake.acquire()
@@ -886,7 +1047,7 @@ class _Host:
             self.inbox.queue = pending_notes + list(getattr(self.inbox, 'queue', []))
         if answer is None:
             self.emit('tool', name='ask_user', arguments=arguments, call_id=call_id, status='error', **origin,
-                      result={'ok': False, 'error': {'code': 'cli_claude_exited', 'message': 'Claude Code 已结束，未等到回答。'}})
+                      result={'ok': False, 'error': {'code': 'cli_exited', 'message': 'CLI 已结束，未等到回答。'}})
             return None
         self.emit('input_ack', ids=[answer['id']])
         self.emit('tool', name='ask_user', arguments=arguments, call_id=call_id, status='complete', **origin,
@@ -948,7 +1109,7 @@ class _Host:
         question = ('Claude Code 请求执行 ' + (tool or '未知操作') + '：\n' + _short(payload, 1200)
                     + ('\n原因：' + _short(reason, 300) if reason else '')
                     + '\n是否允许？也可以直接写不允许的原因或改法。')
-        answer = self.ask(question, [ASK_ALLOW, ASK_ALWAYS, ASK_DENY], origin)
+        answer = self.ask(question, [ASK_ALLOW, ASK_ALWAYS, ASK_DENY], origin, interaction_kind='permission')
         if answer is None:
             return _deny('这次运行无法询问用户，需要审批的操作已被拒绝。')
         value = answer.strip()
@@ -1048,8 +1209,9 @@ def _execute(command, cwd, env, content, mapper, host=None, timeout=None):
 
     def pump():
         try:
-            for raw in iter(process.stdout.readline, b''):
+            for raw in process.stdout:
                 lines.put(raw)
+                del raw
         except (OSError, ValueError):
             pass
         lines.put(None)
@@ -1073,8 +1235,8 @@ def _execute(command, cwd, env, content, mapper, host=None, timeout=None):
     lifecycle = _RunLifecycle()
     lifecycle_error = ''
 
-    def deliver_notes():
-        if host is not None and host.deliver_notes(writer):
+    def deliver_notes(*, turn_done=False):
+        if host is not None and host.deliver_notes(writer, turn_done=turn_done):
             lifecycle.sent_input()
             return True
         return False
@@ -1085,11 +1247,15 @@ def _execute(command, cwd, env, content, mapper, host=None, timeout=None):
         writer.send({'type': 'control_request', 'request_id': 'mwb-init-' + uuid.uuid4().hex[:8],
                      'request': {'subtype': 'initialize'}})
         writer.send(user_message(content))
+        next_input_poll = time.monotonic() + POLL_SECONDS
         while True:
+            if time.monotonic() >= next_input_poll:
+                deliver_notes()
+                next_input_poll = time.monotonic() + POLL_SECONDS
+            event = None  # Release the preceding event before waiting for more output.
             try:
                 raw = lines.get(timeout=POLL_SECONDS)
             except queue.Empty:
-                deliver_notes()
                 if lifecycle.expired():
                     lifecycle_error = 'Claude Code 回答后未完成会话收尾；等待超时，已结束本次 CLI。'
                     stop()
@@ -1097,10 +1263,8 @@ def _execute(command, cwd, env, content, mapper, host=None, timeout=None):
                 continue
             if raw is None:
                 break
-            if len(raw) > MAX_LINE:
-                mapper.bad_lines += 1
-                continue
             event = mapper.feed(raw.decode('utf-8', 'replace'))
+            del raw
             if not isinstance(event, dict):
                 continue
             kind = event.get('type')
@@ -1116,7 +1280,7 @@ def _execute(command, cwd, env, content, mapper, host=None, timeout=None):
             if lifecycle.feed(event):
                 # Only a completed run closes stdin. Background notification turns
                 # still need this pipe for can_use_tool and AskUserQuestion.
-                if not deliver_notes():
+                if not deliver_notes(turn_done=True):
                     writer.close()
         try:
             code = process.wait(timeout=5)
@@ -1169,7 +1333,8 @@ def _source_key(item):
 
 def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     """Run one turn through Claude Code; returns a worker exit code."""
-    if request.get('delegation_depth'):
+    import cli_registry
+    if cli_registry.unsupported_delegation(request):
         emit('error', code='cli_claude_delegation', stage='execution',
              text='子任务不使用 Claude Code 外壳；请在父任务里改用 API 来源委派。')
         return 1
@@ -1185,7 +1350,6 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     content = user_content(request)
     cli_command = request.get('cli_command')
     if cli_command:
-        import cli_registry
         checked = cli_registry.validate_run_command(item, cli_command)
         name, arguments = checked['name'], checked['arguments']
         if name == 'fast' and arguments not in ('on', 'off'):

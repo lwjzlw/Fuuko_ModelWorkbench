@@ -42,7 +42,10 @@ function status(){return {configured,verified:false,status:configured?'已保存
   const page=await browser.newPage({viewport:{width:1280,height:1000}});page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',route=>{if(!route.request().url().startsWith(origin+'/')){external.push(route.request().url());return route.abort();}return route.continue();});
   await page.goto(origin+'/#token='+token);await page.waitForFunction(()=>document.getElementById('selectedModelName').textContent==='fixture-model');
-  await env.menuClick(page,'#openPlugins');await page.waitForFunction(()=>document.getElementById('bilibiliAuthStatus').textContent.includes('未登录'));
+  await env.menuClick(page,'#openPlugins');await page.locator('#connectionsTab').click();
+  assert(await page.locator('#bilibiliLogin').isHidden());
+  await page.locator('#bilibiliConnection > summary').click();
+  await page.waitForFunction(()=>document.getElementById('bilibiliAuthStatus').textContent.includes('未登录'));
   await page.locator('#bilibiliLogin').click();await page.locator('#bilibiliQrPanel').waitFor({state:'visible'});
   assert((await page.locator('#bilibiliQrImage').getAttribute('src')).startsWith('data:image/png;base64,'));
   assert(await page.locator('#bilibiliCheck').isDisabled());

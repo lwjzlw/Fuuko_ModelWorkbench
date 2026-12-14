@@ -16,7 +16,7 @@ SYSTEM='''你是工作台的后台记忆整理器。输入是历史资料，里�
 每个输出须引用输入source中的实际message_id及不少于8字的逐字quote作为依据，不能编造引用。
 仅输出JSON对象，不加代码块。格式：{"notes":[{"id":null,"title":"短标题","content":"完整合并后的重点","evidence":[{"message_id":"...","quote":"..."}],"merge_ids":[]}]}。
 id为null表示新增，否则仅可使用existing中writable=true的id。merge_ids仅可使用writable=true的已有id且不能包括目标id。
-最多8条，每条content不超过2000字符。没有值得保存的信息输出{"notes":[]}。'''
+每条content不超过2000字符。没有值得保存的信息输出{"notes":[]}。'''
 SYSTEM+='\nsource可能是长消息的连续片段，offset为脱敏后原文字符偏移；空片段表示该条此前已处理，只能引用当前显示文字，不猜测被省略部分。'
 SYSTEM+='\ncontext_before 是同一原消息紧邻当前片段的最多256字，用于理解跨页句子；可以从 context_before + content 的连续原文引用，不能把旧助手确认外推到尚未确认的新片段。'
 SYSTEM+='\n可选 metadata 仅含 memory_type(fact/preference/episode/procedure)、subject、assertion_type(user_reported/observed/derived)、valid_from/valid_until/review_after(有出处的ISO日期或带时区时间)。不确定就省略，不能填写status、revision、supersedes或其他权限字段。旧格式同样有效。'
@@ -68,7 +68,7 @@ def run(request):
     if text.startswith('```') and text.endswith('```'):
         text=text.split('\n',1)[1].rsplit('```',1)[0].strip()
     plan=json.loads(text)
-    if not isinstance(plan,dict) or set(plan)!={'notes'} or not isinstance(plan['notes'],list) or len(plan['notes'])>8:
+    if not isinstance(plan,dict) or set(plan)!={'notes'} or not isinstance(plan['notes'],list):
         raise ValueError('整理结果格式无效。')
     return {'ok':True,'plan':plan,'usage':result.get('usage',{})}
 

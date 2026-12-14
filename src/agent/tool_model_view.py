@@ -75,7 +75,9 @@ def result_view(name, result):
             view.pop('page_limited', None)
     elif name in ('write_file', 'edit_file'):
         # Failed syntax checks explicitly point to the backup for recovery.
-        if not view.get('warning') and view.get('syntax_check') != 'failed':
+        syntax = view.get('syntax_check')
+        syntax_ok = syntax.get('ok') is True if isinstance(syntax, dict) else syntax != 'failed'
+        if not view.get('warning') and syntax_ok:
             for key in ('previous_sha256', 'backup'):
                 view.pop(key, None)
     else:

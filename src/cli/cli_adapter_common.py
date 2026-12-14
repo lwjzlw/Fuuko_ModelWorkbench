@@ -1,6 +1,7 @@
 """Small persistence/process helpers for external CLI adapters; no credential storage."""
 from __future__ import annotations
 from collections import deque
+import copy
 import hashlib
 import json
 import os
@@ -16,7 +17,108 @@ import cli_agy
 
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,128}')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-MAX_LINE = 4 * 1024 * 1024
+
+
+THOUGHT_LIMIT = 16000  # characters kept per thought segment; longer summaries are clipped with a marker
+SILENT_MIN_MS = 1000  # a thought whose text the CLI withholds is kept as a duration row only from this length
+
+
+class ThoughtTracker:
+    """Collect the reasoning summary a CLI already shows its own user ("Thought for N s").
+
+    It becomes one display-only process segment of kind 'thought' with its duration:
+    never part of the answer text, never a delta, and the store keeps it out of
+    model-facing material. While thinking, a status event carries a short preview.
+    """
+    STATUS_INTERVAL = 0.8
+
+    def __init__(self, emit, clock=time.monotonic):
+        self.emit = emit
+        self.clock = clock
+        self.parts = []
+        self.size = 0
+        self.started = None
+        self.last_status = None
+
+    @property
+    def active(self):
+        return self.started is not None
+
+    def start(self):
+        if self.started is None:
+            self.started = self.clock()
+            self.last_status = self.started
+            self.emit('status', text='正在思考…', thinking=True)
+
+    def add(self, text):
+        if not isinstance(text, str) or not text:
+            return
+        self.start()
+        if self.size <= THOUGHT_LIMIT:
+            self.parts.append(text[:THOUGHT_LIMIT + 1 - self.size])
+            self.size += len(self.parts[-1])
+        now = self.clock()
+        if now - self.last_status >= self.STATUS_INTERVAL:
+            self.last_status = now
+            tail = ' '.join(''.join(self.parts).split())[-160:]
+            if tail:
+                self.emit('status', text='正在思考…', thinking=True, preview=tail)
+
+    def stop(self, since=None):
+        """Close the current thought without emitting; returns (streamed text, elapsed ms or None).
+
+        `since` is the CLI's last visible output: some CLIs announce a reasoning item only
+        when it ends, so the quiet stretch before it is the real thinking time.
+        """
+        elapsed = round(max(0.0, self.clock() - self.started) * 1000) if self.started is not None else None
+        if since is not None:
+            elapsed = max(elapsed or 0, round(max(0.0, self.clock() - since) * 1000))
+        text = ''.join(self.parts).strip()
+        self.parts, self.size, self.started, self.last_status = [], 0, None, None
+        return text, elapsed
+
+    def emit_segment(self, text, elapsed):
+        """Emit one thought. Without visible text (summary withheld by the CLI) only a
+        duration row of at least SILENT_MIN_MS is kept, like the CLI's own "Thought for N s"."""
+        text = text.strip() if isinstance(text, str) else ''
+        if not text and not (type(elapsed) is int and elapsed >= SILENT_MIN_MS):
+            return
+        if len(text) > THOUGHT_LIMIT:
+            text = text[:THOUGHT_LIMIT] + '\n\n…（思考内容过长，已截断）'
+        segment = {'final': False, 'kind': 'thought'}
+        if type(elapsed) is int:
+            segment['elapsed_ms'] = elapsed
+        self.emit('text', text=text, segment=segment)
+
+    def finish(self, fallback='', since=None):
+        """Close the current thought; `fallback` is the complete summary when nothing streamed."""
+        if self.started is None and not (isinstance(fallback, str) and fallback.strip()):
+            return
+        text, elapsed = self.stop(since)
+        self.emit_segment(text or fallback, elapsed)
+
+
+def acp_plan_arguments(update):
+    """Keep public ACP plan entries structured for persistent todo receipts."""
+    entries = update.get('entries')
+    if not isinstance(entries, list):
+        return None
+    todos, unknown = [], set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('content'), str):
+            continue
+        status = entry.get('status', 'pending')
+        if status not in ('pending', 'in_progress', 'completed'):
+            unknown.add(str(status))
+            status = 'pending'
+        todo = {'content': entry['content'], 'status': status}
+        if entry.get('priority') in ('high', 'medium', 'low'):
+            todo['priority'] = entry['priority']
+        todos.append(todo)
+    arguments = {'todos': todos}
+    if unknown:
+        arguments['explanation'] = '原生计划状态 ' + '、'.join(sorted(unknown)) + ' 按待办显示。'
+    return cli_agy.tool_preview(arguments)
 
 
 def atomic_json(path, value):
@@ -86,6 +188,29 @@ def source_key(item):
     return providers.get_key(item['id'], expected=item)
 
 
+def service_tier_resolver(item):
+    """Return a model -> service_tier resolver for gateway forwarding, or None if unconfigured."""
+    if not isinstance(item, dict):
+        return None
+    top = (item.get('options') or {}).get('service_tier')
+    overrides = item.get('model_overrides') or {}
+    has_override = any(
+        isinstance(entry, dict) and isinstance(entry.get('options'), dict) and entry['options'].get('service_tier')
+        for entry in overrides.values()
+    )
+    if not top and not has_override:
+        return None
+    snapshot = copy.deepcopy(item)
+
+    def resolve(model=''):
+        import providers
+        effective = providers.effective_provider(snapshot, model or '')
+        tier = (effective.get('options') or {}).get('service_tier')
+        return tier if isinstance(tier, str) and tier else None
+
+    return resolve
+
+
 def isolated_environment():
     # Do not accidentally give a child an unrelated source's API credentials.
     prefixes = ('OPENAI_', 'ANTHROPIC_', 'CLAUDE_', 'DEEPSEEK_', 'MOONSHOT_', 'KIMI_API_')
@@ -110,7 +235,7 @@ def stop_process(process):
 
 
 class JsonProcess:
-    """Owned child with bounded JSON records; stderr is never copied into model results."""
+    """Read newline-delimited JSON objects from an owned child process."""
     def __init__(self, command, cwd, env):
         self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
@@ -125,18 +250,14 @@ class JsonProcess:
 
     def _read(self):
         try:
-            while True:
-                raw = self.process.stdout.readline(MAX_LINE + 1)
-                if not raw:
-                    break
-                if len(raw) > MAX_LINE:
-                    self.events.put({'_invalid': 'record_too_long'})
-                    break
+            for raw in self.process.stdout:
                 try:
                     event = json.loads(raw)
-                    self.events.put(event if isinstance(event, dict) else {'_invalid': 'not_object'})
                 except ValueError:
-                    self.events.put({'_invalid': 'not_json'})
+                    event = {'_invalid': 'not_json'}
+                self.events.put(event if isinstance(event, dict) else {'_invalid': 'not_object'})
+                # A blocked pipe read should not keep the preceding image payload alive.
+                del raw, event
         except (OSError, ValueError):
             pass
         finally:

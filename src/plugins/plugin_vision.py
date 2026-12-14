@@ -21,8 +21,6 @@ import shutil
 import subprocess
 import tempfile
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_IMAGES_PER_STEP = 4
 TIMEOUT_SECONDS = 120
 PASSTHROUGH = {b'\x89PNG\r\n\x1a\n': 'image/png', b'\xff\xd8\xff': 'image/jpeg'}
 LABEL_FONT = r'C:\Windows\Fonts\arial.ttf'
@@ -89,8 +87,9 @@ def find_ffmpeg(name='ffmpeg'):
 
 
 def available(native):
-    from plugin_preview import image_capable
-    return hasattr(native, 'queue_image') and image_capable(getattr(native, 'model', ''))
+    from plugin_preview import image_capable, team_capability_observation
+    return (hasattr(native, 'queue_image')
+            and (team_capability_observation(native) or image_capable(getattr(native, 'model', ''))))
 
 
 def call(native, name, arguments):
@@ -141,11 +140,6 @@ def _save_target(native, arguments):
     return native.path(save_to, write=True)
 
 
-def _room(native):
-    if len(getattr(native, '_pending_images', [])) >= MAX_IMAGES_PER_STEP:
-        raise ValueError(f'每步最多附 {MAX_IMAGES_PER_STEP} 张图；先看完这批再继续。')
-
-
 def _tool(name='ffmpeg'):
     found = find_ffmpeg(name)
     if not found:
@@ -169,7 +163,7 @@ def _err(done):
 
 
 def _render(inputs, graph, what, *, extra=()):
-    """Run ffmpeg once into a PNG (JPEG if the PNG is too large); return (bytes, mime)."""
+    """Run ffmpeg once into a PNG and return its complete bytes and MIME."""
     ffmpeg = _tool()
     scratch = Path(tempfile.mkdtemp(prefix='mwb-vision-'))
     # All public vision inputs are local files. Do not let a downloaded
@@ -180,19 +174,15 @@ def _render(inputs, graph, what, *, extra=()):
             local_inputs.extend(['-protocol_whitelist', 'file,pipe'])
         local_inputs.append(argument)
     try:
-        for suffix, codec, mime in (('png', [], 'image/png'), ('jpg', ['-q:v', '3'], 'image/jpeg')):
-            output = scratch / ('out.' + suffix)
-            command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-y', *local_inputs]
-            if graph:
-                command += ['-filter_complex', graph] if ';' in graph or graph.startswith('[') else ['-vf', graph]
-            command += [*extra, '-frames:v', '1', *codec, str(output)]
-            done = _run(command, what)
-            if not output.is_file() or output.stat().st_size == 0:
-                raise ValueError(what + '失败' + _err(done))
-            raw = output.read_bytes()
-            if len(raw) <= MAX_IMAGE_BYTES:
-                return raw, mime
-        raise ValueError(what + '结果超过 5 MiB；请调小尺寸。')
+        output = scratch / 'out.png'
+        command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-y', *local_inputs]
+        if graph:
+            command += ['-filter_complex', graph] if ';' in graph or graph.startswith('[') else ['-vf', graph]
+        command += [*extra, '-frames:v', '1', str(output)]
+        done = _run(command, what)
+        if not output.is_file() or output.stat().st_size == 0:
+            raise ValueError(what + '失败' + _err(done))
+        return output.read_bytes(), 'image/png'
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -200,8 +190,6 @@ def _render(inputs, graph, what, *, extra=()):
 def _deliver(native, raw, mime, label, save_to, extra):
     saved = None
     if save_to is not None:
-        if mime != 'image/png':
-            raise ValueError('图片过大只能以 JPEG 附上，无法按 .png 另存；请调小尺寸后再存。')
         save_to.parent.mkdir(parents=True, exist_ok=True)
         save_to.write_bytes(raw)
         saved = str(save_to)
@@ -256,7 +244,6 @@ def view_image(native, arguments):
     path = _source(native, arguments)
     max_side = _int(arguments, 'max_side', 1568, 256, 4096)
     save_to = _save_target(native, arguments)
-    _room(native)
     if path.suffix.lower() in ('.svg', '.svgz', '.html', '.htm'):
         raise ValueError('SVG/HTML 请用 page_screenshot 渲染后查看。')
     head = path.read_bytes()[:16] if path.stat().st_size else b''
@@ -268,8 +255,7 @@ def view_image(native, arguments):
         if video is None:
             raise ValueError('这个文件里没有图像。')
         dims = (video.get('width') or 0, video.get('height') or 0)
-    size = path.stat().st_size
-    if mime and size <= MAX_IMAGE_BYTES and (dims is None or max(dims) <= max_side):
+    if mime and (save_to is None or mime == 'image/png') and (dims is None or max(dims) <= max_side):
         raw = path.read_bytes()
         converted = False
     else:
@@ -283,7 +269,6 @@ def video_frames(native, arguments):
     path = _source(native, arguments)
     tile = _int(arguments, 'tile_width', 480, 160, 1280)
     save_to = _save_target(native, arguments)
-    _room(native)
     info = _probe(path)
     if not any(s.get('codec_type') == 'video' for s in info['streams']):
         raise ValueError('这个文件没有视频流；音频请用 audio_view。')
@@ -351,7 +336,6 @@ def audio_view(native, arguments):
     start = _seconds(arguments.get('start'), 'start')
     duration = _seconds(arguments.get('duration'), 'duration')
     save_to = _save_target(native, arguments)
-    _room(native)
     info = _probe(path)
     if not any(s.get('codec_type') == 'audio' for s in info['streams']):
         raise ValueError('这个文件没有音频流。')
@@ -384,7 +368,6 @@ def screen_capture(native, arguments):
         raise ValueError('window_title 无效。')
     max_side = _int(arguments, 'max_side', 1920, 256, 4096)
     save_to = _save_target(native, arguments)
-    _room(native)
     source = 'title=' + title if title else 'desktop'
     try:
         raw, mime = _render(['-f', 'gdigrab', '-framerate', '1', '-draw_mouse', '0', '-i', source],

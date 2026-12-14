@@ -63,9 +63,9 @@ async function main(){
   await page.screenshot({path:path.join(output,'1440-done.png')});
   // Work panel: toggling one node must not replay animations on nodes that were already visible.
   const trigger=page.locator('#openOrganization');
-  if(await trigger.count()){await trigger.click();await delay(2200);await page.screenshot({path:path.join(output,'1440-work-panel.png')});
+  if(await trigger.count()){await env.menuClick(page,'#openOrganization');await delay(2200);await page.screenshot({path:path.join(output,'1440-work-panel.png')});
     // Refreshing the map must reuse its nodes (no rebuild, no replayed animation).
-    metrics.work_panel=await page.evaluate(async()=>{const before=[...document.querySelectorAll('#workPanel .map-node')];document.querySelector('#workPanel [aria-label="刷新"]')?.click();await new Promise(r=>setTimeout(r,900));
+    metrics.work_panel=await page.evaluate(async()=>{const before=[...document.querySelectorAll('#workPanel .map-node')];const menu=document.querySelector('#workPanel .work-more');menu.value='refresh';menu.dispatchEvent(new Event('change'));await new Promise(r=>setTimeout(r,900));
       return {nodes_before:before.length,surviving:before.filter(n=>n.isConnected).length};});
     // Drag the dock edge wider; the conversation is pushed, not covered.
     const dockHandle=page.locator('.resize-handle.resize-dock');

@@ -195,11 +195,11 @@ class PreflightTokenContextTests(unittest.TestCase):
                 checked = worker.checked_request({**self.request, 'messages': [{'role': 'user', 'content': content}]})
                 self.assertEqual(checked['messages'][0]['content'], content)
 
-    def test_worker_resource_bound_is_utf8_bytes(self):
-        with patch.object(worker, 'MAX_INPUT', 1024):
-            for content in ('汉' * 400, [{'type': 'text', 'text': '汉' * 400}]):
-                with self.subTest(blocks=isinstance(content, list)), self.assertRaisesRegex(native_tools.ToolError, '传输资源'):
-                    worker.checked_request({**self.request, 'messages': [{'role': 'user', 'content': content}]})
+    def test_worker_keeps_complete_utf8_message_and_attachment_blocks(self):
+        for content in ('汉' * 400000, [{'type': 'text', 'text': '汉' * 400000}]):
+            with self.subTest(blocks=isinstance(content, list)):
+                checked = worker.checked_request({**self.request, 'messages': [{'role': 'user', 'content': content}]})
+                self.assertEqual(checked['messages'][0]['content'], content)
 
 
 if __name__ == '__main__':
