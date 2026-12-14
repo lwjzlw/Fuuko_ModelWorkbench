@@ -40,6 +40,12 @@ description: 由 AI 直接操作、首次启动、配置和排查模型工作台
   ```
   参数、JSON 输出与退出码和 `mw` 完全一致。
 
+### 收到「帮我启动并接入模型」时
+
+- 先区分发行 ZIP、源码和已有安装。Windows 10/11 x64 发行 ZIP 附带桌面程序、Office 编辑和终端依赖，需要另装 Python 3.14 x64。用 `python -c "import sys,struct; print(sys.executable,sys.version,8*struct.calcsize('P'))"` 核对实际解释器。缺少时检查已安装的其他解释器。源码支持 Python 3.11 以上，换了 Python 次版本请按 [隔离依赖说明](../../vendor/README.md) 准备匹配的二进制依赖。按需检查 WebView2 Runtime 和 .NET Framework 4.8。
+- 升级时先查旧后台是否有运行中的任务，核对数据目录并提醒备份。保留原数据，在单独的目录使用新程序，不复制旧插件或覆盖旧安装。按需核对快捷方式和 PATH，启动后用 `python mw.py status --no-start --json` 将实际后台版本与 `workbench.json` 比对。若仍复用旧后台，等任务和后台正常结束后再打开。
+- 优先复用已有模型来源或已登录的 CLI。没有可用来源时，只询问用户想接入的服务和必要选择。按下文配置并确认连接，用户要求验证对话时用所选模型完成一次简短问答，回报实际使用的模型和结果。手机遥控、语音转写、网页视频等只在需要时配置，参见 [遥控指南](references/mobile-remote.md)、[视频阅读](../../docs/BILIBILI.md) 和 [网页视频制作](../../docs/WEB_VIDEO.md)。
+
 ### 首次准备流程
 
 1. **先做只读自检**（一次看清 Python、AIPlatform 完整性、桌面组件、可选依赖、`mw` 是否在 PATH、后台状态）：
