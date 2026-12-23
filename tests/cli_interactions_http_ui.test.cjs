@@ -25,6 +25,15 @@ async function main(){
     }
     return route.continue();
   });
+  let releaseQuestion;
+  const readyForQuestion=new Promise(resolve=>{releaseQuestion=resolve;});
+  await page.route('**/api/run?*',async route=>{
+    if(new URL(route.request().url()).origin!==base)return route.abort();
+    const response=await route.fetch();
+    const data=await response.json();
+    if(data.events?.some(e=>e.name==='ask_user'&&e.status==='waiting'))await readyForQuestion;
+    await route.fulfill({response});
+  });
   await page.goto(base+'/#token='+session.token+'&chat='+chat.id);await page.waitForFunction(id=>state.chat?.id===id,chat.id);
   await page.locator('#promptInput').fill('开始合成 CLI 交互');await page.locator('#sendMessage').click();
   await page.waitForFunction(()=>document.querySelector('#chatTitle').textContent==='运行中更新的合成标题');
@@ -66,8 +75,19 @@ async function main(){
   });
   assert.deepEqual(merged,[1,true,'complete','模型已收到你的补充']);
   await page.screenshot({path:path.join(output,'supplement-queued.png')});
-  await page.getByText('你的补充 · 已送达',{exact:true}).waitFor();
+  const selected=await page.locator('.process-segment .process-text').first().evaluate(node=>{
+    getSelection().selectAllChildren(node);
+    return getSelection().toString();
+  });
+  assert(selected.includes('公开过程甲'));releaseQuestion();
   await page.locator('.ask-card').waitFor();assert((await page.locator('.ask-question').innerText()).includes('合成任务选择'));
+  assert.equal(await page.evaluate(()=>getSelection().toString()),selected,'the question must not destroy selected progress');
+  assert.deepEqual(await page.locator('.ask-options button').allTextContents(),['方案甲','方案乙']);
+  assert.equal(await page.locator('#steerRun').innerText(),'回答');
+  await page.screenshot({path:path.join(output,'selected-progress-question.png')});
+  await page.evaluate(()=>getSelection().removeAllRanges());
+  await page.getByText('你的补充 · 已送达',{exact:true}).waitFor();
+  await page.getByText(/公开过程乙/).first().waitFor();
   await page.locator('#promptInput').fill('方案乙');await page.locator('#promptInput').press('Control+Enter');
   await page.getByText('回答已提交，等待模型接收',{exact:true}).waitFor();
   await page.evaluate(()=>Promise.all([sendRunInput('重复回答一'),sendRunInput('重复回答二')]));

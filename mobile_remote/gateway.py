@@ -86,7 +86,9 @@ def _wire(value):
 def _receipt_preview(tool, prefix):
     # The source of truth stays on the desktop. An index alone can silently
     # point to another tool after a history edit; also check the content.
-    if not isinstance(tool, dict) or tool.get('status') == 'waiting':
+    # Question notes read arguments.question and result.answer directly. Their
+    # history UI has no lazy details button to recover a clipped interaction.
+    if not isinstance(tool, dict) or tool.get('status') == 'waiting' or tool.get('name') == 'ask_user':
         return tool
     data = _wire(tool)
     if len(data) < 1024:

@@ -988,6 +988,15 @@ def _short(value, limit):
     return _clip(redact(text, limit * 2), limit)
 
 
+def question_arguments(question, options, interaction_kind='question'):
+    """A button sends its caption verbatim. Never turn a clipped label into an answer."""
+    labels = [s.strip() for s in options if isinstance(s, str) and s.strip() and '\x00' not in s]
+    if len(labels) > 30 or any(len(s) > 2000 for s in labels) or sum(map(len, labels)) > 12000:
+        question += '\n选项过长，请在下方直接输入回答。\n' + '\n'.join(labels)
+        labels = []
+    return {'question': _clip(question, 4000), 'options': labels, 'interaction_kind': interaction_kind}
+
+
 class _Host:
     """Answers Claude Code's control requests; asks the human through the ask_user card when needed.
 
@@ -1003,6 +1012,7 @@ class _Host:
         self.always = False
         self.alive, self.sleep = alive, sleep
         self.asked = 0
+        self.suspended_question = None
         self.notes_sent = 0
 
     @property
@@ -1035,7 +1045,10 @@ class _Host:
     def _wait_answer(self, call_id, pending_notes):
         while True:
             items = self.inbox.take()
-            pending_notes.extend(item for item in items if item.get('kind') != 'answer')
+            # A synchronous approval can briefly preempt a Codex asynchronous card.
+            # Keep only that specific answer, never use it to satisfy this request.
+            pending_notes.extend(item for item in items if item.get('kind') != 'answer'
+                                 or (self.suspended_question and item.get('question_id') == self.suspended_question))
             answer = next((item for item in items if item.get('kind') == 'answer'
                            and item.get('question_id') == call_id), None)
             if answer is not None:
@@ -1053,8 +1066,7 @@ class _Host:
         origin = origin or {}
         if origin.get('agent_id'):
             question = '子代理 ' + origin['agent_id'] + ' · ' + question
-        arguments = {'question': _clip(question, 4000), 'options': [_clip(item, 200) for item in options][:6],
-                     'interaction_kind': interaction_kind}
+        arguments = question_arguments(question, options, interaction_kind)
         # A queued supplement (even "允许") predates this question and cannot
         # authorize it. Preserve it for normal delivery after the fresh answer.
         pending_notes = self.inbox.take()

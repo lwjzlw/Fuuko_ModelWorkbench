@@ -2,9 +2,10 @@
 
 Native sign-in is owned by Codex. API mode uses a source-isolated CODEX_HOME and
 a per-run loopback token, never the upstream key in CLI arguments or config files.
-Public message and progress shapes checked against codex-cli 0.174.0-alpha.17.
+Async message shapes checked against codex-cli 0.180.0-alpha.5.
 """
 from __future__ import annotations
+from collections import deque
 from contextlib import nullcontext
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 import cli_agy
 import cli_claude
@@ -25,6 +27,7 @@ from cli_gateway import Gateway
 
 PROTOCOL = 'cli_codex'
 LABEL = 'Codex CLI'
+CLIENT_VERSION = '0.7.0'
 SUPPORTS_INPUT = True
 SUPPORTS_IMAGES = True
 SEND_NOW_MODE = 'steer'
@@ -164,7 +167,7 @@ def list_models(refresh=False, timeout=30):
                 raise FileNotFoundError()
             process = common.JsonProcess(base + ['app-server', '--listen', 'stdio://'], tempfile.gettempdir(), common.isolated_environment())
             rpc = RPC(process, lambda *_: None, lambda *_: {'error': {'code': -32601, 'message': 'Discovery only'}})
-            rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'version': '0.6'}}, timeout)
+            rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'version': CLIENT_VERSION}}, timeout)
             process.send({'method': 'initialized', 'params': {}})
             cursor = None
             seen = set()
@@ -250,7 +253,7 @@ def info(what, timeout=30, *, data_dir=None, item=None, workspace=None):
     try:
         process = common.JsonProcess(base + ['app-server', '--listen', 'stdio://'], cwd, env)
         rpc = RPC(process, lambda *_: None, lambda *_: {'error': {'code': -32601, 'message': 'Discovery only'}})
-        rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'version': '0.6'}}, timeout)
+        rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'version': CLIENT_VERSION}}, timeout)
         process.send({'method': 'initialized', 'params': {}})
         skills, errors = _project_skills(rpc, cwd, timeout)
         lines = [f"{s['name']} · {s.get('scope', '')}" for s in skills]
@@ -456,9 +459,92 @@ class RPC:
         return response.get('result', {})
 
 
+class AsyncQuestions:
+    """Codex async messages are notifications, not RPCs. Keep processing the turn.
+
+    MW has one current question per run. Only a confirmed steer (or the next
+    turn/start after an explicit rejection) can acknowledge a queued answer.
+    """
+    def __init__(self, emit, host):
+        self.emit, self.host = emit, host
+        self.cards = deque()
+        self.sent = None
+        self.seen = set()
+        self.streaming = set()
+        self.fallback = ''
+
+    def receive(self, item, origin):
+        key = (origin.get('agent_id'), item.get('id'))
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        rows = item.get('questions')
+        questions = []
+        for q in rows if isinstance(rows, list) else []:
+            if not isinstance(q, dict) or not isinstance(q.get('title'), str) or not q['title'].strip():
+                continue
+            if q.get('isSecret'):
+                continue
+            choices = q.get('options')
+            questions.append(cli_claude.question_arguments(
+                q['title'].strip(), choices if isinstance(choices, list) else []))
+        # item.text is the CLI's Markdown fallback, often the same list of choices.
+        # Never turn a regular message containing a list into an interactive card.
+        text = '\n\n'.join('\n'.join([q['question'], *('- ' + s for s in q['options'])])
+                           for q in questions) or item.get('text') or ''
+        if not origin:
+            self.fallback = text
+        if not questions or not self.host.interactive or origin:
+            # The parent steer endpoint cannot answer a child turn on its behalf.
+            if text:
+                self.emit('text', text=text, segment={'final': False}, **origin)
+            return
+        for i, args in enumerate(questions, 1):
+            if len(questions) > 1:
+                args['question'] = f'（{i}/{len(questions)}）' + args['question']
+            card = dict(name='ask_user', call_id='codex-ask-' + uuid.uuid4().hex,
+                        related_call_id=item['id'], arguments=args)
+            self.cards.append(card)
+            if len(self.cards) == 1:
+                self.show()
+
+    def show(self):
+        self.emit('tool', status='waiting', **self.cards[0])
+
+    def take(self, note):
+        if not self.cards or self.sent or note.get('question_id') != self.cards[0]['call_id']:
+            return None
+        self.sent = note
+        question = self.cards[0]['arguments']['question']
+        # Quote the question separately so even a free-text answer is unambiguous.
+        return {**note, 'text': '回答 Codex 提问：' + json.dumps(
+            {'question': question, 'answer': note['text']}, ensure_ascii=False)}
+
+    def acknowledge(self, ids):
+        if self.sent and self.sent['id'] in ids:
+            card = self.cards.popleft()
+            self.emit('tool', status='complete', **card,
+                      result={'ok': True, 'result': {'answer': self.sent['text'], 'from': 'user'}})
+            self.sent = None
+            if self.cards:
+                self.show()
+
+    def close(self):
+        # Optional requests do not hold a finished turn open, or choose a default.
+        while self.cards:
+            card = self.cards.popleft()
+            if self.sent:
+                self.emit('tool', status='error', **card,
+                          result={'ok': False, 'error': {'message': 'Codex 未确认收到回答。'}})
+                self.sent = None
+            else:
+                self.emit('tool', status='complete', **card, result={'ok': True, 'result': {'answered': False}})
+
+
 class Turn:
     def __init__(self, emit, host):
         self.emit, self.host = emit, host
+        self.questions = AsyncQuestions(emit, host)
         self.turn_id = None
         self.done = False
         self.status = None
@@ -538,6 +624,20 @@ class Turn:
         return target
 
     def approval(self, method, params):
+        # A blocking RPC takes precedence. Restore the outstanding card with the
+        # same identity, even if the two requests arrived in the same poll.
+        if not self.questions.cards:
+            return self._approval(method, params)
+        asked = self.host.asked
+        self.host.suspended_question = self.questions.cards[0]['call_id']
+        try:
+            return self._approval(method, params)
+        finally:
+            self.host.suspended_question = None
+            if self.host.asked != asked:
+                self.questions.show()
+
+    def _approval(self, method, params):
         thread = params.get('threadId')
         if thread and thread != self.thread_id and thread not in self.children:
             return {'error': {'code': -32000, 'message': '请求来自未绑定到当前任务的线程。'}}
@@ -580,12 +680,20 @@ class Turn:
         if method == 'item/tool/requestUserInput':
             answers = {}
             questions = params.get('questions') or []
+            if not isinstance(questions, list) or not questions or any(
+                    not isinstance(q, dict) or not isinstance(q.get('id'), str) or not q['id']
+                    or not isinstance(q.get('question'), str) or not q['question'].strip() for q in questions):
+                return {'error': {'code': -32602, 'message': 'Codex 提问缺少题号或题干。'}}
             if any(q.get('isSecret') for q in questions):
                 return {'error': {'code': -32000, 'message': '此问题要求秘密输入，不能通过会保存答案的普通问答卡提交。'}}
+            if len({q['id'] for q in questions}) != len(questions):
+                return {'error': {'code': -32602, 'message': 'Codex 提问题号重复。'}}
             for question in questions:
-                choices = [x['label'] for x in question.get('options') or []]
-                title = str(question.get('question', ''))
-                descriptions = [x['label'] + '：' + x['description'] for x in question.get('options') or [] if x.get('description')]
+                options = question.get('options')
+                rows = [x for x in options if isinstance(x, dict) and isinstance(x.get('label'), str)] if isinstance(options, list) else []
+                choices = [x['label'] for x in rows]
+                title = question['question']
+                descriptions = [x['label'] + '：' + str(x['description']) for x in rows if x.get('description')]
                 answer = self.host.ask('\n'.join(['Codex：' + title, *descriptions]), choices, origin)
                 if answer is None:
                     return {'error': {'code': -32000, 'message': '用户回答不可用；请继续遵守既有权限。'}}
@@ -619,6 +727,8 @@ class Turn:
             if type(params.get('summaryIndex')) is int and params['summaryIndex'] > 0 and self.thought.parts:
                 self.thought.add('\n\n')
         elif method == 'item/agentMessage/delta':
+            if params.get('itemId') in self.questions.streaming:
+                return
             self.thought.finish(since=self.quiet_since if self.thought.active else None)
             text = params.get('delta', '')
             self.streamed.append(text)
@@ -649,6 +759,17 @@ class Turn:
             item = params.get('item') or {}
             kind, identity = item.get('type'), item.get('id', 'codex-item')
             identity = self.call_id(thread, identity)
+            if kind == 'agentMessage' and (item.get('delivery') == 'async'
+                    or isinstance(item.get('questions'), list) and item['questions']
+                    or identity in self.questions.streaming):
+                if method == 'item/started':
+                    self.questions.streaming.add(identity)
+                elif isinstance(item.get('id'), str):
+                    if not origin:
+                        self.thought.finish()
+                        self.quiet_since = self.thought.clock()
+                    self.questions.receive(item, origin)
+                return
             if kind == 'reasoning' and origin:
                 # Only the CLI's published summary, never raw content, private deltas
                 # or an estimated duration from the parent's clock.
@@ -789,7 +910,11 @@ def drive_turns(rpc, state, host, session, effort, timeout):
                     pending[note['id']] = note
                     if note.get('send_now', True):
                         immediate.add(note['id'])
-                # Answers belong only to their matching waiting card.
+                elif kind == 'answer':
+                    reply = state.questions.take(note)
+                    if reply:
+                        pending[note['id']] = reply
+                        immediate.add(note['id'])
         if state.done:
             if state.turn_id:
                 state.finished_turns.add(state.turn_id)
@@ -802,7 +927,9 @@ def drive_turns(rpc, state, host, session, effort, timeout):
                 else:
                     usage[key] = usage.get(key, 0) + amount
             if not pending:
-                return '\n\n'.join(answer for answer in answers if answer.strip()), usage, turns
+                text = '\n\n'.join(answer for answer in answers if answer.strip())
+                state.questions.close()
+                return text or state.questions.fallback, usage, turns
             batch = list(pending.values())
             state.turn_id, state.status, state.done, state.command, state.error = None, None, False, '', ''
             state.final.clear()
@@ -834,6 +961,7 @@ def drive_turns(rpc, state, host, session, effort, timeout):
                 raise RuntimeError('Codex 未确认补充送达指定轮次。')
         ids = [note['id'] for note in batch]
         state.emit('input_ack', ids=ids)
+        state.questions.acknowledge(ids)
         for key in ids:
             pending.pop(key)
             immediate.discard(key)
@@ -893,7 +1021,7 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                                          child_env(request['data_dir'], item, gateway))
             host.alive = lambda: process.process.poll() is None
             rpc = RPC(process, state.notify, state.approval)
-            rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'title': 'ModelWorkbench', 'version': '0.6'},
+            rpc.call('initialize', {'clientInfo': {'name': 'model_workbench', 'title': 'ModelWorkbench', 'version': CLIENT_VERSION},
                                     'capabilities': {'experimentalApi': True}})
             process.send({'method': 'initialized', 'params': {}})
             skill_input = None
@@ -975,10 +1103,12 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                 cli_links.mark_sent(linked, session)
             return 0
     except WriterBusy as error:
+        state.questions.close()
         emit('error', code='cli_codex_writer_busy', stage='input',
              text=f'其他 Codex 窗口正在占用原会话。{error}本次未发送。请等待原任务结束或释放会话后重试。')
         return 1
     except Exception as error:
+        state.questions.close()
         emit('error', code='cli_codex_failed', stage='execution', text=cli_agy.redact(str(error), 600))
         return 1
     finally:

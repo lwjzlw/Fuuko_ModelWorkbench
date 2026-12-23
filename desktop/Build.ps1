@@ -1,5 +1,7 @@
 param([string]$OutputDirectory = '', [string]$HostFileName = '')
 $ErrorActionPreference = 'Stop'
+# Get-FileHash is a script function and may not autoload in a -NoProfile child.
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 $version = '1.0.3650.58'
 $expectedHash = '911A472128C82AC8BAA0C486C23342CC9DD6E7DC50D754E676726642CA065C60'
 $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3650.58/microsoft.web.webview2.1.0.3650.58.nupkg'

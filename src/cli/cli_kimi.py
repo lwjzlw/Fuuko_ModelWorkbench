@@ -646,11 +646,11 @@ class _Acp:
         question = prefix + str(tool.get('title') or '请选择')
         if tool.get('rawInput'):
             question += '\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
-        labels = [r['name'][:200] for r in options]
-        if len(set(labels)) != len(labels):
+        arguments, choices = common.acp_choice_card(question, options)
+        if arguments is None:
+            self.emit('status', text='Kimi 的问题过长或选项无法区分，已取消选择。')
             return cancelled
         identity = 'kimi-ask-' + uuid.uuid4().hex[:12]
-        arguments = {'question': question[:4000], 'options': labels[:6]}
         if not is_question:
             arguments['interaction_kind'] = 'plan_review' if is_plan_review else 'permission'
         origin = tool.get('toolCallId')
@@ -674,7 +674,7 @@ class _Acp:
         if answer is None:
             self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error', result={'ok': False, 'error': {'message': 'Kimi 已退出或等待到限。'}}, **ownership)
             return cancelled
-        match = next((r for r in options if answer['text'].strip() in (r['name'], r['optionId'])), None)
+        match = choices.get(answer['text'].strip())
         self.emit('input_ack', ids=[answer['id']])
         self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete', result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user', 'accepted':match is not None}}, **ownership)
         if not match:

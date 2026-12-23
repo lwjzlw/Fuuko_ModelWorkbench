@@ -109,7 +109,7 @@ class NativeSession:
         self.process = common.JsonProcess(cmd, tempfile.gettempdir(), env)
         self.rpc = cli_codex.RPC(self.process, lambda *_: None, lambda *_: {
             'error': {'code': -32601, 'message': 'Only thread history and queue are available'}})
-        self.rpc.call('initialize', {'clientInfo': {'name':'model_workbench','version':'0.6'},
+        self.rpc.call('initialize', {'clientInfo': {'name':'model_workbench','version':cli_codex.CLIENT_VERSION},
                                      'capabilities': {'experimentalApi': True}}, 10)
         self.process.send({'method':'initialized', 'params':{}})
 

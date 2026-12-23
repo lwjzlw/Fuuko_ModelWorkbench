@@ -120,6 +120,21 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.assertEqual(self.request(path=url)[0],410)
         self.assertIn('chat',self.request(path=path,headers=headers)[2])
 
+    def test_preview_preserves_answered_and_interrupted_question_notes(self):
+        args = {'question': '请核对方案' * 150, 'options': ['甲', '乙']}
+        answered = dict(name='ask_user', call_id='answered', status='complete', arguments=args,
+                        result={'ok': True, 'result': {'answer': '带说明的回答' * 300}})
+        interrupted = dict(name='ask_user', call_id='interrupted', status='interrupted',
+                           arguments={**args, 'interaction_kind': 'permission'})
+        headers = {'X-MW-Tool-Preview':'1'}
+        self.client.events = [dict(row, type='tool') for row in (answered, interrupted)]
+        preview = self.request(path='/api/run?id=run&after=0', headers=headers)[2]
+        self.assertEqual(preview['events'], self.client.events)
+        chat = {'id':'abc', 'messages':[{'tools':[answered, interrupted]}]}
+        self.client.get = Mock(return_value={'chat':chat})
+        saved = self.request(path='/api/chat?id=abc', headers=headers)[2]['chat']
+        self.assertEqual(saved['messages'][0]['tools'], [answered, interrupted])
+
     def test_mobile_run_preview_preserves_question_and_cursor(self):
         args = {'command':'x'*3000}
         first = dict(type='tool',call_id='a',name='first',arguments=args,status='running')

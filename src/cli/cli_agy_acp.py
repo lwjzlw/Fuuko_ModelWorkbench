@@ -12,7 +12,9 @@ import queue
 import subprocess
 import threading
 import time
+import uuid
 
+import cli_adapter_common
 import cli_agy
 import cli_kimi
 import cli_links
@@ -67,7 +69,8 @@ class Acp(cli_kimi._Acp):
         self.messages, self.tail, self.pending = queue.Queue(maxsize=1024), deque(maxlen=24), []
         self.next_id, self.session, self.text, self.tools, self.commands, self.config = 0, None, [], {}, set(), []
         self.accept_updates, self.closed = False, False
-        self.output_size, self.deadline, self.question, self.segment_start = 0, None, None, 0
+        self.output_size, self.deadline, self.segment_start = 0, None, 0
+        self.pending_questions = {}
         self.steering = {}
         self.answered_questions = set()
         self.question_calls = set()
@@ -106,12 +109,14 @@ class Acp(cli_kimi._Acp):
                 if native_id in self.question_calls:
                     raw = update.get('rawInput') or update.get('args') or {}
                     rows = raw.get('questions') if isinstance(raw, dict) else None
-                    questions = [r for r in rows or [] if isinstance(r, dict) and isinstance(r.get('question'), str)]
+                    questions = [r for r in rows if isinstance(r, dict) and isinstance(r.get('question'), str)
+                                 and r['question'].strip()] if isinstance(rows, list) else []
                     if questions and native_id not in self.answered_questions and update.get('status', 'pending') in ('pending','in_progress'):
-                        self.question = (native_id, questions)
+                        # Sparse updates of the same tool refine its questions without
+                        # overwriting a second ask_question in this turn.
+                        self.pending_questions[native_id] = questions
                     if update.get('status') == 'failed':
-                        if self.question and self.question[0] == native_id:
-                            self.question = None
+                        self.pending_questions.pop(native_id, None)
                         super()._tool_event({**update, 'name':'ask_question'})
                     return
         # agent_thought_chunk (agy's "Thought for N s") becomes a display-only thought
@@ -119,22 +124,22 @@ class Acp(cli_kimi._Acp):
         super()._event(event)
 
     def _permission(self, params):
-        import uuid
         cancelled = {'outcome': {'outcome': 'cancelled'}}
         choices = [r for r in params.get('options', []) if isinstance(r, dict)
             and isinstance(r.get('optionId'), str) and isinstance(r.get('name'), str)]
         if self.mode != 'full' or not choices or not getattr(self.inbox, 'enabled', False):
             rejected = next((r for r in choices if r.get('kind') in ('reject_once', 'reject_always')), None)
             return {'outcome': {'outcome': 'selected', 'optionId': rejected['optionId']}} if rejected else cancelled
-        labels = [r['name'][:200] for r in choices]
-        if len(set(labels)) != len(labels) or len(labels) > 6:
-            return cancelled
         tool = params.get('toolCall') or {}
         identity = 'agy-permission-' + uuid.uuid4().hex
-        arguments = {'question': ('agy 请求审批：' + str(tool.get('title') or '请选择'))[:4000], 'options': labels,
-                     'interaction_kind':'permission'}
+        question = 'agy 请求审批：' + str(tool.get('title') or '请选择')
         if tool.get('rawInput'):
-            arguments['question'] += '\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
+            question += '\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
+        arguments, by_label = cli_adapter_common.acp_choice_card(question, choices)
+        if arguments is None:
+            self.emit('status', text='agy 的审批过长或选项无法区分，已取消选择。')
+            return cancelled
+        arguments['interaction_kind'] = 'permission'
         self._queue_notes(self._input())
         origin = tool.get('toolCallId')
         ownership = {'parent_call_id': origin} if isinstance(origin, str) and 0 < len(origin) <= 300 else {}
@@ -154,7 +159,7 @@ class Acp(cli_kimi._Acp):
             self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error',
                 result={'ok': False, 'error': '审批未收到回答；操作未获批准。'}, **ownership)
             return cancelled
-        selected = next((r for r in choices if answer['text'].strip() in (r['name'], r['optionId'])), None)
+        selected = by_label.get(answer['text'].strip())
         self.emit('input_ack', ids=[answer['id']])
         self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete',
             result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user', 'accepted': selected is not None}}, **ownership)
@@ -229,10 +234,20 @@ class Acp(cli_kimi._Acp):
                 self.emit('usage', raw=raw, protocol='anthropic', step=turns)
             if self.steering:
                 continue
-            if self.question:
-                answer = self.answer_question()
+            if self.pending_questions:
                 self.segment()
-                self._prompt(note_prompt([answer]), [answer])
+                answers = []
+                for native_id, questions in self.pending_questions.items():
+                    for item in questions:
+                        answers.append(self.answer_question(native_id, item))
+                self.answered_questions.update(self.pending_questions)
+                self.pending_questions.clear()
+                # agy takes one follow-up prompt for the whole batch. Keep the
+                # text of a single answer unchanged and acknowledge all IDs only
+                # after the follow-up has actually completed.
+                reply = answers[0]['text'] if len(answers) == 1 else '\n\n'.join(
+                    f"{i}. {answer['text']}" for i, answer in enumerate(answers, 1))
+                self._prompt(reply, answers)
                 continue
             self._queue_notes(self._input())
             if self.pending:
@@ -241,19 +256,28 @@ class Acp(cli_kimi._Acp):
                 self._prompt(note_prompt(queued), queued)
         return turns
 
-    def answer_question(self):
-        native_id, questions = self.question
-        self.question = None
+    def answer_question(self, native_id, item):
+        if not getattr(self.inbox, 'enabled', False):
+            raise cli_kimi.KimiError('当前运行无法接收 agy 提问的回答。', 'cli_agy_question')
         # A note entered before the question appeared must not authorize it.
         self._queue_notes(self._input())
-        # Worker inbox IDs support 200 characters; keep long native identifiers
-        # out of the answer route without losing the original tool association.
-        import hashlib
-        identity = 'agy-ask-' + (native_id if len(native_id) <= 180 else hashlib.sha256(native_id.encode()).hexdigest())
-        question = '\n\n'.join(r['question'] for r in questions)[:4000]
-        options = questions[0].get('options', []) if len(questions) == 1 else []
-        labels = [str(r)[:200] for r in options if isinstance(r, str)][:6]
-        arguments = {'question': question, 'options': labels}
+        identity = 'agy-ask-' + uuid.uuid4().hex
+        question = item['question']
+        labels = []
+        options = item.get('options')
+        for option in options if isinstance(options, list) else []:
+            label = option.get('label') if isinstance(option, dict) else option
+            if not isinstance(label, str) or not label.strip():
+                continue
+            label = label.strip()
+            description = option.get('description') if isinstance(option, dict) else None
+            if isinstance(description, str) and description.strip():
+                question += '\n' + label + '：' + description
+            elif len(labels) >= 6 or len(label) > 200:
+                question += '\n' + label
+            if len(labels) < 6 and len(label) <= 200:
+                labels.append(label)
+        arguments = {'question': question[:4000], 'options': labels}
         self.emit('tool', name='ask_user', call_id=identity, arguments=arguments, status='waiting', parent_call_id=native_id)
         held = self.awake is not None and getattr(self.awake, 'active', False)
         if held: self.awake.release()
@@ -274,7 +298,6 @@ class Acp(cli_kimi._Acp):
             raise cli_kimi.KimiError('agy 提问未收到回答。', 'cli_agy_question')
         self.emit('tool', name='ask_user', call_id=identity, arguments=arguments, status='complete',
             result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user'}},parent_call_id=native_id)
-        self.answered_questions.add(native_id)
         return answer
 
     def close(self, *, cancel=True):

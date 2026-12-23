@@ -1770,7 +1770,36 @@ const follow={on:true,until:0,touched:0};
 function scrollBottom(force=false){const area=$('messagesScroll');if(force)follow.on=true;if(!follow.on){paintJump();return;}requestAnimationFrame(()=>{follow.until=performance.now()+150;area.scrollTop=area.scrollHeight;paintJump();});}
 function paintJump(){const area=$('messagesScroll');let b=$('jumpLatest');if(!b){b=button('↓ 最新',null,()=>scrollBottom(true),'jump-latest');b.id='jumpLatest';b.title='回到最新内容，并继续跟随输出';b.hidden=true;area.parentElement.append(b);}
   const away=area.scrollHeight-area.scrollTop-area.clientHeight>48;b.hidden=follow.on||!away;b.classList.toggle('live',state.runs.has(state.chat?.id));}
-function paintRun(run){if(state.chat?.id!==run.chatId)return;globalThis.MWPets?.sync();const messages=state.chat.messages||[];const pending=[...messages].reverse().find(m=>m.role==='assistant'&&m.status==='pending');if(!pending)return;run.messageId=pending.id;const node=[...$('messageList').children].find(n=>n.dataset.messageId===pending.id);if(!node)return;if(selectionIn(node)){$('runStatusText').textContent=requestStatusText(run);return;}const content=node.querySelector('.message-content');const shown=run.output+(run.draft?(run.output?'\n\n':'')+run.draft:'');if(shown){if(content._src!==shown){content._src=shown;renderMarkdown(content,shown);}}else if((run.process?.length||content._src)&&content._src!==''){content._src='';content.replaceChildren();}if(run.tools.length)state.receipts.set(pending.id,run.tools);else state.receipts.delete(pending.id);renderActivityParts(node,run.tools,run.process,true);renderAsk(node,run);if(run.usage||run.context)renderUsage(node,run.usage,run.context);renderRequests(node,run.requests);renderActivity(node,run.activity);renderMessageWork(node,pending,run);syncSteer();$('runStatusText').textContent=requestStatusText(run);scrollBottom();}
+function paintRun(run){
+  if(state.chat?.id!==run.chatId)return;
+  globalThis.MWPets?.sync();
+  const messages=state.chat.messages||[];
+  const pending=[...messages].reverse().find(m=>m.role==='assistant'&&m.status==='pending');
+  if(!pending)return;
+  run.messageId=pending.id;
+  const node=[...$('messageList').children].find(n=>n.dataset.messageId===pending.id);
+  if(!node)return;
+  // Do not disturb selected progress text. A question may be the last event
+  // until the user answers, so keep the separate card and controls current.
+  run.paintDeferred=selectionIn(node);
+  if(run.paintDeferred){
+    renderAsk(node,run);syncSteer();
+    $('runStatusText').textContent=requestStatusText(run);
+    return;
+  }
+  const content=node.querySelector('.message-content');
+  const shown=run.output+(run.draft?(run.output?'\n\n':'')+run.draft:'');
+  if(shown){
+    if(content._src!==shown){content._src=shown;renderMarkdown(content,shown);}
+  }else if((run.process?.length||content._src)&&content._src!==''){
+    content._src='';content.replaceChildren();
+  }
+  if(run.tools.length)state.receipts.set(pending.id,run.tools);else state.receipts.delete(pending.id);
+  renderActivityParts(node,run.tools,run.process,true);renderAsk(node,run);
+  if(run.usage||run.context)renderUsage(node,run.usage,run.context);
+  renderRequests(node,run.requests);renderActivity(node,run.activity);renderMessageWork(node,pending,run);
+  syncSteer();$('runStatusText').textContent=requestStatusText(run);scrollBottom();
+}
 
 function updateComposer(){globalThis.MWPets?.sync();const run=state.runs.get(state.chat?.id),running=Boolean(run&&run.status==='running'),draft=composerDraft(),busy=running||draft.sending||Boolean(globalThis.MWTeam?.selectionBusy?.());const route=globalThis.MWTeam?.requestRoute?.()||{provider:state.provider,model:state.model},p=state.providers.find(item=>item.id===route.provider);$('sendMessage').hidden=running;$('stopRun').hidden=!running;$('runStatus').classList.toggle('waiting',Boolean(running&&run.waiting));$('runStatus').hidden=!running;$('sendMessage').disabled=draft.sending||Boolean(globalThis.MWTeam?.selectionBusy?.())||Boolean(draftAttachmentIssue(draft))||!state.connected||!(globalThis.MWTeam?.requestRoute?.().provider||state.provider)||!String(globalThis.MWTeam?.requestRoute?.().model||state.model||'').trim()||(!globalThis.MWTeam?.selection?.()&&(!p?.configured||!modelCanUse(currentModel(),composerMode())))||(!$('promptInput').value.trim()&&!state.files.length&&!draft.attachments.length);renderDraftAttachments();$('providerSelect').disabled=busy;$('modelInput').disabled=busy;$('modeSelect').disabled=busy;$('effortSelect').disabled=busy;$('refreshModels').disabled=busy;$('modelPickerTrigger').disabled=busy;globalThis.MWTeam?.renderAssist?.(busy);$('openMemories').disabled=!state.project;$('contextHint').disabled=!state.project;if(!p?.configured&&state.providers.length)$('promptInput').placeholder='请先在「设置 → 模型与来源」中连接此来源…';else $('promptInput').placeholder=state.project?'输入消息…':'先创建一个项目，然后开始对话…';if(running){$('runStatusText').textContent=run.statusText||'正在生成…';$('promptInput').placeholder=!cliSupportsInput(p)?'CLI 运行中暂不接收补充；可先写好下一条消息…':run.waiting?'输入你的回答…':runInputHint(p);}syncSteer();if(state.chat?.origin==='delegation'){$('sendMessage').disabled=true;$('steerRun').disabled=true;$('promptInput').disabled=true;$('promptInput').placeholder='子任务记录；请回父对话继续。';}else $('promptInput').disabled=false;}
 function resizePrompt(){const input=$('promptInput');input.style.height='auto';input.style.height=Math.min(input.scrollHeight,210)+'px';saveComposerDraft();updateComposer();}
@@ -2105,6 +2134,8 @@ async function shareMemory(){
 // A manual memory shortcut is only relevant to an explicit selection in an answer.
 let selectedAnswer=null;
 document.addEventListener('selectionchange',()=>{
+  const run=state.runs.get(state.chat?.id);
+  if(run?.paintDeferred&&!selectionIn($('messageList')._nodes?.get(run.messageId)))paintRun(run);
   const selection=window.getSelection();
   const content=selection&&!selection.isCollapsed?selection.anchorNode?.parentElement?.closest('.message.assistant > .message-content'):null;
   const answer=content?.contains(selection.focusNode)?content.parentElement:null;

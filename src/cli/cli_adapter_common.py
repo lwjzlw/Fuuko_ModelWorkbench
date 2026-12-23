@@ -98,6 +98,29 @@ class ThoughtTracker:
         self.emit_segment(text or fallback, elapsed)
 
 
+def acp_choice_card(question, choices):
+    """Return a card and the exact visible answers it can resolve to ACP options.
+
+    An opaque optionId may coincide with another option's label. It is for
+    the outbound ACP response only, never a second spelling of a user answer.
+    """
+    names = [row['name'].strip() for row in choices]
+    if (not all(names) or len(set(names)) != len(names)
+            or len({row['optionId'] for row in choices}) != len(names)
+            or any(not row['optionId'].strip() or '\0' in row['name'] for row in choices)):
+        return None, {}
+    labels = names
+    if len(names) > 6 or any(len(name) > 200 for name in names):
+        # Keep the whole text visible, including choices beyond the button limit.
+        labels = [f'选项 {i}' for i in range(1, len(names) + 1)]
+        question += '\n' + '\n'.join(f'{label}：{name}' for label, name in zip(labels, names))
+        if len(labels) > 6:
+            question += '\n其余选项请在下方输入对应编号，如“选项 7”。'
+    if len(question) > 4000:
+        return None, {}
+    return {'question': question, 'options': labels[:6]}, dict(zip(labels, choices))
+
+
 def acp_plan_arguments(update):
     """Keep public ACP plan entries structured for persistent todo receipts."""
     entries = update.get('entries')

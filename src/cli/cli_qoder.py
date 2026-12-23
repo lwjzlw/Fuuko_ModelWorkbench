@@ -421,12 +421,13 @@ class _Acp:
         tool = params.get('toolCall') or {}
         question = 'Qoder 请求审批：' + str(tool.get('title') or '请选择')
         if tool.get('rawInput'):
-            question += '\\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
-        labels = [r['name'][:200] for r in options]
-        if len(set(labels)) != len(labels):
+            question += '\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
+        arguments, choices = cli_adapter_common.acp_choice_card(question, options)
+        if arguments is None:
+            self.emit('status', text='Qoder 的审批过长或选项无法区分，已取消选择。')
             return cancelled
         identity = 'qoder-ask-' + uuid.uuid4().hex[:12]
-        arguments = {'question': question[:4000], 'options': labels[:6], 'interaction_kind': 'permission'}
+        arguments['interaction_kind'] = 'permission'
         origin = tool.get('toolCallId')
         ownership = {'parent_call_id': origin} if isinstance(origin, str) and 0 < len(origin) <= 300 else {}
         self._queue_notes(self._input())
@@ -448,7 +449,7 @@ class _Acp:
             self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error',
                       result={'ok': False, 'error': {'message': 'Qoder 已退出或等待到限。'}}, **ownership)
             return cancelled
-        match = next((r for r in options if answer['text'].strip() in (r['name'], r['optionId'])), None)
+        match = choices.get(answer['text'].strip())
         self.emit('input_ack', ids=[answer['id']])
         self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete',
                   result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user', 'accepted': match is not None}}, **ownership)

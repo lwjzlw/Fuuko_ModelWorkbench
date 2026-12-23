@@ -15,7 +15,7 @@ by 风子 (Fuuko)
 
 ## 怎么用
 
-1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.6.80/ModelWorkbench-0.6.80.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
+1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.7.0/ModelWorkbench-0.7.0.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
 2. 新建项目，选一个文件夹和模型。点模型旁的「直接对话」，可切换到「总监建议」或「项目托管」。
 3. 说出你想要的结果，过程中可以随时补充要求。
 

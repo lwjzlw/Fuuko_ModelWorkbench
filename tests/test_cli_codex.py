@@ -47,8 +47,8 @@ for line in sys.stdin:
   turn_id='turn-one' if turns==1 else 'turn-'+str(turns)
   result={'turn':{'id':turn_id}}
  if method=='turn/steer':
-  if scenario in ('race','unknown'):
-   out({'id':value['id'],'error':{'code':-32600,'message':'no active turn to steer' if scenario=='race' else 'unrecognized rejection'}})
+  if scenario in ('race','unknown','async-race','async-unknown'):
+   out({'id':value['id'],'error':{'code':-32600,'message':'no active turn to steer' if scenario.endswith('race') else 'unrecognized rejection'}})
    finish()
    continue
   result={'turnId':turn_id}
@@ -67,6 +67,18 @@ for line in sys.stdin:
     note('turn/completed',{'turn':{'id':'turn-one','status':'completed'}})
   elif scenario=='approval': out({'id':'approval-one','method':'item/commandExecution/requestApproval','params':{'command':'echo synthetic','cwd':'fixture'}})
   elif scenario=='question': out({'id':'question-one','method':'item/tool/requestUserInput','params':{'questions':[{'id':'q1','question':'Which?','options':[{'label':'A'},{'label':'B'}]}]}})
+  elif scenario.startswith('async-'):
+   q={'type':'agentMessage','id':'ask-a','delivery':'async','phase':'final_answer','text':'Choose\n\n- Alpha\n- Beta\n- Gamma',
+      'questions':[{'title':'Choose','options':['Alpha','Beta','Gamma']}]}
+   params={'threadId':'thread-one','turnId':turn_id,'item':q}
+   note('item/started',params)
+   note('item/agentMessage/delta',{'itemId':'ask-a','delta':q['text']})
+   note('item/completed',params)
+   note('item/completed',params)
+   if scenario in ('async-expire','async-passive'):finish()
+   if scenario=='async-approval':
+    out({'id':'approval-one','method':'item/commandExecution/requestApproval','params':{'command':'echo synthetic'}})
+   if scenario=='async-only':note('turn/completed',{'turn':{'id':turn_id,'status':'completed'}})
   elif scenario=='busy':
    def stream():
     for _ in range(75):
@@ -313,6 +325,95 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(self.run_cli(inbox=Inbox(answers=[{'id':'human2','text':'B'}])),0)
         response=next(e for e in self.records() if e.get('id')=='question-one')
         self.assertEqual(response['result']['answers'],{'q1':{'answers':['B']}})
+
+    def test_async_question_is_a_card_not_the_final_answer(self):
+        cli.save_options(self.request['data_dir'], {'approval':'never','timeout':5})
+        stale = {'id':'stale','kind':'answer','question_id':'old','text':'Alpha'}
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-reply'}):
+            self.assertEqual(self.run_cli(inbox=Inbox([stale],answers=[{'id':'actual','text':'Beta'}])),0,self.events)
+        cards=[e for e in self.events if e.get('name')=='ask_user']
+        self.assertEqual([e['status'] for e in cards],['waiting','complete'])
+        self.assertEqual(cards[0]['arguments']['options'],['Alpha','Beta','Gamma'])
+        self.assertEqual(cards[0]['related_call_id'],'ask-a')
+        self.assertEqual(cards[1]['result']['result']['answer'],'Beta')
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['actual']])
+        steer,=[e['params'] for e in self.records() if e.get('method')=='turn/steer']
+        self.assertEqual(steer['expectedTurnId'],'turn-one')
+        self.assertIn('Beta',steer['input'][0]['text'])
+        self.assertFalse(any('Gamma' in e.get('text','') for e in self.events))
+        self.assertEqual(self.events[-1]['text'],'fixture answer')
+
+    def test_async_unanswered_never_defaults_or_blocks_completion(self):
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-expire'}):
+            self.assertEqual(self.run_cli(inbox=Inbox()),0)
+        self.assertFalse(any(e['type']=='input_ack' for e in self.events))
+        self.assertFalse(any(e.get('method')=='turn/steer' for e in self.records()))
+        self.assertEqual(self.events[-1]['text'],'fixture answer')
+        self.assertFalse(next(e for e in self.events if e.get('status')=='complete')['result']['result']['answered'])
+
+    def test_async_noninteractive_text_and_no_fake_answer(self):
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-only'}):
+            self.assertEqual(self.run_cli(),0)
+        self.assertIn('Choose',self.events[-1]['text'])
+        self.assertIn('Gamma',self.events[-1]['text'])
+        self.assertFalse(any(e.get('name')=='ask_user' for e in self.events))
+
+    def test_async_answer_racing_completion_delivered_once_on_same_thread(self):
+        cli.save_options(self.request['data_dir'],{'timeout':5})
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-race'}):
+            self.assertEqual(self.run_cli(inbox=Inbox(answers=[{'id':'a','text':'free answer'}])),0)
+        calls=[r for r in self.records() if r.get('method') in ('turn/start','turn/steer')]
+        self.assertEqual([r['method'] for r in calls],['turn/start','turn/steer','turn/start'])
+        self.assertEqual(calls[1]['params']['input'],calls[2]['params']['input'])
+        self.assertEqual(calls[2]['params']['threadId'],'thread-one')
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['a']])
+
+    def test_async_unconfirmed_delivery_does_not_ack_or_repeat(self):
+        cli.save_options(self.request['data_dir'],{'timeout':5})
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-unknown'}):
+            self.assertEqual(self.run_cli(inbox=Inbox(answers=[{'id':'a','text':'free answer'}])),1)
+        self.assertFalse(any(e['type']=='input_ack' for e in self.events))
+        self.assertEqual([e['status'] for e in self.events if e.get('name')=='ask_user'],['waiting','error'])
+        self.assertEqual(sum(r.get('method')=='turn/start' for r in self.records()),1)
+
+    def test_async_question_preempted_by_approval_cannot_grant_it(self):
+        class Crossing(Inbox):
+            def take(self):
+                cards=[e for e in self.events if e.get('status')=='waiting']
+                if len(cards)==2 and not self.released:
+                    self.released=1
+                    return [{'id':'answer','question_id':cards[0]['call_id'],'kind':'answer','text':'允许'},
+                            {'id':'approval','question_id':cards[1]['call_id'],'kind':'answer','text':'拒绝'}]
+                return super().take()
+        with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-approval'}):
+            self.assertEqual(self.run_cli(inbox=Crossing()),0)
+        self.assertEqual(next(e for e in self.records() if e.get('id')=='approval-one')['result']['decision'],'decline')
+        self.assertEqual([e['ids'] for e in self.events if e['type']=='input_ack'],[['approval'],['answer']])
+        self.assertEqual([e['result']['result']['answer'] for e in self.events if e.get('status')=='complete'],['拒绝','允许'])
+
+    def test_async_notice_and_child_question_cannot_steer_parent(self):
+        host=cli.cli_claude._Host(self.emit,Inbox(),'full',{})
+        state=cli.Turn(self.emit,host)
+        state.thread_id='main'
+        state.turn_id='one'
+        state.bind_child('child','main')
+        notice={'type':'agentMessage','id':'notice','text':'Status only','delivery':'async','questions':None}
+        state.notify('item/completed',{'threadId':'main','turnId':'one','item':notice})
+        question=dict(notice,id='child-ask',questions=[{'title':'Child?','options':['one','two']}])
+        state.notify('item/completed',{'threadId':'child','item':question})
+        state.notify('item/completed',{'threadId':'main','turnId':'expired','item':question})
+        state.notify('item/completed',{'threadId':'unknown','item':question})
+        self.assertEqual([e['text'] for e in self.events if e['type']=='text'],['Status only','Child?\n- one\n- two'])
+        self.assertFalse(state.questions.cards)
+        self.assertEqual(state.final,[])
+
+    def test_sync_question_invalid_or_secret_cannot_open_a_card(self):
+        state=cli.Turn(self.emit,cli.cli_claude._Host(self.emit,Inbox(),'full',{}))
+        for row in [None,{'id':'secret','question':'Password?','isSecret':True},{'title':'Wrong payload'}]:
+            self.assertIn('error',state.approval('item/tool/requestUserInput',{'questions':[row]}))
+        self.assertEqual(self.events,[])
+        labels=['item-'+str(i) for i in range(7)]+['long'*80]
+        self.assertEqual(cli.cli_claude.question_arguments('Pick',labels)['options'],labels)
 
     def test_queued_supplement_cannot_approve_codex_request(self):
         old = {'id': 'old-note', 'text': '允许'}
