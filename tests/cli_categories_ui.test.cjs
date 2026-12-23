@@ -4,7 +4,7 @@ const source=fs.readFileSync(path.join(__dirname,'..','static','app.js'),'utf8')
 const block=(a,b)=>{const s=source.indexOf(a),e=source.indexOf(b,s);assert(s>0&&e>s,a+' block not found');return source.slice(s,e);};
 const kinds=block('// MODEL_KIND_START','// MODEL_KIND_END'),settings=block('// CLI_SETTINGS_START','// CLI_SETTINGS_END');
 const html=fs.readFileSync(path.join(__dirname,'..','static','index.html'),'utf8');
-for(const id of ['modelKindTabs','modelKindNote','cliSettingsButton','cliDialog','cliSettingsBody','cliSaveOptions','cliResetSession','cliInfoButtons','cliInfoOutput'])assert(html.includes('id="'+id+'"'),'missing #'+id);
+for(const id of ['modelKindTabs','modelKindNote','cliDialog','cliSettingsBody','cliSaveOptions','cliResetSession','cliInfoButtons','cliInfoOutput'])assert(html.includes('id="'+id+'"'),'missing #'+id);
 
 function node(tag){return {tag,className:'',textContent:'',value:'',checked:false,hidden:false,disabled:false,type:'',rows:0,placeholder:'',dataset:{},children:[],listeners:{},
   append(...n){this.children.push(...n);},replaceChildren(...n){this.children=[...n];},setAttribute(k,v){this[k]=v;},addEventListener(k,f){this.listeners[k]=f;},
@@ -38,7 +38,8 @@ const lib=new Function('$','state','el','button','api','toast','guarded','normal
   // Claude Code sources: selectable protocol, 4Router templates, and CLI-only UI gates that include cli_api.
   assert(html.includes('value="cli_claude"')&&html.includes('value="router4_max"')&&html.includes('value="router4_sale"'));
   assert(source.includes("router4_max:{")&&source.includes("group:'ccMax-sale'"));
-  assert(source.includes("cliButton.hidden=sourceKind(p)==='api';")&&!/尚未接入/.test(kinds));
+  assert(source.includes("commandsButton.hidden=sourceKind(p)==='api';")&&!/尚未接入/.test(kinds));
+  assert(!html.includes('id="cliSettingsButton"'),'CLI settings live in the general settings panel');
   assert.strictEqual(lib.sourceKind(undefined),'api');
   lib.renderModelKindTabs();
   const tabs=$('modelKindTabs').children;assert.strictEqual(tabs.length,4);

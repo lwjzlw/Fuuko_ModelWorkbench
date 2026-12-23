@@ -32,11 +32,23 @@ class TeamRouteError(ValueError):
 DEFAULTS = {
     'strategy': 'balanced', 'allowed_routes': [], 'coordinator': {}, 'role_bindings': {},
     'route_profiles': {}, 'review_policy': 'adaptive', 'workspace_policy': 'shared', 'delivery_policy': 'classic',
+    'pause_on_unknown_cost': False, 'use_role_scores': True,
     'max_cash': None, 'cash_currency': 'CNY', 'max_runtime': None, 'max_steps': None,
 }
 ROLES = {'secretary': '秘书', 'frontend': '前端', 'backend': '后端', 'reviewer': '审查'}
 _ROLE_ALIASES = {**{label: role for role, label in ROLES.items()}, '审核': 'reviewer', '审阅': 'reviewer'}
 EFFORTS = frozenset(('', 'auto', *reasoning_effort.LEVELS))
+
+
+def upstream_key(route):
+    """Only known upstream names, never infer independence from a relay URL."""
+    name = str(route.get('upstream') or '').strip()
+    # A CLI product name or reseller is not evidence of the model upstream.
+    if not name and route.get('service_origin') == 'official' and route.get('source_evidence') == 'configured_endpoint':
+        name = str(route.get('operator') or '')
+    key = ''.join(name.casefold().split())
+    key = {'kimi': 'moonshot', 'moonshotai': 'moonshot'}.get(key, key)
+    return '' if key in ('unknown', '未知', '不详', '未指定', '未填写', 'n/a', 'none', '-', '?') else key
 
 
 def normalize_role(value):
@@ -121,6 +133,9 @@ def configuration_fingerprint(settings, coordinator=None):
     # Preserve the existing score history of unchanged, pre-policy configurations.
     if values['delivery_policy'] == 'classic':
         del values['delivery_policy']
+    for key in ('pause_on_unknown_cost', 'use_role_scores'):
+        if values[key] is DEFAULTS[key]:
+            del values[key]
     if coordinator and coordinator.get('provider') and coordinator.get('model'):
         values['coordinator'] = {'route_id': route_id(coordinator['provider'], coordinator['model']),
                                  'effort': settings.get('coordinator_effort', values['coordinator'].get('effort', ''))}
@@ -140,6 +155,13 @@ _OFFICIAL_HOSTS = {'api.openai.com': 'OpenAI', 'api.anthropic.com': 'Anthropic',
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
+
+
+def _native_cli(item):
+    # agy uses auth.mode=none. API-backed instances of the same executable
+    # belong to the configured endpoint and must never inherit login models.
+    return bool(item.get('builtin') and item.get('protocol') in _HARNESS
+                and not item.get('api_source_id') and not item.get('base_url'))
 
 
 def _json(value):
@@ -260,7 +282,7 @@ def _normalize(values, *, route_parts=None):
                 raise TeamRouteError('team_settings', '项目组交付方式无效。')
         elif key in ('review_policy', 'workspace_policy'):
             value = {'risk': 'adaptive'}.get(value, value) if isinstance(value, str) else value
-            choices = ('adaptive', 'independent', 'self') if key == 'review_policy' else ('shared', 'serial')
+            choices = ('adaptive', 'independent', 'upstream', 'self') if key == 'review_policy' else ('shared', 'serial')
             if value not in choices:
                 raise TeamRouteError('team_settings', '验收或工作区策略无效。')
         elif key == 'allowed_routes':
@@ -276,12 +298,13 @@ def _normalize(values, *, route_parts=None):
             if value.get('route_id', '') == '' and 'provider' not in value and 'model' not in value:
                 value = {'effort': effort} if effort else {}
             else:
-                if value.get('route_id'):
-                    provider, model = _split_route(value['route_id'], route_parts)
-                    if any(value.get(k) and value[k] != item for k, item in (('provider', provider), ('model', model))):
-                        raise TeamRouteError('team_settings', '负责人路线与模型不一致。')
-                else:
-                    provider, model = value.get('provider'), value.get('model')
+                # Store the same canonical strings as the route key. Older
+                # records could keep whitespace from a pasted exact model ID.
+                key_id = value.get('route_id') or route_id(value.get('provider'), value.get('model'))
+                provider, model = _split_route(key_id, route_parts)
+                if any(value.get(k) and _text(value[k], k) != item
+                       for k, item in (('provider', provider), ('model', model))):
+                    raise TeamRouteError('team_settings', '负责人路线与模型不一致。')
                 identity = route_id(provider, model)
                 value = {'provider': provider, 'model': model, 'route_id': identity, 'effort': effort}
         elif key == 'role_bindings':
@@ -312,6 +335,9 @@ def _normalize(values, *, route_parts=None):
                 _split_route(identity, route_parts)
                 profiles[identity] = _profile(profile)
             value = profiles
+        elif key in ('pause_on_unknown_cost', 'use_role_scores'):
+            if type(value) is not bool:
+                raise TeamRouteError('team_settings', '未知费用暂停和岗位评分选项须为布尔值。')
         elif key == 'cash_currency':
             value = _currency(value)
         else:
@@ -457,6 +483,10 @@ class TeamRoutes:
                 raise TeamRouteError('team_settings_conflict', '项目组设置已被其他操作修改，请重新读取后保存。')
             target = doc['projects'].setdefault(project_id, {}) if project_id else doc['global']
             target.update(changes)
+            if not project_id:
+                for key in ('pause_on_unknown_cost', 'use_role_scores'):
+                    if target.get(key) is DEFAULTS[key]:
+                        del target[key]
             for key in inherit:
                 target.pop(key, None)
             self._effective(doc, None)
@@ -508,8 +538,7 @@ class TeamRoutes:
     def _source(item):
         endpoint = _public_url(item.get('base_url'))
         host = urlsplit(endpoint).hostname or ''
-        mode = (item.get('auth') or {}).get('mode')
-        native = bool(item.get('builtin') and mode == 'cli' and not endpoint)
+        native = _native_cli(item)
         if host in _OFFICIAL_HOSTS:
             origin, operator = 'official', _OFFICIAL_HOSTS[host]
         elif host in ('localhost', '127.0.0.1', '::1'):
@@ -522,7 +551,7 @@ class TeamRoutes:
                 'source_evidence': 'native_cli_registration' if native else 'configured_endpoint' if origin != 'unknown' else 'unknown',
                 'access_channel': 'native_login' if native else 'api', 'network_proxy': ''}
 
-    def _effort_source(self, item, cli_defaults=None):
+    def _effort_source(self, item, cli_defaults=None, *, login_models=None):
         """Only local saved options and already cached CLI declarations, never list_models()."""
         executor = reasoning_effort.executor(item)
         if executor not in ('agy', 'codex', 'claude', 'kimi', 'qoder'):
@@ -531,6 +560,8 @@ class TeamRoutes:
         adapter = cli_registry.module(item)
         if executor == 'agy':
             # The picker can hold folded family rows while old presets use exact IDs.
+            if login_models is not None:
+                return '', login_models
             return '', item.get('models') or adapter.cached_models()
         # Several API relays can share a single CLI's saved settings.
         if cli_defaults is None:
@@ -541,11 +572,36 @@ class TeamRoutes:
         if default == 'off':
             default = 'none'
         models = []
-        if executor == 'qoder' or (executor in ('codex', 'claude')
+        if login_models is not None:
+            models = login_models
+        elif executor == 'qoder' or (executor in ('codex', 'claude')
                                    and (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')):
             # The curated picker can omit an exact model still used by a saved route.
             models = [*adapter.cached_models(), *(item.get('models') or [])]
         return default if default in reasoning_effort.LEVELS else '', models
+
+    @staticmethod
+    def _login_catalog(item, models, listed, exact):
+        """Supplement the curated picker with this CLI's local declarations."""
+        import cli_registry
+        import providers
+        extra = []
+        for raw in cli_registry.module(item).cached_models():
+            if not isinstance(raw, dict) or not isinstance(raw.get('id'), str) or raw['id'] in listed:
+                continue
+            if exact and item['protocol'] != 'cli_agy' and raw.get('id') != exact[1]:
+                continue
+            try:
+                row = providers.model_metadata(raw)
+            except ValueError:
+                continue
+            if row['selectable']:
+                extra.append(row)
+        for row in reasoning_effort.fold_model_variants(item, extra):
+            models.setdefault(row['id'], row)
+        # Preserve the unfiltered ID declarations for exact launch lookups,
+        # including the effort variants of a folded Antigravity family.
+        return list(models.values())
 
     def _route(self, item, model, settings, observations, *, effort_catalog=None, effort_source=None, listed=None):
         import providers
@@ -686,6 +742,7 @@ class TeamRoutes:
             if item.get('protocol') == 'cli_agy':
                 for row in models.values():
                     listed.update((row.get('effort_variants') or {}).values())
+            login_models = self._login_catalog(item, models, listed, exact) if _native_cli(item) else None
             if exact:
                 models = {exact[1]: models.get(exact[1], {'id': exact[1]})}
             else:
@@ -695,12 +752,13 @@ class TeamRoutes:
                     models.setdefault(model, {'id': model})
             if not models:
                 continue
-            effort_source = self._effort_source(item, cli_defaults)
+            effort_source = self._effort_source(item, cli_defaults, login_models=login_models)
             for model in models.values():
                 identity = route_id(item['id'], model['id'])
                 row = self._route(item, model, settings, observations.get(identity, ()), effort_catalog=effort_catalog,
                                   effort_source=effort_source, listed=listed)
                 row['role_scores'] = scores.get(identity, {})
+                row['use_role_scores'] = settings['use_role_scores']
                 result.append(row)
         return result
 
@@ -781,8 +839,14 @@ class TeamRoutes:
             history = route.get('role_scores', {}).get(str(role if role in ROLES else None))
             if history and history['samples']:
                 reasons.append(f"{ROLES.get(role, '未分配角色')}历史：{history['samples']} 次，首次通过 {history['first_pass_rate']:.0%}")
-                if not history['low_sample']:
-                    score += 10 * (history['score'] - 0.5)
+                if not route.get('use_role_scores', True):
+                    reasons.append('已关闭岗位历史加权')
+                elif history['low_sample']:
+                    reasons.append('有效样本不足 3 次，未加权')
+                else:
+                    adjustment = 10 * (history['score'] - 0.5)
+                    score += adjustment
+                    reasons.append(f"岗位历史对本次排序贡献 {adjustment:+.2f} 分")
             strategy = task.get('strategy') or route.get('selection_strategy', 'balanced')
             evidence = [r.get('evidence') or {} for r in relevant if r.get('outcome') == 'success']
             if strategy == 'quality':

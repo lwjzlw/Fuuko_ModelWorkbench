@@ -18,7 +18,7 @@ KNOWN_IMAGE_INPUT_MODELS = {
     'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
     'claude-haiku-4-5-20251001', 'claude-haiku-5-5', 'grok-4.7',
     # Exact IDs: Image input supported by their official model pages (2026-11-19).
-    'gpt-6.2-astra', 'gpt-6.2-sol',
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-luna',
     'kimi-k3', 'kimi-k2.6', 'kimi-k2.7-code', 'kimi-k2.7-code-highspeed',
     'k3', 'k3-256k', 'k3.1-pro', 'k3.1-pro-highspeed', 'kimi-for-coding', 'kimi-for-coding-highspeed', 'deepseek-flash',
     'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview',
@@ -96,12 +96,12 @@ def _register_openai(models, tokens, kind):
             _register_context((name,), tokens, kind, 'https://developers.openai.com/api/docs/models/' + page)
 
 
-# OpenAI, verified on every model page 2026-12-06. Where a page shows "Maximum input
+# OpenAI, checked 2026-12-06, GPT-6.3 Astra added 2026-12-15. Where a page shows "Maximum input
 # tokens", that ceiling plus the 128,000 maximum output fills the whole window, so the
 # input-kind entry is exact; the former 1,050,000/400,000 totals overstated the input by
 # 96,000 / 96,000 tokens once the default output reserve was deducted.
 _register_openai(('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
-                  'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra'), 922000, 'input')
+                  'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'), 922000, 'input')
 _register_openai((('gpt-5.4-mini', 'gpt-5.4-mini-2026-03-17'), ('gpt-5.4-nano', 'gpt-5.4-nano-2026-03-17'),
                   'gpt-5.3-codex', ('gpt-5', 'gpt-5-2025-08-07'), ('gpt-5-mini', 'gpt-5-mini-2025-08-07'),
                   ('gpt-5-nano', 'gpt-5-nano-2025-08-07'), 'chat-latest'), 272000, 'input')

@@ -84,15 +84,21 @@ public final class WatchService extends Service {
         Map<String, Boolean> known;
         try { known = parse(new JSONArray(prefs.getString("active", "[]")), titles); }
         catch (JSONException e) { known = new HashMap<>(); }
-        int idle = 0;
+        long retry = 30000;
+        int lastCount = -1;
         while (running) {
             String token = prefs.getString("token", "");
             boolean always = "always".equals(prefs.getString("mode", "active"));
-            if (token.isEmpty()) break;
+            if (token.isEmpty() || !Alerts.granted(this) || (!always && known.isEmpty())) break;
             long wait = 15000;
             try {
                 JSONObject data = new JSONObject(get(token));
-                Map<String, Boolean> now = parse(data.optJSONArray("runs"), titles);
+                // Returning to the foreground or replacing the pairing may have
+                // stopped this service while the previous request was in flight.
+                if (!running || !token.equals(prefs.getString("token", ""))) break;
+                JSONArray rows = data.getJSONArray("runs");
+                Map<String, Boolean> now = parse(rows, titles);
+                retry = 30000;
                 for (Map.Entry<String, Boolean> old : known.entrySet())
                     if (!now.containsKey(old.getKey()))
                         Alerts.post(this, old.getKey(), "会话已结束", name(titles, old.getKey()) + " · 点按查看结果");
@@ -100,19 +106,21 @@ public final class WatchService extends Service {
                     if (run.getValue() && !Boolean.TRUE.equals(known.get(run.getKey())))
                         Alerts.post(this, run.getKey(), "模型在等你回答", name(titles, run.getKey()));
                 known = now;
-                prefs.edit().putString("active", data.optJSONArray("runs") == null ? "[]" : data.optJSONArray("runs").toString()).apply();
+                prefs.edit().putString("active", rows.toString()).apply();
                 if (now.isEmpty()) {
-                    idle++;
-                    if (!always && idle >= 2) break;
-                    wait = always ? 60000 : 15000;
-                } else idle = 0;
-                Alerts.channels(this);
-                getSystemService(android.app.NotificationManager.class).notify(Alerts.WATCH_ID,
-                        Alerts.watching(this, now.isEmpty() ? "暂无进行中的任务" : "进行中 " + now.size() + " 个任务"));
+                    if (!always) break;
+                    wait = 60000;
+                }
+                if (lastCount != now.size()) {
+                    lastCount = now.size();
+                    getSystemService(android.app.NotificationManager.class).notify(Alerts.WATCH_ID,
+                            Alerts.watching(this, now.isEmpty() ? "暂无进行中的任务" : "进行中 " + now.size() + " 个任务"));
+                }
             } catch (Unauthorized e) {
                 break;
             } catch (IOException | JSONException e) {
-                wait = 30000; // network gaps are normal on mobile; keep trying
+                wait = retry;
+                retry = Math.min(300000, retry * 2);
             }
             try { Thread.sleep(wait); } catch (InterruptedException e) { break; }
         }

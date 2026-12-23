@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -55,6 +56,55 @@ class ProvisionalTitleTests(unittest.TestCase):
         self.assertEqual(self.store.chat_header(chat['id'])['title_source'], 'manual')
         chat = self.send(chat, '再加一个刷新按钮')
         self.assertEqual(chat['title'], '改过的名字', 'the first substantive message already happened')
+
+    def test_pin_blocks_first_message_and_organize_without_blocking_work_items(self):
+        chat = self.source
+        native = SimpleNamespace(store=self.store, chat_id=chat['id'], project_id=self.project['id'])
+        pinned = self.store.update_chat(chat['id'], title='长期项目', title_revision=chat['title_revision'], title_locked=True)
+        self.assertIs(pinned['title_locked'], True)
+        self.assertEqual(pinned['title_revision'], chat['title_revision'] + 1)
+        after = self.send(chat, '整理工具清单')
+        for key in ['title', 'title_locked', 'title_revision', 'title_source']:
+            self.assertEqual(after[key], pinned[key])
+        result = session_lifecycle.organize(native, {})
+        self.assertIs(result['title_editable'], False)
+        self.assertEqual(result['formal_item']['title'], '整理工具清单')
+        self.assertIs(session_lifecycle.inventory(native, {})['chats'][0]['title_locked'], True)
+        with self.assertRaisesRegex(ValueError, '已固定'):
+            session_lifecycle.organize(native, {'title': '新标题', 'title_revision': pinned['title_revision']})
+        with self.assertRaises(ValueError):
+            session_lifecycle.organize(native, {'title_locked': False})
+        self.assertIs(Store(self.store.data_dir).chat_header(chat['id'])['title_locked'], True)
+        unpinned = self.store.update_chat(chat['id'], title='保留', title_revision=pinned['title_revision'], title_locked=False)
+        with self.assertRaisesRegex(ValueError, '冲突'):
+            session_lifecycle.organize(native, {'title': '旧版本', 'title_revision': pinned['title_revision']})
+        updated = session_lifecycle.organize(native, {'title': '新标题', 'title_revision': unpinned['title_revision']})
+        self.assertEqual((updated['title_editable'], updated['title']), (True, '新标题'))
+
+    def test_pin_invalid_and_stale_updates_are_atomic(self):
+        chat = self.source
+        for fields in [{'title_locked': 1, 'title_revision': 1}, {'title_locked': True},
+                       {'title_revision': True}, {'title_revision': None}]:
+            with self.assertRaises(ValueError):
+                self.store.update_chat(chat['id'], title='无效', **fields)
+        self.assertEqual(self.store.chat_header(chat['id']), chat)
+        pin = self.store.update_chat(chat['id'], title='固定', title_locked=True, title_revision=chat['title_revision'])
+        for fields in [{}, {'title_locked': False, 'title_revision': chat['title_revision']}]:
+            with self.assertRaisesRegex(ValueError, '已改变'):
+                self.store.update_chat(chat['id'], title='旧窗口', archived=True, **fields)
+        self.assertEqual(self.store.chat_header(chat['id']), pin)
+        self.assertIs(self.store.continue_chat(chat['id'])['title_locked'], False)
+        self.store.update_chat(chat['id'], title='取消固定', title_locked=False, title_revision=pin['title_revision'])
+        self.assertEqual(self.send(chat, '第一条重要消息')['title'], '第一条重要消息')
+
+    def test_migrate_existing_chat_keeps_title_and_revision(self):
+        with self.store._connection() as db:
+            db.execute('ALTER TABLE chats DROP COLUMN title_locked')
+        readonly = Store(self.store.data_dir, read_only=True)
+        self.assertIs(readonly.chat_header(self.source['id'])['title_locked'], False)
+        upgraded = Store(self.store.data_dir).chat_header(self.source['id'])
+        self.assertEqual(upgraded, self.source)
+        self.assertIs(upgraded['title_locked'], False)
 
     def test_old_long_chats_are_not_renamed(self):
         chat = self.store.create_chat(self.project['id'], 'fixture', 'model', '旧会话标题')

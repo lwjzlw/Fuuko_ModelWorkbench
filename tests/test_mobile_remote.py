@@ -17,7 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
-from mobile_remote.gateway import Gateway, Handler, RemoteError, make_server
+from mobile_remote.gateway import Gateway, Handler, RemoteError, VERSION, make_server
 import mw
 import server
 import transport
@@ -91,6 +91,52 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
     def tearDown(self):
         self.stop_remote()
         self.temp.cleanup()
+
+    def test_mobile_chat_preview_revision_and_lazy_details(self):
+        blob = '原始内容' * 4000
+        tool = dict(name='test', agent_id='nested', call_id='xyz', status='complete',
+                    arguments={'command':blob}, result={'text':blob, 'ok':False})
+        chat = {'id':'abc','native_state':'private','messages':[{'tools':[tool]}]}
+        self.client.get = Mock(return_value={'chat':chat,'active_run_id':'a'})
+        path = '/api/chat?id=abc'
+        headers = {'X-MW-Tool-Preview':'1'}
+        regular = self.request(path=path)[2]['chat']
+        self.assertEqual(regular['messages'][0]['tools'][0],tool)
+        data = self.request(path=path,headers=headers)[2]['chat']
+        self.assertNotIn('native_state',data)
+        item = data['messages'][0]['tools'][0]
+        self.assertEqual(item['agent_id'],'nested')
+        self.assertFalse(item['result']['ok'])
+        self.assertLess(len(json.dumps(item)),1300)
+        url = '/api/tool?ref=' + item['remote_detail']
+        self.assertEqual(self.request(path=url,auth=False)[0],401)
+        self.assertEqual(self.request(path=url)[2],{'tool':tool})
+        self.assertEqual(self.request(path='/api/tool?ref=../x')[0],400)
+        self.assertEqual(self.request(path=url+'&id=abc')[0],404)
+        headers['X-MW-Chat-Revision'] = data['remote_revision']
+        self.client.get.return_value['active_run_id'] = 'new'
+        self.assertEqual(self.request(path=path,headers=headers)[2],dict(unchanged=True,active_run_id='new'))
+        chat['messages'][0]['tools'][0] = dict(tool, result='edited')
+        self.assertEqual(self.request(path=url)[0],410)
+        self.assertIn('chat',self.request(path=path,headers=headers)[2])
+
+    def test_mobile_run_preview_preserves_question_and_cursor(self):
+        args = {'command':'x'*3000}
+        first = dict(type='tool',call_id='a',name='first',arguments=args,status='running')
+        waiting = dict(first,call_id='b',status='waiting',arguments={'question':'q'*1500})
+        final = dict(first,status='complete',arguments={},result='done')
+        self.client.events = [first,dict(first,result='partial'),waiting,{'type':'delta','text':'ok'},final]
+        url='/api/run?id=run&after=0'
+        self.assertEqual(len(self.request(path=url)[2]['events']),5)
+        preview=self.request(path=url,headers={'X-MW-Tool-Preview':'1'})[2]
+        self.assertEqual(preview['next'],5)
+        self.assertEqual(preview['events'][:2],self.client.events[2:4])
+        self.assertEqual(len(preview['events']),3)
+        ref=preview['events'][2]['remote_detail']
+        self.client.events.append(dict(first,result='later'))
+        self.assertEqual(self.request(path='/api/tool?ref='+ref)[2]['tool'],dict(final,arguments=args))
+        self.assertNotIn('remote_detail',first)
+        self.assertEqual(self.request(path='/api/tool?ref='+ref.replace('.0.4.','.0.3.'))[0],410)
 
     def test_cancelled_poll_can_disconnect_during_headers_or_body(self):
         for failed in ('end_headers', 'write'):
@@ -180,6 +226,7 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
 
     def test_bootstrap_projects_and_models_do_not_export_config(self):
         original = {'version': 'fixture', 'data_path': 'private-data', 'default_provider': 'p',
+                    'run_preferences': {'parallel_limit':4,'exclude_auto_sources':['p','private-provider']},
                     'default_model': 'm', 'default_mode': 'full',
                     'providers': [{'id': 'p', 'name': 'P', 'kind': 'api', 'configured': True,
                                    'base_url': 'secret-url', 'auth': {'token': 'secret-auth'},
@@ -188,9 +235,12 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
                     'projects': [{'id': 'project', 'name': 'Project', 'path': 'private-project'}]}
         result = Gateway.filtered('/api/bootstrap', original)
         encoded = json.dumps(result)
+        self.assertEqual((result['version'], result['remote_version']), ('fixture',VERSION))
         self.assertNotIn('secret', encoded)
         self.assertNotIn('private', encoded)
         self.assertTrue(result['providers'][0]['supports_input'])
+        self.assertTrue(result['providers'][0]['exclude_auto'])
+        self.assertNotIn('run_preferences',result)
         self.assertEqual(result['projects'], [{'id': 'project', 'name': 'Project'}])
         self.assertEqual(Gateway.filtered('/api/models', {'models': [{'id': 'm', 'auth': 'private'}]}), {'models': [{'id': 'm'}]})
 
@@ -219,6 +269,90 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/send', {'mode': 'full', 'team_config': choices[0]})[0], 400)
         self.assertEqual(self.request('POST', '/api/team/presets', {'action': 'save'})[0], 404)
 
+    def test_director_filters_reads_writes_and_replayed_receipts(self):
+        self.client.ping = {'version':'0.6.74'}
+        endpoint = '/api/team/director'
+        member = dict(route_id='fixture::example', effort='high', enabled=True)
+        settings = dict(mode='coordinate', budget='quality', note='Review', members=[member],
+                        template='general', subagents='auto')
+        private = dict(settings, api_key='PRIVATE', members=[dict(member, headers='PRIVATE')])
+        payload = dict(name='总监', guide='说明', description='说明', revision=5, scope='chat',
+                       templates=[dict(id='general', name='通用', guide='任务', raw='PRIVATE')],
+                       agent_policy=dict(prefer_external=False, reason='按需', options='PRIVATE'),
+                       routes=[dict(route_id=member['route_id'], provider='fixture', model='example', label='示例',
+                                    efforts=['high', {'PRIVATE':True}], available=True, base_url='PRIVATE')],
+                       tools=['mw models', {'raw':'PRIVATE'}], global_settings=private, settings=private,
+                       defaults=private, vendor_config='PRIVATE')
+        query = dict(chat_id='chat', provider='fixture', model='example')
+        with patch.object(self.client, 'get', return_value=payload) as get:
+            status, _, result = self.request(path=endpoint+'?'+urlencode(query))
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result['settings'], settings)
+            self.assertEqual(result['agent_policy'], {'prefer_external':False, 'reason':'按需'})
+            self.assertEqual(result['routes'][0]['efforts'], ['high'])
+            self.assertNotIn('PRIVATE', json.dumps(result))
+            get.assert_called_once_with(endpoint, query)
+        body = dict(query, scope='chat', revision=4, settings=settings)
+        headers = {'X-Request-ID':uuid.uuid4().hex}
+        with patch.object(self.client, 'post', return_value=payload) as post:
+            for _ in range(2):
+                status, _, receipt = self.request('POST', endpoint, body, headers=headers)
+                self.assertEqual((status, receipt), (200, result))
+            self.assertEqual(self.request('POST', endpoint, dict(body, revision=5), headers=headers)[0], 409)
+            post.assert_called_once_with(endpoint, body)
+        with self.gateway.database() as db:
+            self.assertNotIn('PRIVATE', db.execute('SELECT response FROM requests').fetchone()[0])
+
+    def test_director_rejects_extra_nested_fields_and_invalid_combinations_locally(self):
+        self.client.ping = {'version':'0.6.74'}
+        director, send, update = '/api/team/director', '/api/send', '/api/chat/update'
+        self.assertEqual(self.request(path=director, auth=False)[0],401)
+        self.assertEqual(self.request(path=director+'?secret=1')[0],404)
+        for query in ('?chat_id=codex:owned','?provider=alone'):
+            self.assertEqual(self.request(path=director+query)[0],400)
+        member = dict(route_id='fixture::m', effort='high', enabled=True)
+        config = dict(mode='coordinate', budget='quality', note='', members=[member],
+                      template='general', subagents='auto')
+        save = dict(scope='chat', revision=0, settings=config, chat_id='c')
+        draft = dict(chat_id='c', team_assist=True, team_assist_settings=config)
+        for fields in (dict(headers={}), dict(budget='unknown'), dict(note='x'*501), dict(members='x'),
+                       dict(members=[member, member]), dict(members=[dict(member, enabled=1)]),
+                       dict(members=[dict(member, api_key='secret')]), dict(subagents={}), dict(template=[])):
+            bad = dict(config, **fields)
+            self.assertEqual(self.request('POST', director, dict(save, settings=bad))[0],400)
+            self.assertEqual(self.request('POST', send, dict(draft, team_assist_settings=bad))[0],400)
+        for path, body in (
+            (director,dict(save,revision=True)), (director,dict(save,revision=-1)),
+            (director,dict(save,chat_id='')), (director,dict(save,chat_id='codex:owned')),
+            (send,dict(draft,team_assist=False)), (send,dict(draft,mode='team')),
+            (send,dict(draft,mode='read')), (send,dict(draft,chat_id='codex:owned')),
+            (send,{'chat_id':'c','team_assist_settings':config}),
+            (update,{'id':'c','team_assist':'false'}), (update,{'id':'c','team_assist':True,'title':'combined'}),
+            (update,{'id':'codex:owned','team_assist':True}),
+            ('/api/codex/queue',{'chat_id':'codex:owned','text':'x','team_assist':True}),
+        ):
+            self.assertEqual(self.request('POST', path, body)[0],400,(path,body))
+        self.assertEqual((self.client.calls,self.client.reads),([],[]))
+
+    def test_director_guard_does_not_consume_request_on_old_backend_or_busy_chat(self):
+        body = dict(id='chat',team_assist=True)
+        headers = {'X-Request-ID':uuid.uuid4().hex}
+        def post():
+            return self.request('POST','/api/chat/update',body,headers=headers)
+        self.assertEqual(self.request(path='/api/team/director')[0],409)
+        self.assertEqual(post()[2]['code'],'backend_update_required')
+        self.client.ping = {'version':'0.6.74'}
+        with patch.object(self.client,'get',return_value={'active_run_id':'running'}):
+            self.assertEqual(post()[2]['code'],'chat_running')
+        with self.gateway.database() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0],0)
+        response = {'chat':dict(body, team_selection=None, messages=['PRIVATE'], native_state='PRIVATE')}
+        with patch.object(self.client,'post',return_value=response) as upstream:
+            for _ in range(2):
+                status,_,saved=post()
+                self.assertEqual((status,saved),(200,{'chat':dict(body,team_selection=None)}))
+            upstream.assert_called_once()
+
     def test_bootstrap_keeps_auxiliary_owner_and_followup_delivery(self):
         original = {'providers': [{'id': 'k', 'kind': 'cli', 'name': 'K', 'supports_send_now': True, 'send_now_mode': 'interrupt',
                                    'default_send_now': False, 'supports_steer': False, 'supports_images': True,
@@ -244,13 +378,17 @@ class GatewayBoundaryTests(HttpHelper, unittest.TestCase):
                    'parent_call_id': 'spawn', 'arguments': {'source': 'kimi', 'tool': 'ReadFile',
                    'input': {'path': 'fixture.txt'}, 'locations': [{'path': 'fixture.txt'}]},
                    'result': {'ok': False, 'error': 'missing', 'output': {'message': 'fixture detail'}}}
-        process = [{'type': 'draft', 'text': 'progress before final'}]
+        origin = dict(agent_id='child',agent_label='review',parent_call_id='spawn')
+        process = [{'seq':1, 'kind':'thought', 'text':'summary', **origin},
+                   {'seq':2, 'text':'progress before final', **origin}]
         chat = {'id': 'c', 'messages': [{'role': 'assistant', 'tools': [old, current], 'process': process}]}
         with patch.object(self.client, 'get', return_value={'chat': {**chat, 'native_state': 'private',
                           'native_turns': ['private']}, 'active_run_id': 'r'}):
             status, _, result = self.request(path='/api/chat?id=c')
             self.assertEqual((status, result), (200, {'chat': chat, 'active_run_id': 'r'}))
-        events = [{'type': 'tool', **current}, *process, {'type': 'input_ack', 'ids': ['n1']}]
+        events = [{'type': 'tool', **current},
+                  *[dict(type='text',text=row['text'],segment={**row,'final':False},**origin) for row in process],
+                  {'type':'input_ack', 'ids':['n1']}]
         self.client.events = events
         status, _, result = self.request(path='/api/run?id=r&after=2')
         self.assertEqual((status, result['events']), (200, events))
@@ -446,6 +584,59 @@ class GatewayEndToEndTests(HttpHelper, unittest.TestCase):
         self.assertEqual(edited['chat']['model'], 'custom-exact')
         self.assertEqual(self.get('/api/chat?id=' + chat['id'])['chat']['model'], 'custom-exact')
         self.assertEqual(self.get('/api/model-frequencies'), {'entries': self.app.store.model_frequencies()})
+
+    def test_phone_director_chat_override_draft_and_managed_switch_through_both_servers(self):
+        chat = self.new_chat()
+        director = '/api/team/director'
+        choice = dict(provider='fixture',model='fixture-model')
+        context = dict(choice,chat_id=chat['id'])
+        api = director+'?'+urlencode(context)
+        with patch('providers.providers',return_value=transport.providers()):
+            original = self.get(api)
+            self.assertEqual(original['scope'],'global')
+            self.assertEqual(len(original['templates']),4)
+            members = [dict(route_id='fixture::fixture-model',effort='',enabled=True)]
+            config = dict(original['settings'],template='research',subagents='allow',members=members,note='Verify')
+            save = dict(context,scope='chat',revision=original['revision'],settings=config)
+            saved = self.post(director,save)
+            self.assertEqual(saved['settings'],config)
+            self.assertEqual(self.request('POST',director,save)[0],400)
+            self.assertEqual(self.get(api),saved)
+            self.assertFalse(self.get('/api/chat?id='+chat['id'])['chat']['team_assist'])
+            enabled = self.post('/api/chat/update',dict(id=chat['id'],team_assist=True))['chat']
+            self.assertEqual(enabled,dict(id=chat['id'],team_selection=None,team_assist=True))
+            sent = self.post('/api/send',dict(context,text='hello',team_assist=True))
+            self.assertEqual(self.wait_run(sent['run_id'])['status'],'complete')
+            self.assertIsNone(self.app.teams.get_for_chat(chat['id']))
+            self.assertTrue(self.get('/api/chat?id='+chat['id'])['chat']['team_assist'])
+            self.post('/api/team/selection',dict(chat_id=chat['id'],selection={'mode':'auto'}))
+            self.assertFalse(self.get('/api/chat?id='+chat['id'])['chat']['team_assist'])
+            reset = self.post(director,dict(save,revision=saved['revision'],settings=None))
+            self.assertEqual((reset['scope'],reset['settings']),('global',original['settings']))
+
+            new = self.new_chat()
+            body = dict(choice,chat_id=new['id'],team_assist=True,team_assist_settings=config,text='draft',mode='full')
+            identity = uuid.uuid4().hex
+            run = self.post('/api/send',body,identity)
+            self.assertEqual(self.post('/api/send',body,identity),run)
+            self.assertEqual(self.wait_run(run['run_id'])['status'],'complete')
+            self.assertEqual(self.get(director+'?chat_id='+new['id'])['settings'],config)
+            self.assertTrue(self.app.team_choice(new['id'])['team_assist'])
+
+            # A global edit from a chat with an override keeps that override intact.
+            standalone = director+'?chat_id='+new['id']
+            global_config = dict(config, template='creative', budget='save', subagents='external')
+            update = dict(chat_id=new['id'], scope='global', settings=global_config,
+                          revision=self.get(standalone)['revision'])
+            try:
+                saved = self.post(director,update)
+                self.assertEqual((saved['scope'],saved['settings']),('chat',config))
+                self.assertEqual(saved['global_settings'],global_config)
+                self.assertEqual(self.get(api)['settings'],global_config)
+                self.assertEqual(self.get(director)['settings'],global_config)
+            finally:
+                self.post(director,dict(scope='global',settings=None,revision=self.get(director)['revision']))
+            self.assertEqual(self.get(api)['settings'],original['settings'])
 
     def test_phone_reuses_desktop_chat_configuration_without_editing_it(self):
         chat = self.new_chat()

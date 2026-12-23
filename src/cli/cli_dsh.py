@@ -234,11 +234,20 @@ class Mapper:
 
     def feed(self, event):
         kind = event.get('type')
+        agent = event.get('agentId')
+        if agent and kind not in ('tool_call', 'tool_result'):
+            # Keep typed public messages out of the parent's draft, final and usage.
+            # As before, the bridge's private child thinking is not displayed.
+            if (kind in ('text', 'final') and isinstance(agent, str)
+                    and isinstance(event.get('text'), str) and event['text'].strip()):
+                text = '子代理 ' + cli_agy.redact(agent, 150) + '\n\n' + cli_agy._redact_lines(event['text'], 16000)
+                self.emit('text', text=text, segment={'final': False}, agent_id=agent)
+            return
         if kind == 'session':
             self.session_id = event.get('sessionId')
         elif kind == 'thinking':
             # The reasoning DSH shows its own user: a display-only thought, never reply text.
-            if isinstance(event.get('text'), str) and event['text'].strip() and not event.get('agentId'):
+            if isinstance(event.get('text'), str) and event['text'].strip():
                 self.thought.emit_segment(event['text'], round(max(0.0, self.thought.clock() - self.quiet_since) * 1000))
                 self._visible()
         elif kind == 'text':
@@ -255,6 +264,8 @@ class Mapper:
         elif kind == 'tool_result':
             identity = event.get('callId', 'dsh-tool')
             call = self.calls.get(identity, {'name': 'dsh_tool', 'arguments': {'source': 'dsh'}})
+            if agent and not call.get('agent_id'):
+                call = {**call, 'agent_id': agent}
             # The native subagent tool renders its typed activation ID as this exact receipt.
             content = event.get('result', '')
             if (call['name'] in ('subagent', 'subagent_fork') and event.get('status') == 'completed'
@@ -296,6 +307,19 @@ class Mapper:
                     self.emit('usage', raw=raw, protocol='chat_completions', step=self.steps)
         elif kind == 'final':
             self.final = event.get('text')
+
+
+def _headless_input(note):
+    # The pinned DSH bridge reads only item.text, including for file-only followups.
+    if note.get('kind') != 'note' or not note.get('blocks'):
+        return note
+    wire = dict(note)
+    blocks = wire.pop('blocks')
+    if any(block.get('type') != 'text' for block in blocks):
+        raise ValueError('DSH headless 补充仅支持文本附件，本次补充未发送。')
+    parts = [wire.get('text', ''), *(block['text'] for block in blocks)]
+    wire['text'] = '\n\n'.join(part for part in parts if part)
+    return wire
 
 
 def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
@@ -414,7 +438,7 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                     emit('input_ack', ids=[event['id']])
                 elif not event.get('_idle'):
                     mapper.feed(event)
-                    if interactive and event.get('type') == 'final':
+                    if interactive and event.get('type') == 'final' and not event.get('agentId'):
                         input_open = False
                         try:
                             process.process.stdin.close()
@@ -423,7 +447,7 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                 if input_open and mapper.session_id:
                     for note in inbox.take():
                         try:
-                            process.send(note)
+                            process.send(_headless_input(note))
                         except BrokenPipeError:
                             # A finished turn may still have JSON records in stdout.
                             # The host restores inputs that DSH did not acknowledge.

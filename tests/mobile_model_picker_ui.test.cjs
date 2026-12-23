@@ -120,6 +120,11 @@ let failSelection = false;
     assert.equal(await page.locator('#pendingPanel').isHidden(),true);
     // A cold native CLI can list one preview model while the user's chosen default is another.
     boot.default_provider = 'cli'; boot.default_model = 'native-two';
+    boot.providers[2].exclude_auto=true;
+    await page.reload();await page.locator('#chatMeta:enabled').waitFor();await page.locator('#back').click();
+    await page.locator('#newChat').click();
+    assert.doesNotMatch(await page.locator('#pickerToggle').textContent(),/native-two|preview/);
+    delete boot.providers[2].exclude_auto;
     await page.reload(); await page.locator('#chatMeta:enabled').waitFor(); await page.locator('#back').click();
     await page.locator('#newChat').click();
     assert.match(await page.locator('#pickerToggle').textContent(), /native-two/);

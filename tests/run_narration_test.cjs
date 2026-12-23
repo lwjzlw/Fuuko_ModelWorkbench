@@ -4,7 +4,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), '
 require('../static/cli-receipts.js');
 const {toolStatusText,runNotes} = globalThis.MWReceipts;
 const start=source.findIndex(l => l.startsWith('function interactionNote('));
-const end=source.findIndex(l => l.startsWith('// Public process text'));
+const end=source.findIndex(l => l.startsWith('function workBlocks('));
 assert(start>=0 && end>start);
 const stub = `
 function el(tag,cls,text){const n={tag,cls,text,children:[],attrs:{},append(...c){this.children.push(...c);},setAttribute(k,v){this.attrs[k]=v;},

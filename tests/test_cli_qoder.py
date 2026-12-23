@@ -173,6 +173,58 @@ class QoderAcpTests(unittest.TestCase):
                             if event['type'] == 'status'))
         self.assertEqual(cli_qoder.load_conversation(self.folder.name, 'chat-1'), 'fake-session-1')
 
+    def test_supplements_keep_file_and_image_blocks_before_ack(self):
+        from unittest.mock import Mock
+        inbox = Mock(enabled=True)
+        notes = [{'kind': 'note', 'id': 'one', 'text': 'see file',
+                  'blocks': [{'type': 'text', 'text': 'file data'}]},
+                 {'kind': 'note', 'id': 'two', 'text': '',
+                  'blocks': [{'type': 'image', 'mime': 'image/png', 'data': 'YWJj'}]}]
+        inbox.take.side_effect = lambda: [notes.pop(0)] if notes else []
+        events, prompts = [], []
+        real = cli_qoder._Acp.send
+
+        def send(client, body):
+            if body.get('method') == 'session/prompt':
+                prompts.append(body['params']['prompt'])
+            real(client, body)
+
+        request = {'workspace': self.folder.name, 'model': 'auto', 'data_dir': self.folder.name,
+                   'chat_id': 'notes', 'mode': 'read', 'cli_input': True,
+                   'messages': [{'role': 'user', 'content': 'start'}]}
+        with patch.object(cli_qoder._Acp, 'send', send):
+            code = cli_qoder.run(request, lambda kind, **v: events.append((kind, v)), self.item(), inbox)
+        self.assertEqual(code, 0, events)
+        self.assertIn('see file', ''.join(b.get('text', '') for b in prompts[1]))
+        self.assertEqual(prompts[1][-2:], [{'type': 'text', 'text': 'file data'},
+                                           {'type': 'image', 'mimeType': 'image/png', 'data': 'YWJj'}])
+        self.assertEqual([v['ids'] for kind, v in events if kind == 'input_ack'], [['one', 'two']])
+
+    def test_plain_supplements_stay_separated_and_unsupported_formats_are_rejected(self):
+        blocks = cli_qoder._followup_blocks([{'text': 'first'}, {'text': 'second', 'blocks': []}])
+        self.assertEqual(blocks, [{'type': 'text', 'text': '[执行中收到的用户补充]\nfirst\n\nsecond'}])
+        with self.assertRaises(cli_qoder.QoderError):
+            cli_qoder._followup_blocks([{'blocks': [{'type': 'audio'}]}])
+
+    def test_connection_probe_preserves_missing_executable_diagnostic(self):
+        import model_probe
+        with patch('providers.configure'), patch('providers.get_provider', return_value=self.item()), \
+                patch.object(cli_qoder, 'find_qoder', return_value=None):
+            result = model_probe.probe({'provider': 'qoder_cli', 'model': 'auto', 'data_dir': self.folder.name})
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error_type'], 'QoderProbe')
+        self.assertIn('未找到 Qoder CLI', result['error'])
+
+    def test_plan_command_does_not_save_unsupported_mode(self):
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        import cli_registry
+        app = SimpleNamespace(data_dir=self.folder.name, lock=nullcontext())
+        with patch('providers.get_provider', return_value=self.item()), patch.object(cli_qoder, 'save_options') as save:
+            result = cli_registry.execute_host(app, {'provider': 'qoder_cli', 'command': '/plan'})
+        save.assert_not_called()
+        self.assertIn('没有可映射', result['text'])
+
     def test_mode_is_read_only_outside_full(self):
         self.assertEqual(cli_qoder.mode_for('read', {}), 'dontAsk')
         self.assertEqual(cli_qoder.mode_for('chat', {}), 'dontAsk')

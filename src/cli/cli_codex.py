@@ -20,6 +20,7 @@ import cli_claude
 import cli_links
 import cli_rules
 import cli_adapter_common as common
+import codex_history
 from cli_gateway import Gateway
 
 PROTOCOL = 'cli_codex'
@@ -28,7 +29,13 @@ SUPPORTS_INPUT = True
 SUPPORTS_IMAGES = True
 SEND_NOW_MODE = 'steer'
 CODEX_COMMAND = None
+# Codex has no "unlimited" setting. It counts active children on demand and
+# adds one for the primary thread. Keep both values within signed 32-bit range.
+MW_CODEX_SUBAGENT_CAPACITY = 2**31 - 2
+_SUBAGENT_GUIDANCE = ('根据任务需要、可并行性与资源开销决定是否启用子代理及数量。'
+                      '并发容量只是技术上限，无需用满。')
 _MODELS_LOCK = threading.Lock()
+_MODELS_REFRESH = threading.Lock()
 _MODELS_CACHE = {'at': 0, 'models': []}
 _DESKTOP_LOCK = threading.Lock()
 _DESKTOP_CACHE = {'at': 0, 'command': None}
@@ -112,23 +119,45 @@ def default_options(): return cli_agy.validate_options({}, OPTION_SCHEMA, 'Codex
 def validate_options(values): return cli_agy.validate_options(values, OPTION_SCHEMA, 'Codex')
 def load_options(data_dir): return common.options(data_dir, 'codex', OPTION_SCHEMA)
 def save_options(data_dir, values): return common.options(data_dir, 'codex', OPTION_SCHEMA, values)
-def load_conversation(data_dir, chat_id): return common.session_record(data_dir, 'codex', chat_id).get('conversation_id')
+def load_conversation(data_dir, chat_id, *, item=None):
+    root = common.session_record(data_dir, 'codex', chat_id)
+    entry = codex_history.for_source(root, common.source_binding(item)) if item else root
+    return entry.get('conversation_id')
+
+
 def save_conversation(data_dir, chat_id, conversation_id, model='', binding=''): return common.save_session(data_dir, 'codex', chat_id, conversation_id, model, binding)
-def forget_conversation(data_dir, chat_id): return common.forget_session(data_dir, 'codex', chat_id)
+def forget_conversation(data_dir, chat_id):
+    # An explicit reset is different from entering an existing chat for the first time.
+    path = common.session_path(data_dir, 'codex', chat_id)
+    if path:
+        common.atomic_json(path, {'reset': True})
+
+
 def external_conversations(data_dir, limit=100, include_bound=False): return []
 def cached_models():
     with _MODELS_LOCK:
         return [dict(row) for row in _MODELS_CACHE['models']]
 
 
-def models_cached(): return bool(cached_models())
+def _models_fresh():
+    return bool(_MODELS_CACHE['at'] and
+                time.monotonic() - _MODELS_CACHE['at'] < _MODELS_CACHE.get('ttl', 1800))
+
+
+def models_cached():
+    # Expiry makes the picker reload on demand. Keep stale rows for offline use.
+    with _MODELS_LOCK:
+        return bool(_MODELS_CACHE['models'] and _models_fresh())
 
 
 def list_models(refresh=False, timeout=30):
     """Ask the installed app-server for its catalog; never starts an inference turn."""
-    with _MODELS_LOCK:
-        if not refresh and _MODELS_CACHE['at'] and time.monotonic() - _MODELS_CACHE['at'] < _MODELS_CACHE.get('ttl', 1800):
-            return [dict(row) for row in _MODELS_CACHE['models']]
+    # Do not stall unrelated picker requests while app-server starts.
+    with _MODELS_REFRESH:
+        with _MODELS_LOCK:
+            # A failed first probe is briefly cached, but the refresh button may retry.
+            if not refresh and _models_fresh():
+                return [dict(row) for row in _MODELS_CACHE['models']]
         base, process, rows = find_codex(), None, []
         try:
             if not base:
@@ -168,14 +197,15 @@ def list_models(refresh=False, timeout=30):
         finally:
             if process:
                 process.close()
-        if not rows:
-            _MODELS_CACHE.update(at=time.monotonic(), ttl=60)
-            if refresh:
-                raise ValueError('Codex model/list 未返回完整有效目录，请检查本机 CLI 登录。')
-            rows = _MODELS_CACHE['models']
-        else:
-            _MODELS_CACHE.update(at=time.monotonic(), ttl=1800, models=rows)
-        return [dict(row) for row in rows]
+        with _MODELS_LOCK:
+            if not rows:
+                _MODELS_CACHE.update(at=time.monotonic(), ttl=60)
+                if refresh:
+                    raise ValueError('Codex model/list 未返回完整有效目录，请检查本机 CLI 登录。')
+                rows = _MODELS_CACHE['models']
+            else:
+                _MODELS_CACHE.update(at=time.monotonic(), ttl=1800, models=rows)
+            return [dict(row) for row in rows]
 
 
 def describe(data_dir, chat_id=''):
@@ -244,11 +274,17 @@ def gateway_context_window(item, model):
     return providers.context_window_for(item, model) if isinstance(model, str) and model else 0
 
 
+def _developer_instructions(model, workspace, mode, rules):
+    existing = cli_rules.compose(LABEL, model, workspace, mode, rules)
+    return '\n\n'.join(filter(None, (existing, _SUBAGENT_GUIDANCE)))
+
+
 def build_command(base, item, options, mode, gateway=None, *, interactive=False, model=''):
     command = list(base)
     if not interactive:
         command += ['app-server', '--listen', 'stdio://']
     config = {'analytics.enabled': False, 'web_search': options['web_search'],
+              'agents.max_concurrent_threads_per_session': MW_CODEX_SUBAGENT_CAPACITY,
               'approval_policy': options['approval'] if mode == 'full' else 'never',
               'sandbox_mode': options['sandbox'] if mode == 'full' else 'read-only',
               'sandbox_workspace_write.network_access': options['network_access'] if mode == 'full' else False,
@@ -317,6 +353,71 @@ class RPCError(RuntimeError):
         self.code = error.get('code')
         self.detail = cli_agy.redact(error.get('message', ''), 300)
         super().__init__('Codex 控制请求失败：' + method + '；' + self.detail)
+
+
+class WriterBusy(RuntimeError):
+    """An occupied thread could not be continued without risking duplicate work."""
+
+
+def _resume_or_branch(rpc, params, *, allow_branch, previous_model=None):
+    """Only recover MW's own idle threads, before any turn has been submitted.
+
+    A second app-server sees notLoaded even when the other writer is working.
+    Require a completed tip, pin the fork to that turn and recheck both sides.
+    Never unlock, interrupt, or retry a submission with an unknown outcome.
+    """
+    original = params['threadId']
+    try:
+        result = rpc.call('thread/resume', params)
+        if result.get('thread', {}).get('id') != original:
+            raise RuntimeError('Codex 续接返回的会话标识与原绑定不一致，本次未发送。')
+        return result
+    except RPCError as exc:
+        if exc.code != -32600 or exc.detail != f'thread {original} already has an active writer':
+            raise
+
+    def check_thread(row, identity, expected_model):
+        if (not isinstance(identity, str) or not common.IDENTITY.fullmatch(identity)
+                or row.get('id') != identity or row.get('originator') != 'model_workbench'
+                or row.get('source') != 'vscode' or row.get('threadSource') not in (None, 'user')
+                or row.get('modelProvider') != params.get('modelProvider', 'openai')
+                or row.get('model') != expected_model
+                or any(row.get(k) for k in ('parentThreadId', 'attachedToThreadId', 'agentRole', 'archived', 'ephemeral'))
+                or (row.get('status') or {}).get('type') not in ('notLoaded', 'idle')
+                or not Path(row['cwd']).is_absolute() or not Path(row['cwd']).samefile(params['cwd'])):
+            raise WriterBusy('无法核实原会话的来源、工作目录或状态。')
+
+    def completed_tip(identity):
+        queued = rpc.call('thread/queue/list', {'threadId': identity, 'limit': 1})
+        if queued.get('data') != [] or queued.get('nextCursor'):
+            raise WriterBusy('原会话还有排队消息或队列状态未知。')
+        rows = rpc.call('thread/turns/list', {'threadId': identity, 'limit': 1,
+                                            'sortDirection': 'desc', 'itemsView': 'notLoaded'})['data']
+        if (len(rows) != 1 or rows[0].get('status') != 'completed'
+                or not rows[0].get('completedAt') or not rows[0].get('id')):
+            raise WriterBusy('最近一轮仍在执行、中断或尚未确认完成。')
+        return rows[0]['id']
+
+    if not allow_branch:
+        raise WriterBusy('当前命令需要原会话。')
+    try:
+        header = rpc.call('thread/read', {'threadId': original, 'includeTurns': False})['thread']
+        check_thread(header, original, previous_model or params['model'])
+        tip = completed_tip(original)
+        result = rpc.call('thread/fork', {**params, 'lastTurnId': tip, 'excludeTurns': True,
+                                          'deferGoalContinuation': True})
+        branch = result['thread']
+        new_id = branch['id']
+        if new_id == original or branch.get('forkedFromId') != original:
+            raise WriterBusy('未能确认分支来自原会话。')
+        check_thread(branch, new_id, params['model'])
+        if completed_tip(new_id) != tip or completed_tip(original) != tip:
+            raise WriterBusy('接续时原会话有新进展，或分支历史不一致。')
+        return result
+    except WriterBusy:
+        raise
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError, LookupError) as exc:
+        raise WriterBusy('当前 Codex 无法核实或保留完整的会话上下文。') from exc
 
 
 class RPC:
@@ -425,6 +526,16 @@ class Turn:
 
     def call_id(self, thread, identity):
         return thread + '/' + identity if thread in self.children else identity
+
+    def child_target(self, child):
+        """The subject of a spawn/activity receipt is distinct from its caller."""
+        if not isinstance(child, str) or child not in self.children:
+            return {}
+        target = {'target_agent_id': child}
+        label = self.children[child].get('agent_label')
+        if label:
+            target['target_agent_label'] = label
+        return target
 
     def approval(self, method, params):
         thread = params.get('threadId')
@@ -538,10 +649,16 @@ class Turn:
             item = params.get('item') or {}
             kind, identity = item.get('type'), item.get('id', 'codex-item')
             identity = self.call_id(thread, identity)
-            if kind == 'collabAgentToolCall' and item.get('tool') == 'spawnAgent':
-                for child in item.get('receiverThreadIds') or []:
-                    self.bind_child(child, thread, identity)
-            if kind == 'reasoning' and not origin:
+            if kind == 'reasoning' and origin:
+                # Only the CLI's published summary, never raw content, private deltas
+                # or an estimated duration from the parent's clock.
+                if method == 'item/completed' and isinstance(item.get('summary'), list):
+                    summary = '\n\n'.join(part for part in item['summary'] if isinstance(part, str))
+                    if summary.strip():
+                        self.emit('text', text=cli_claude._clip(summary, common.THOUGHT_LIMIT),
+                                  segment={'final': False, 'kind': 'thought'}, **origin)
+                return
+            if kind == 'reasoning':
                 if method == 'item/started':
                     self.thought.start()
                 else:
@@ -559,7 +676,8 @@ class Turn:
                 if method == 'item/completed':
                     self.emit('tool', name='codex_subAgentActivity', status='complete', call_id=identity,
                               arguments={'activity':item.get('kind'),'agent':item.get('agentPath')},
-                              result={'activity':item.get('kind')}, **origin)
+                              result={'activity':item.get('kind')}, **origin,
+                              **self.child_target(item.get('agentThreadId')))
             elif method == 'item/completed' and kind == 'agentMessage':
                 if origin:
                     if item.get('text'):
@@ -582,6 +700,14 @@ class Turn:
                 if identity in self.completed_tools and method == 'item/started':
                     return
                 item = {**self.tool_items.get(identity, {}), **item}
+                target = {}
+                if kind == 'collabAgentToolCall' and item.get('tool') == 'spawnAgent':
+                    receivers = item.get('receiverThreadIds')
+                    if isinstance(receivers, list):
+                        for child in receivers:
+                            self.bind_child(child, thread, identity)
+                        if len(receivers) == 1:
+                            target = self.child_target(receivers[0])
                 if method == 'item/completed':
                     self.completed_tools.add(identity)
                     self.tool_items.pop(identity, None)
@@ -618,7 +744,7 @@ class Turn:
                         event['result'] = {k: v for k, v in item.items() if k != 'result'}
                         if not origin and item['savedPath'] not in self.image_paths:
                             self.image_paths.append(item['savedPath'])
-                self.emit('tool', **event, **origin)
+                self.emit('tool', **event, **origin, **target)
         elif method == 'thread/tokenUsage/updated':
             usage = (params.get('tokenUsage') or {}).get('last') or {}
             self.usage = {'input_tokens': usage.get('inputTokens', 0), 'output_tokens': usage.get('outputTokens', 0),
@@ -736,10 +862,19 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     if command and command.get('name') not in ('compact', 'review', 'skill'):
         emit('error', code='cli_codex_command', stage='input', text='此命令不能通过 Codex 运行接口执行。')
         return 1
-    record = common.session_record(request['data_dir'], 'codex', request.get('chat_id', ''))
+    chat = request.get('chat_id', '')
+    path = common.session_path(request['data_dir'], 'codex', chat)
+    root = common.session_record(request['data_dir'], 'codex', chat)
     binding = common.source_binding(item)
-    matches_model = not record.get('model') or record['model'] == model
-    session = record.get('conversation_id') if options['resume'] and record.get('binding') == binding and matches_model else None
+    record = codex_history.for_source(root, binding) if options['resume'] else {}
+    session = record.get('conversation_id')
+    reset = not options['resume'] or (path and path.exists() and not root)
+    if reset:
+        root = {}
+    start = request.get('source_message_id', '') if reset else root.get('start', '')
+    normal = (path and request.get('source_message_id') and request.get('assistant_message_id')
+              and not request.get('delegation_depth') and not request.get('team_continuation')
+              and not command)
     if command.get('name') == 'compact' and not session:
         emit('error', code='cli_codex_session', stage='input', text='当前聊天尚无 Codex 会话可整理。')
         return 1
@@ -749,6 +884,7 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
     state.command = command.get('name', '')
     process = None
     try:
+        history = codex_history.catch_up(request, record, start) if normal and not reset else ''
         manager = nullcontext(None) if native_auth else Gateway(item['base_url'], common.source_key(item),
             auth=item.get('auth'), headers=item.get('headers'), user_agent=item.get('user_agent'),
             service_tier=common.service_tier_resolver(item))
@@ -775,21 +911,30 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
             params = {'model': model, 'cwd': request['workspace'],
                       'approvalPolicy': options['approval'] if mode == 'full' else 'never',
                       'sandbox': options['sandbox'] if mode == 'full' else 'read-only',
-                      'developerInstructions': cli_rules.compose(LABEL, model, request['workspace'], mode, rules)}
+                      'developerInstructions': _developer_instructions(model, request['workspace'], mode, rules)}
             if gateway:
                 params['modelProvider'] = 'mw_gateway'
             if not session and not request.get('chat_id'):
                 params['ephemeral'] = True
             if session:
                 params['threadId'] = session
-                result = rpc.call('thread/resume', params)
+                result = _resume_or_branch(rpc, params, allow_branch=not command and bool(record.get('model')),
+                                           previous_model=record.get('model'))
             else:
                 result = rpc.call('thread/start', params)
+            branched = bool(session and result.get('thread', {}).get('id') != session)
             session = result.get('thread', {}).get('id')
             if not session:
                 raise RuntimeError('Codex 未返回会话标识。')
             state.thread_id = session
-            save_conversation(request['data_dir'], request.get('chat_id', ''), session, model, binding)
+            if branched and common.session_record(request['data_dir'], 'codex', chat) != root:
+                raise WriterBusy('聊天绑定在接续期间已改变。')
+            saved = codex_history.save(path, root, binding, session, model, start=start,
+                                       through=record.get('through', ''))
+            if branched:
+                if not saved:
+                    raise WriterBusy('无法保存接续分支。')
+                emit('status', text='原 Codex 会话由其他窗口占用。已从最近完成的一轮分支续接，后续消息只进入新分支。')
             emit('status', text='已交给 Codex；使用其原生工具、上下文和审批，来源密钥保留在本机网关。' if gateway
                  else '已交给 Codex；使用 CLI 自己的登录、工具、上下文和审批。')
             if state.command == 'compact':
@@ -801,6 +946,9 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                 state.turn_id = result.get('turn', {}).get('id') or state.turn_id
             else:
                 inputs = skill_input or user_input(request)
+                if history:
+                    inputs.insert(0, {'type': 'text', 'text': history})
+                    emit('status', text='已补入同一聊天的历史文字，未复制旧附件、工具回执或登录设置。')
                 if linked:
                     inputs.insert(0, {'type': 'text', 'text': cli_links.note(linked, full=cli_links.needs_full(linked, session))})
                 if not inputs:
@@ -815,10 +963,21 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                 raise RuntimeError('Codex 未返回可见结果。')
             if usage:
                 emit('usage', raw=usage, protocol='responses', step=turns)
+            if normal and saved and common.session_record(request['data_dir'], 'codex', chat) == saved:
+                saved['through'] = request['assistant_message_id']
+                try:
+                    common.atomic_json(path, saved)
+                except OSError:
+                    # Never turn a completed response into a failed/retried user task.
+                    emit('status', text='本轮结果已收到，但未能记录接续位置。下次可能重复补入部分历史文字。')
             emit('result', text=text, usage=usage, returned_model=model, steps=turns)
             if linked:
                 cli_links.mark_sent(linked, session)
             return 0
+    except WriterBusy as error:
+        emit('error', code='cli_codex_writer_busy', stage='input',
+             text=f'其他 Codex 窗口正在占用原会话。{error}本次未发送。请等待原任务结束或释放会话后重试。')
+        return 1
     except Exception as error:
         emit('error', code='cli_codex_failed', stage='execution', text=cli_agy.redact(str(error), 600))
         return 1

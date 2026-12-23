@@ -25,8 +25,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "ask_user",
@@ -40,8 +40,8 @@
     ]
    ],
    "count": 7,
-   "chars": 3239,
-   "sha256": "d4cdd20c67ed1f6a"
+   "chars": 3229,
+   "sha256": "975a7b67e86c1f72"
   },
   "chat/chat_completions": {
    "tools": [
@@ -67,8 +67,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "ask_user",
@@ -82,8 +82,8 @@
     ]
    ],
    "count": 7,
-   "chars": 3463,
-   "sha256": "c0f256d5e48db22a"
+   "chars": 3453,
+   "sha256": "45d39762bb8ae9f3"
   },
   "chat/responses": {
    "tools": [
@@ -109,8 +109,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "ask_user",
@@ -124,8 +124,8 @@
     ]
    ],
    "count": 7,
-   "chars": 3365,
-   "sha256": "40ee691c594b7ddf"
+   "chars": 3355,
+   "sha256": "8cbddcf58729f3f2"
   },
   "chat+chat/anthropic": {
    "tools": [
@@ -176,8 +176,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "ask_user",
@@ -191,8 +191,8 @@
     ]
    ],
    "count": 12,
-   "chars": 9568,
-   "sha256": "df566c46e00b4f13"
+   "chars": 9558,
+   "sha256": "973cac69a1d62662"
   },
   "chat+chat/chat_completions": {
    "tools": [
@@ -243,8 +243,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "ask_user",
@@ -258,8 +258,8 @@
     ]
    ],
    "count": 12,
-   "chars": 9952,
-   "sha256": "4a7d376f1454ec6c"
+   "chars": 9942,
+   "sha256": "bdb0a6cfede5adfa"
   },
   "chat+chat/responses": {
    "tools": [
@@ -310,8 +310,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "ask_user",
@@ -325,8 +325,8 @@
     ]
    ],
    "count": 12,
-   "chars": 9784,
-   "sha256": "2df8f08c39a0f77c"
+   "chars": 9774,
+   "sha256": "7b9bdda91486fe51"
   },
   "read/anthropic": {
    "tools": [
@@ -367,8 +367,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "toolbox",
@@ -392,8 +392,8 @@
     ]
    ],
    "count": 12,
-   "chars": 5437,
-   "sha256": "90425c32f3a3e464"
+   "chars": 5427,
+   "sha256": "c043faa23cb321a9"
   },
   "read/chat_completions": {
    "tools": [
@@ -434,8 +434,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "toolbox",
@@ -459,8 +459,8 @@
     ]
    ],
    "count": 12,
-   "chars": 5821,
-   "sha256": "23c795da65339332"
+   "chars": 5811,
+   "sha256": "7f7f203058fcc5ef"
   },
   "read/responses": {
    "tools": [
@@ -501,8 +501,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "toolbox",
@@ -526,8 +526,8 @@
     ]
    ],
    "count": 12,
-   "chars": 5653,
-   "sha256": "317a3f933fe75442"
+   "chars": 5643,
+   "sha256": "a337ee095da384e5"
   },
   "read+chat/anthropic": {
    "tools": [
@@ -583,8 +583,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "toolbox",
@@ -608,8 +608,8 @@
     ]
    ],
    "count": 15,
-   "chars": 7563,
-   "sha256": "7981091e2e53f5a6"
+   "chars": 7553,
+   "sha256": "a8832b9d756b0a43"
   },
   "read+chat/chat_completions": {
    "tools": [
@@ -665,8 +665,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "toolbox",
@@ -690,8 +690,8 @@
     ]
    ],
    "count": 15,
-   "chars": 8043,
-   "sha256": "5c3a8d08ee6617af"
+   "chars": 8033,
+   "sha256": "02a904d2a7fd7cb4"
   },
   "read+chat/responses": {
    "tools": [
@@ -747,8 +747,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "toolbox",
@@ -772,8 +772,8 @@
     ]
    ],
    "count": 15,
-   "chars": 7833,
-   "sha256": "060a855989a021ae"
+   "chars": 7823,
+   "sha256": "685f0d0445fc0dd6"
   },
   "full/anthropic": {
    "tools": [
@@ -839,8 +839,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "toolbox",
@@ -864,8 +864,8 @@
     ]
    ],
    "count": 17,
-   "chars": 8726,
-   "sha256": "f8fe84cee9bad0a8"
+   "chars": 8716,
+   "sha256": "808adbbb498f3367"
   },
   "full/chat_completions": {
    "tools": [
@@ -931,8 +931,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "toolbox",
@@ -956,8 +956,8 @@
     ]
    ],
    "count": 17,
-   "chars": 9270,
-   "sha256": "f5164ebd35374281"
+   "chars": 9260,
+   "sha256": "2925b1edb40ec2cb"
   },
   "full/responses": {
    "tools": [
@@ -1023,8 +1023,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "toolbox",
@@ -1048,8 +1048,8 @@
     ]
    ],
    "count": 17,
-   "chars": 9032,
-   "sha256": "802b24d1653dc35a"
+   "chars": 9022,
+   "sha256": "70fbb3eacb2ed3ae"
   },
   "full+chat/anthropic": {
    "tools": [
@@ -1130,8 +1130,8 @@
     ],
     [
      "memory_note_write",
-     "4c0978e97c0c4784",
-     666
+     "723a0ec77239931f",
+     656
     ],
     [
      "toolbox",
@@ -1175,8 +1175,8 @@
     ]
    ],
    "count": 24,
-   "chars": 14181,
-   "sha256": "60e36c2e55453278"
+   "chars": 14171,
+   "sha256": "689bb951f020bf8c"
   },
   "full+chat/chat_completions": {
    "tools": [
@@ -1257,8 +1257,8 @@
     ],
     [
      "memory_note_write",
-     "660f127b91627457",
-     698
+     "e578147d662553ea",
+     688
     ],
     [
      "toolbox",
@@ -1302,8 +1302,8 @@
     ]
    ],
    "count": 24,
-   "chars": 14949,
-   "sha256": "972a20d84dfe8ab7"
+   "chars": 14939,
+   "sha256": "3c9cf84a4919d555"
   },
   "full+chat/responses": {
    "tools": [
@@ -1384,8 +1384,8 @@
     ],
     [
      "memory_note_write",
-     "bde78d7651f753b9",
-     684
+     "fd2829fb411b9bba",
+     674
     ],
     [
      "toolbox",
@@ -1429,12 +1429,12 @@
     ]
    ],
    "count": 24,
-   "chars": 14613,
-   "sha256": "2a25a68260da9398"
+   "chars": 14603,
+   "sha256": "6be2d94a044eecab"
   }
  },
  "plugin_specs": {
-  "project_team/project_team": "a33eab367f8dac04",
+  "project_team/project_team": "40fe042b8072e118",
   "composition/music_score_example": "d129423871ad20b8",
   "composition/music_score_review": "3a4394e7d4cff6c6",
   "composition/music_score_theory": "ff726616e3541265",
@@ -1479,7 +1479,7 @@
   "web_video/hyperframes_check": "e272dd6110f68abd",
   "web_video/hyperframes_snapshot": "80ffd704850061b4",
   "web_video/hyperframes_render": "a2278fb44153ef9f",
-  "session/session_organize": "f7727517c7f3d8a6",
+  "session/session_organize": "ff9dd8459a2ed4f2",
   "session/session_inventory": "026b5a96f59f0e7e",
   "session/session_handoff_status": "c3a4084311e5bb03",
   "session/session_classification_preview": "89d6308cccd96bd7",

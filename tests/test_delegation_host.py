@@ -146,6 +146,7 @@ class DelegationHostTests(unittest.TestCase):
         self.assertEqual(len(self.app.runs),1)
 
     def test_waiting_parent_yields_slot_so_child_runs_when_others_are_busy(self):
+        self.app.slots.exec_limit=3
         # Two other runs + this parent fill all 3 execution slots. The parent
         # waiting on delegate_task gives its slot to the child instead of failing.
         for number in range(2):
@@ -159,6 +160,7 @@ class DelegationHostTests(unittest.TestCase):
         self.assertEqual(self.app._executing_count(),2)
 
     def test_child_queues_until_a_slot_frees(self):
+        self.app.slots.exec_limit=3
         for number in range(3):
             identity='dummy-'+str(number)
             self.app.runs[identity]={'id':identity,'chat_id':'another-chat-'+str(number),'status':'running','process':None}
@@ -174,11 +176,12 @@ class DelegationHostTests(unittest.TestCase):
     def test_new_send_fails_fast_while_queue_is_nonempty(self):
         from run_slots import RunSlots
         slots=self.app.slots
+        slots.exec_limit=3
         slots._tickets.append(-1)
         try:
             with self.assertRaises(ValueError) as caught:
                 self.launch()
-            self.assertIn('最多同时运行',str(caught.exception))
+            self.assertIn('排队',str(caught.exception))
         finally:
             slots._tickets.remove(-1)
 

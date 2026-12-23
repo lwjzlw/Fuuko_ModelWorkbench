@@ -85,6 +85,19 @@ class AgyAcpTests(unittest.TestCase):
         self.assertTrue(any(c.get('method') == 'session/resume' for c in calls))
         self.assertFalse(any(c.get('params', {}).get('configId') == 'thought_level' for c in calls))
 
+    def test_cold_worker_uses_exact_acp_model_without_global_effort(self):
+        cli_agy.save_options(self.data, {'effort': 'high'})
+        with patch.object(cli_agy, 'cached_models', return_value=[]), \
+             patch.object(cli_agy, 'list_models', side_effect=AssertionError('ACP supplied its directory')):
+            for model in ('fixture-model', 'gemini-4-neon-medium'):
+                self.request.update(model=model, effort='')
+                self.assertEqual(self.run_case(), 0, self.events)
+        calls = self.calls()
+        self.assertEqual([c['params']['modelId'] for c in calls if c.get('method') == 'session/set_model'],
+                         ['fixture-model', 'gemini-4-neon-medium'])
+        self.assertFalse(any(c.get('params', {}).get('configId') == 'thought_level' for c in calls))
+        self.assertFalse(any(c.get('method') == 'session/resume' for c in calls))
+
     def test_send_now_reaches_active_prompt_and_acks_only_successful_reply(self):
         def callback(kind, values):
             if kind == 'delta' and values.get('text') == 'Working. ':

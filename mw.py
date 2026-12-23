@@ -78,7 +78,7 @@ class Client:
         self.ping = None
         self._bootstrap = None
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-        # A restart for a code update replaces the backend (new port and token) while runs continue
+        # A restart for a code update replaces the backend while runs continue
         # in the new one; requests wait for it instead of failing. 0 turns this off.
         self.reconnect_seconds = 90
         self.reconnects = 0
@@ -96,6 +96,9 @@ class Client:
     def _raw(self, session, method, path, body=None, timeout=30):
         url = 'http://127.0.0.1:' + str(session['port']) + path
         headers = {'X-Workbench-Token': session['token']}
+        if method == 'POST' and path in ('/api/chats', '/api/send'):
+            import auxiliary_chats
+            headers.update(auxiliary_chats.client_headers(path))
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -339,6 +342,7 @@ class RunWatcher:
         self.stream = stream
         self.all_events = all_events
         self.after = after
+        self.instance_id = None
         self.tool_state = {}
         self.waiting = None
         self.announced = set()
@@ -466,6 +470,8 @@ class RunWatcher:
 
     def _fresh(self, event):
         key = {k: v for k, v in event.items() if k != 'seq'}
+        if event.get('type') == 'input':
+            key.pop('consumed', None)  # restored ledger metadata; input_ack tracks delivery
         digest = hashlib.sha1(json.dumps(key, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()
         if self.replay_remaining is not None and self.replay_remaining[digest] > 0:
             self.replay_remaining[digest] -= 1
@@ -479,12 +485,17 @@ class RunWatcher:
     def _poll(self):
         before = self.client.reconnects
         data = self.client.get('/api/run', {'id': self.run_id, 'after': self.after})
-        if self.client.reconnects != before and self.after:
+        # A desktop handover can finish between polls on the same origin, without a
+        # network failure. The cursor still belongs to the old process's event list.
+        instance = data.get('instance_id')
+        replaced = instance and instance != self.instance_id and (self.instance_id or self.seen)
+        if (self.client.reconnects != before or replaced) and self.after:
             # Another backend now owns the run: its event list starts over.
             self.after = 0
             # Freeze the replay allowance here: newly received chunks must not add to it.
             self.replay_remaining = self.seen.copy()
             data = self.client.get('/api/run', {'id': self.run_id, 'after': 0})
+        self.instance_id = data.get('instance_id')
         return data
 
     def _saved_outcome(self):
@@ -504,6 +515,10 @@ class RunWatcher:
             try:
                 data = self._poll()
             except ApiError as error:
+                if self.instance_id and self.chat_id and error.status == 400 and not self.client.reconnects:
+                    # The run may have settled just before the update; verify a backend
+                    # change before falling back to the saved outcome.
+                    self.client._rejoin()
                 if self.client.reconnects and self.chat_id and error.status == 400:
                     status = self._saved_outcome()
                     if status != 'running':
@@ -850,6 +865,28 @@ def cmd_cancel(client, out, args):
     return EXIT_OK
 
 
+def cmd_image_key(client, out, args):
+    """Keep the paid tool credential out of argv, redirects, chat and the HTTP client."""
+    import getpass
+    import warnings
+    if args.json or not interactive_terminal() or os.environ.get('MW_TOOL_CONTEXT'):
+        raise CliError('请在独立交互终端运行 mw image-key，密钥只能在隐藏提示中输入。', EXIT_USAGE)
+    import plugin_laozhang_image as image
+    if image.configured(client.data_dir) and not args.replace:
+        raise CliError('已有生图凭据。如需更换，请运行 mw image-key --replace。')
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            secret = getpass.getpass('老张 API 生图密钥（输入隐藏） ')
+        image.save_key(client.data_dir, secret, replace=args.replace)
+    except (getpass.GetPassWarning, EOFError):
+        raise CliError('未能安全读取输入，未保存。') from None
+    except (image.ToolError, OSError):
+        raise CliError('未能保存生图凭据，请核对 Windows 用户和工具服务目录权限。') from None
+    out.text('生图凭据已在本机加密保存。未发起网络请求，未验证可用性。')
+    return EXIT_OK
+
+
 def cmd_tool(client, out, args):
     import mw_toolbox
     import sqlite3
@@ -956,6 +993,10 @@ def build_parser():
     p.add_argument('--start', action='store_true', help='没运行就启动')
 
     add('start', lambda c, o, a: cmd_status(c, o, argparse.Namespace(start=True)), '确保后台在运行')
+
+    p = add('image-key', cmd_image_key, '在独立终端隐藏输入老张 API 生图密钥，在本机加密保存')
+    p.description += '。请勿将密钥作为命令参数。本命令不接受管道或 --json，不启动后台。'
+    p.add_argument('--replace', action='store_true', help='允许更换已保存的生图密钥')
 
     import mw_toolbox
     p = add('tool', cmd_tool, '直接搜索、查看和调用工作台专用工具（本机执行，无需模型或后台）')

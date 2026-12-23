@@ -25,7 +25,7 @@ SPECS = {'session': [
     {'name': 'session_organize',
      'description': ('查询工作树 work_node、进度与计划 plan、已有路径 work_paths、标题版本及正式工作项。'
                      'formal_action=create/link/update 接入正式工作项；link/update 必须 item_id+revision，fields 仅 create/update。'
-                     'work_item 仍是旧短标签，不是正式归属。所有来源标题均可修改；已有标题必须传查询到的 title_revision，版本冲突先重查。'
+                     'work_item 仍是旧短标签，不是正式归属。title_editable 为 false 时保留用户固定的标题。修改已有标题必须传查询到的 title_revision，版本冲突先重查。'
                      '整批数据库变更事务提交，不移动文件，不把登记/执行完成等同验收。'),
      'parameters': {'type': 'object', 'properties': {
          'title': {'type': 'string', 'description': '新标题，最多 200 字；省略则不改'},

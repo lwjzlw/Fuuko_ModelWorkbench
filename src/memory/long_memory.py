@@ -138,6 +138,8 @@ class LongMemory:
         value['source_refs']=json.loads(row['source_refs']) if 'source_refs' in row.keys() else []
         if row['kind']=='note':
             value.update(lifecycle.public_fields(row))
+            if value['status']=='candidate' and value['managed_by'] in lifecycle.AUTOMATED:
+                value['requires_confirmation']=lifecycle.requires_confirmation(self,row)
             if db is None:
                 with self.store._connection() as source_db:
                     value['source_valid']=lifecycle.source_valid(source_db,row)
@@ -503,14 +505,14 @@ class LongMemory:
         return lifecycle.transition(self,project_id,provider,model,identity,action,expected_revision,metadata)
 
     def settle_note(self,identity,actor='auto'):
-        """Let a note written by a model or the background job take effect without a user click
-        (same checks as 「采用」; see memory_lifecycle.settle). Returns the public item, plus
-        pending_reason when it stays a candidate for now."""
+        """Apply the current confirmation policy and activation checks to an automated note.
+        Returns the public item, plus pending_reason for a deferred decision."""
         settled=lifecycle.settle(self,identity,actor)
         with self.store._connection() as db:
             row=db.execute('SELECT * FROM recall_documents WHERE id=?',(identity,)).fetchone()
             item=self._public(row,True,db=db) if row is not None else {'id':identity}
-        if settled['pending_reason']:item['pending_reason']=settled['pending_reason']
+        if settled['pending_reason'] and item.get('status')=='candidate':
+            item['pending_reason']=settled['pending_reason']
         return item
 
     def note_history(self,project_id,provider,model,identity):

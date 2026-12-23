@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -29,28 +30,35 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw
 
-VERSION = '1.8.1'
+VERSION = '1.10.1'
 QUOTA_PARALLEL = 6
 GET_ROUTES = {
     '/api/bootstrap': set(), '/api/ping': set(),
     '/api/chats': {'project_id', 'archived'},
     '/api/chats/recent': {'limit', 'offset', 'q', 'archived', 'project_id'},
-    '/api/chat': {'id'}, '/api/runs/active': set(),
+    '/api/chat': {'id'}, '/api/runs/active': set(), '/api/tool': {'ref'},
+    '/api/codex/threads': {'limit', 'offset', 'q', 'project_id'},
+    '/api/codex/thread': {'id', 'limit'},
     '/api/run': {'id', 'after'}, '/api/models': {'provider', 'refresh'},
     '/api/model-frequencies': set(), '/api/team/presets': {'project_id'},
+    '/api/team/director': {'chat_id', 'provider', 'model'},
     '/api/quota': set(), '/api/remote/status': set(),
     '/api/file': {'chat_id', 'path'},
     '/api/file/ticket': {'chat_id', 'path'},
     '/api/effort': {'provider', 'model'},
 }
 POST_ROUTES = {
+    '/api/codex/queue': {'chat_id', 'text'},
+    '/api/codex/open': {'chat_id'},
     '/api/chats': {'project_id', 'provider', 'model', 'title'},
-    '/api/send': {'chat_id', 'provider', 'model', 'text', 'mode', 'effort', 'attachment_ids', 'team_config'},
+    '/api/send': {'chat_id', 'provider', 'model', 'text', 'mode', 'effort', 'attachment_ids', 'team_config',
+                  'team_assist', 'team_assist_settings'},
     '/api/team/selection': {'chat_id', 'selection'},
+    '/api/team/director': {'chat_id', 'provider', 'model', 'scope', 'revision', 'settings'},
     '/api/run/input': {'run_id', 'text', 'call_id', 'attachment_ids', 'send_now', 'input_id'},
     '/api/cancel': {'run_id'},
     '/api/quota': {'action', 'ids', 'key', 'collapsed'},
-    '/api/chat/update': {'id', 'title', 'provider', 'model', 'archived', 'effort'},
+    '/api/chat/update': {'id', 'title', 'provider', 'model', 'archived', 'effort', 'team_assist'},
 }
 STATIC_FILES = {'index.html', 'app.js', 'cli-receipts.js', 'style.css', 'manifest.webmanifest', 'sw.js',
                 'icon.svg', 'icon-192.png', 'icon-512.png', 'markdown.js', 'release.json', 'markdown.css'}
@@ -71,6 +79,81 @@ class RemoteError(Exception):
         self.status, self.message, self.code = status, message, code
 
 
+def _wire(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+
+
+def _receipt_preview(tool, prefix):
+    # The source of truth stays on the desktop. An index alone can silently
+    # point to another tool after a history edit; also check the content.
+    if not isinstance(tool, dict) or tool.get('status') == 'waiting':
+        return tool
+    data = _wire(tool)
+    if len(data) < 1024:
+        return tool
+    row = dict(tool)
+    for key in ('arguments', 'result'):
+        value = row.get(key)
+        if len(_wire(value)) <= 420:
+            continue
+        if isinstance(value, dict):
+            # Preserve identity, error state and short command captions for collapsed rows.
+            row[key] = {k: v[:90] + '…' if isinstance(v, str) and len(v) > 90 else v
+                        for k, v in value.items() if k in {
+                            'source', 'tool', 'command', 'path', 'file_path', 'description', 'title',
+                            'ok', 'success', 'isError', 'exitCode', 'exit_code', 'status', 'error',
+                        } and isinstance(v, (str, int, float, bool))}
+            row[key]['preview'] = '…'
+        else:
+            row[key] = (value[:110] if isinstance(value, str) else '') + '…'
+    return {**row, 'remote_detail': prefix + '.' + hashlib.sha256(data).hexdigest()[:32]}
+
+
+def _run_rows(events):
+    # A CLI may emit thousands of successive snapshots of the same call.
+    # Only coalesce those snapshots. Never skip a question or a non-tool event.
+    last, keep = {}, {}
+    for index, event in enumerate(events):
+        if event.get('type') == 'tool' and event.get('call_id'):
+            key = event['call_id']
+            previous = last.pop(key, None)
+            if event.get('status') != 'waiting':
+                if previous is not None:
+                    prior = keep.pop(previous)
+                    if not event.get('arguments') and prior.get('arguments') and event.get('status') in ('complete', 'error'):
+                        event = {**event, 'arguments': prior['arguments']}
+                    event = {**prior, **event}
+                if event.get('status') == 'running':
+                    last[key] = index
+        keep[index] = event
+    return keep
+
+
+def mobile_preview(path, query, result, revision=''):
+    source = query.get('id', '')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', source):
+        return result
+    if path == '/api/chat' and isinstance(result.get('chat'), dict):
+        chat = result['chat']
+        version = hashlib.sha256(_wire(chat)).hexdigest()
+        if version == revision:
+            return {**{k:v for k,v in result.items() if k != 'chat'}, 'unchanged': True}
+        messages = [
+            {**m, 'tools': [_receipt_preview(t, f'c.{source}.{i}.{j}') for j,t in enumerate(m['tools'])]}
+            if isinstance(m.get('tools'), list) else m for i,m in enumerate(chat.get('messages') or [])
+        ]
+        return {**result, 'chat': {**chat, 'messages': messages, 'remote_revision': version}}
+    if path == '/api/run' and isinstance(result.get('events'), list):
+        after = query.get('after', '0')
+        if not re.fullmatch(r'[0-9]{1,12}', str(after)):
+            return result
+        rows = _run_rows(result['events'])
+        return {**result, 'events': [
+            _receipt_preview(e, f'r.{source}.{after}.{i}') if e.get('type') == 'tool' else e
+            for i,e in rows.items()]}
+    return result
+
+
 def clean_models(items):
     return [{k: v for k, v in item.items() if k in MODEL_KEYS} if isinstance(item, dict) else item
             for item in items if isinstance(item, (dict, str))]
@@ -85,6 +168,56 @@ def check_team_choice(choice):
             if isinstance(identity, str) and 0 < len(identity) <= 100 and identity.isprintable() and identity.strip() == identity:
                 return
     raise RemoteError(400, '请选择自动配置、命名预设或历史配置。')
+
+
+def require_director(client):
+    # Earlier MW versions may acknowledge a send/update while ignoring these fields.
+    version = str((client.ping or {}).get('version', ''))
+    if tuple(int(n) for n in version.split('.') if n.isdigit()) < (0, 6, 74):
+        raise RemoteError(409, '电脑后台需更新至 0.6.74 才能使用总监设置。', 'backend_update_required')
+
+
+def check_director_settings(value):
+    # Restrict the payload shape here. MW validates the selected route IDs,
+    # reasoning levels and revision against the current catalog and saved state.
+    required = {'mode', 'budget', 'note', 'members'}
+    if (not isinstance(value, dict) or not required <= set(value) <= required | {'template', 'subagents'}
+            or value['mode'] not in ('coordinate', 'participate')
+            or value['budget'] not in ('quality', 'balanced', 'save')
+            or value.get('template', 'general') not in ('general', 'development', 'research', 'creative')
+            or value.get('subagents', 'auto') not in ('auto', 'allow', 'external')
+            or not isinstance(value['note'], str) or len(value['note']) > 500
+            or not isinstance(value['members'], list)):
+        raise RemoteError(400, '总监设置格式无效。')
+    seen = set()
+    for member in value['members']:
+        if (not isinstance(member, dict) or set(member) != {'route_id', 'effort', 'enabled'}
+                or not isinstance(member['route_id'], str) or not member['route_id'].strip()
+                or member['route_id'] in seen or not isinstance(member['effort'], str)
+                or type(member['enabled']) is not bool):
+            raise RemoteError(400, '请检查成员、档位和开关。')
+        seen.add(member['route_id'])
+
+
+def public_director(data):
+    """Never expose raw model profiles, provider options or team settings."""
+    def fields(record, keys):
+        return {k: record[k] for k in keys if type(record.get(k)) in (str, bool, int)}
+
+    result = fields(data, ('revision', 'scope', 'name', 'description', 'guide'))
+    result['agent_policy'] = fields(data['agent_policy'], ('prefer_external', 'reason'))
+    result['tools'] = [entry for entry in data['tools'] if isinstance(entry, str)]
+    result['templates'] = [fields(t, ('id', 'name', 'description', 'guide')) for t in data['templates']]
+    result['routes'] = [
+        {**fields(row, ('route_id', 'label', 'model', 'provider', 'provider_label', 'available')),
+         'efforts': [level for level in row['efforts'] if isinstance(level, str)]}
+        for row in data['routes']
+    ]
+    for key in ('settings', 'global_settings', 'defaults'):
+        setting = data[key]
+        result[key] = {**fields(setting, ('template', 'mode', 'budget', 'subagents', 'note')),
+                       'members': [fields(m, ('route_id', 'effort', 'enabled')) for m in setting['members']]}
+    return result
 
 
 class Gateway:
@@ -156,6 +289,8 @@ class Gateway:
             for original in data.get('providers', []):
                 source = {k: v for k, v in original.items() if k in PROVIDER_KEYS}
                 source['models'] = clean_models(source.get('models', []))
+                if source.get('id') in (data.get('run_preferences') or {}).get('exclude_auto_sources', []):
+                    source['exclude_auto'] = True
                 # Capabilities are computed locally, no provider keys/URLs/options leave MW.
                 try:
                     import cli_registry, providers
@@ -164,7 +299,7 @@ class Gateway:
                 except (ImportError, KeyError, ValueError):
                     source['supports_input'] = original.get('kind', 'api') == 'api'
                 sources.append(source)
-            return {**{k: data[k] for k in ('version', 'default_provider', 'default_model', 'default_mode') if k in data},
+            return {**{k: data[k] for k in ('version', 'default_provider', 'default_model', 'default_mode', 'codex_desktop') if k in data},
                     'remote_version': VERSION, 'providers': sources,
                     'projects': [{k: v for k, v in p.items() if k in {'id', 'name', 'kind', 'archived', 'parent_project_id'}}
                                  for p in data.get('projects', [])]}
@@ -183,6 +318,8 @@ class Gateway:
             return {group: [{k: v for k, v in entry.items() if k in fields}
                             for entry in data.get(group, []) if isinstance(entry, dict)]
                     for group in ('presets', 'history')}
+        if path == '/api/team/director':
+            return public_director(data)
         if path == '/api/effort':
             # Level names and verification status only; no source options or probe errors.
             return {**{k: data[k] for k in EFFORT_KEYS if k in data},
@@ -221,6 +358,18 @@ class Gateway:
             if isinstance(selection, dict) and selection.get('mode') == 'chat':
                 chat['team_selection'] = {'mode': 'chat', 'name': '本聊天配置'}
             return {**data, 'chat': chat}
+        if path in ('/api/codex/threads', '/api/codex/thread'):
+            keys = ('id','title','model','project_id','project_name','updated_at','native_codex','provider')
+            def header(row):
+                return {k:row[k] for k in keys if k in row}
+            if path == '/api/codex/threads':
+                return {'chats':[header(row) for row in data['chats']], 'next_offset':data.get('next_offset')}
+            row = data['chat']
+            fields = ('id','role','content','status','phase','created_at','client_id')
+            return {'chat':{**header(row),'has_more':bool(row.get('has_more')), 'queue_count':row.get('queue_count',0),
+                            'can_open':row.get('can_open') is True,
+                            'messages':[{k:m[k] for k in fields if k in m} for m in row['messages']
+                                        if m.get('role') in ('user','assistant')]}}
         return data
 
     def read(self, path, query):
@@ -228,8 +377,33 @@ class Gateway:
             raise RemoteError(404, '手机端不提供此接口。')
         if len(urlencode(query)) > 4000:
             raise RemoteError(400, '查询内容过长。')
+        if path == '/api/tool':
+            match = re.fullmatch(r'([cr])\.([A-Za-z0-9_-]{1,128})\.([0-9]{1,12})\.([0-9]{1,12})\.([0-9a-f]{32})', query.get('ref', ''))
+            if not match:
+                raise RemoteError(400, '无效的工具引用。')
+            kind, source, first, second, signature = match.groups()
+            i, j = int(first), int(second)
+            tool = None
+            if kind == 'c':
+                messages = self.read('/api/chat', {'id': source})['chat'].get('messages') or []
+                tools = messages[i].get('tools') if i < len(messages) else None
+                if isinstance(tools, list) and j < len(tools):
+                    tool = tools[j]
+            else:
+                events = self.read('/api/run', {'id': source, 'after': first}).get('events') or []
+                if j < len(events) and events[j].get('type') == 'tool':
+                    tool = _run_rows(events[:j+1])[j]
+            if not isinstance(tool, dict) or hashlib.sha256(_wire(tool)).hexdigest()[:32] != signature:
+                raise RemoteError(410, '工具记录已变化，请刷新会话。')
+            return {'tool': tool}
         if path == '/api/models' and 'refresh' in query and (query['refresh'] != '1' or not query.get('provider')):
             raise RemoteError(400, '请指定要刷新的模型来源。')
+        if path == '/api/team/director':
+            if query.get('chat_id', '').startswith('codex:') or ('provider' in query) != ('model' in query):
+                raise RemoteError(400, '请在工作台聊天中选择总监来源和模型。')
+            client = self.client()
+            require_director(client)
+            return self.filtered(path, client.get(path, query))
         if path == '/api/remote/status':
             from mobile_remote.status import snapshot
             return snapshot(self)
@@ -305,7 +479,7 @@ class Gateway:
                 detail = None
             raise RemoteError(400 if 400 <= error.code < 500 else 502, detail or '附件未保存成功。', 'upload_error') from None
 
-    def mutate(self, path, body, request_id):
+    def mutate(self, path, body, request_id, *, lookup=False):
         if path not in POST_ROUTES:
             raise RemoteError(404, '手机端不提供此接口。')
         if not isinstance(body, dict) or set(body) - POST_ROUTES[path]:
@@ -356,10 +530,32 @@ class Gateway:
             # A chat-local configuration may only be reused by reference.
             if body['team_config'] != {'mode': 'chat'}:
                 check_team_choice(body['team_config'])
+        director = path == '/api/team/director' or 'team_assist' in body or 'team_assist_settings' in body
+        if path == '/api/team/director':
+            if (body.get('scope') not in ('global', 'chat') or 'settings' not in body
+                    or type(body.get('revision')) is not int or body['revision'] < 0
+                    or (body['scope'] == 'chat' and not body.get('chat_id'))
+                    or ('provider' in body) != ('model' in body)):
+                raise RemoteError(400, '请检查总监设置的范围和版本。')
+            if body['settings'] is not None:
+                check_director_settings(body['settings'])
+        elif director:
+            if (type(body.get('team_assist')) is not bool or body.get('mode') == 'team'
+                    or (path == '/api/chat/update' and set(body) != {'id', 'team_assist'})):
+                raise RemoteError(400, '请在普通模型下单独切换项目组开关。')
+            if 'team_assist_settings' in body:
+                if not body['team_assist'] or body.get('mode', 'full') != 'full':
+                    raise RemoteError(400, '请在完整工具模式开启项目组后发送草稿模板。')
+                check_director_settings(body['team_assist_settings'])
         string_fields = {k: v for k, v in body.items() if not (path == '/api/chat/update' and k == 'archived')
-                         and k not in ('attachment_ids', 'selection', 'team_config', 'send_now')}
+                         and k not in ('attachment_ids', 'selection', 'team_config', 'send_now',
+                                       'team_assist', 'team_assist_settings', 'revision', 'settings')}
         if any(not isinstance(v, str) for v in string_fields.values()):
             raise RemoteError(400, '请求字段必须为文本。')
+        if director:
+            chat_id = body.get('id' if path == '/api/chat/update' else 'chat_id', '')
+            if chat_id.startswith('codex:') or (not chat_id and path != '/api/team/director'):
+                raise RemoteError(400, '总监设置仅用于工作台聊天。')
         if path == '/api/chat/update':
             if 'archived' in body and type(body['archived']) is not bool:
                 raise RemoteError(400, '归档状态无效。')
@@ -368,20 +564,31 @@ class Gateway:
         if path == '/api/send' and body.get('mode', 'full') not in ('full', 'read', 'chat', 'team'):
             raise RemoteError(400, '任务模式无效。')
         fingerprint = hashlib.sha256((path + '\n' + json.dumps(body, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
+        if path == '/api/codex/queue' and (set(body) != {'text','chat_id'} or not body['text'].strip()
+                                           or len(body['text']) > 64000 or not body['chat_id'].startswith('codex:')):
+            raise RemoteError(400, '请选择本机 Codex 对话并输入 1 至 64000 字的文字。')
         with self.write_lock:
+            check_only = path == '/api/codex/queue' and lookup
             with self.database() as db:
                 old = db.execute('SELECT fingerprint,state,status,response FROM requests WHERE id=?', (request_id,)).fetchone()
             if old:
                 if old[0] != fingerprint:
                     raise RemoteError(409, '请求编号已用于其他内容，请刷新后核对。', 'request_conflict')
-                if old[1] != 'done':
+                if path == '/api/codex/queue' and (old[1] != 'done' or old[2] != 200):
+                    # The backend can check the native queue/history even when our
+                    # receipt was lost. A lookup must never create another submission.
+                    check_only = True
+                elif old[1] != 'done':
                     raise RemoteError(409, '上次操作结果未确认，请先同步会话核对，避免重复发送。', 'ambiguous')
-                return old[2], json.loads(old[3])
+                else:
+                    return old[2], json.loads(old[3])
             client = self.client()  # Offline preflight does not consume the request identity.
-            if path == '/api/chat/update' and ('model' in body or body.get('archived')):
+            if director:
+                require_director(client)
+            if path == '/api/chat/update' and ('model' in body or body.get('archived') or 'team_assist' in body):
                 chat = client.get('/api/chat', {'id': body.get('id')})
                 if chat.get('active_run_id'):
-                    raise RemoteError(409, '会话正在执行，请结束后再更换模型或归档。', 'chat_running')
+                    raise RemoteError(409, '会话正在执行，请结束后再调整模型、项目组或归档。', 'chat_running')
             if path == '/api/run/input':
                 version = str((client.ping or {}).get('version', '0'))
                 numbers = tuple(int(n) for n in version.split('.') if n.isdigit())
@@ -398,14 +605,27 @@ class Gateway:
                 if body.get('call_id') != waiting:
                     raise RemoteError(409, '提问状态已变化，请同步后再回答。', 'question_changed')
             # Commit BEFORE forwarding. A process/power/network failure can never silently replay.
-            with self.database() as db:
-                db.execute('INSERT INTO requests VALUES (?,?,?,?,?,?)',
-                           (request_id, fingerprint, 'pending', None, None, time.time()))
+            if not check_only:
+                with self.database() as db:
+                    db.execute('INSERT INTO requests VALUES (?,?,?,?,?,?)',
+                               (request_id, fingerprint, 'pending', None, None, time.time()))
             try:
                 forwarded = {k: v for k, v in body.items() if k != 'call_id'}
                 if path == '/api/run/input':
                     forwarded['expected_waiting'] = body.get('call_id')
+                if path == '/api/codex/queue':
+                    forwarded.update(request_id=request_id, check_only=check_only)
                 result, status = client.post(path, forwarded), 200
+                if path == '/api/codex/queue':
+                    result = {'queued': result.get('queued') is True, 'client_id':result.get('client_id')}
+                elif path == '/api/team/director':
+                    result = self.filtered(path, result)
+                elif path == '/api/chat/update' and isinstance(result.get('chat'), dict):
+                    result = self.filtered('/api/chat', result)
+                    if 'team_assist' in body:
+                        # An on/off receipt must not persist the entire conversation.
+                        chat = result['chat']
+                        result = {'chat': {k: chat[k] for k in ('id', 'team_assist', 'team_selection') if k in chat}}
             except mw.ApiError as error:
                 # /send can commit a human message before later validation fails.
                 # Store even rejection responses, so retries with the same ID never re-forward.
@@ -430,9 +650,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # URLs, bodies, tokens, and conversation content must not enter access logs.
 
-    def respond(self, status, value, mime='application/json; charset=utf-8'):
-        content = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
+    def respond(self, status, value, mime='application/json; charset=utf-8', *, compress=False):
+        content = value if isinstance(value, bytes) else _wire(value)
+        zipped = compress and len(content) >= 4096 and 'gzip' in {
+            token.strip().lower() for token in self.headers.get('Accept-Encoding', '').split(',')}
+        if zipped:
+            content = gzip.compress(content, compresslevel=3)
         self.send_response(status)
+        if zipped:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(content)))
         self.send_header('Cache-Control', 'no-store')
@@ -548,8 +775,11 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(route.query, keep_blank_values=True)
                 if any(len(v) != 1 for v in query.values()):
                     raise RemoteError(400, '查询字段重复。')
-                result = self.server.gateway.read(path, {k: v[0] for k, v in query.items()})
-                return self.respond(200, result)
+                params = {k: v[0] for k, v in query.items()}
+                result = self.server.gateway.read(path, params)
+                if path in ('/api/chat', '/api/run') and self.headers.get('X-MW-Tool-Preview') == '1':
+                    result = mobile_preview(path, params, result, self.headers.get('X-MW-Chat-Revision', ''))
+                return self.respond(200, result, compress=path in ('/api/chat', '/api/run', '/api/tool'))
             if route.query or self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
                 raise RemoteError(400, '请求格式无效。')
             try:
@@ -561,7 +791,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != 'application/json':
                 raise RemoteError(415, '请求须为 JSON。')
             body = json.loads(self.rfile.read(length))
-            status, result = self.server.gateway.mutate(path, body, self.headers.get('X-Request-ID', ''))
+            status, result = self.server.gateway.mutate(path, body, self.headers.get('X-Request-ID', ''),
+                                                        lookup=self.headers.get('X-MW-Check-Only') == '1')
             self.respond(status, result)
         except RemoteError as error:
             self.respond(error.status, {'error': error.message, 'code': error.code})

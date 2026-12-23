@@ -103,6 +103,62 @@ class CurrentGptOptionsTests(unittest.TestCase):
 
 
 class PickerCatalogTests(unittest.TestCase):
+    def test_local_gateway_only_exposes_registered_public_modes_on_its_own_source(self):
+        source = {'id': 'local_llm', 'vendor': 'local', 'protocol': 'chat_completions',
+                  'base_url': 'http://127.0.0.1:18081/v1', 'configured': True}
+        rows = [providers.model_metadata(name) for name in ('daily', 'auto', 'fast', 'vision', 'precise')]
+        before = copy.deepcopy(rows)
+        public = providers.picker_catalog(source, rows)
+        self.assertEqual([(m['id'], m['label']) for m in public],
+                         [('auto', '本机自动'), ('fast', '本机轻档'), ('daily', '本机强档')])
+        self.assertTrue(all(m['picker_brand'] == '本地 AI' and not m['verified'] for m in public))
+        self.assertEqual(providers.picker_catalog(source, public), public)
+        self.assertEqual(rows, before)
+        for change in ({'id': 'different'}, {'vendor': 'relay'}, {'base_url': 'https://remote.invalid/v1'},
+                       {'base_url': 'https://www.localhost/v1'},
+                       {'protocol': 'cli_dsh', 'api_source_id': 'local_llm'}, {'configured': False},
+                       {'picker_unavailable': True}):
+            with self.subTest(change=change):
+                self.assertEqual(providers.picker_catalog({**source, **change}, rows), [])
+        self.assertEqual(providers.picker_catalog(source, []), [])
+        rows[0]['selectable'] = False
+        rows[2] = providers.model_metadata({'id': 'fast', 'capabilities': ['text']})
+        self.assertEqual(providers.picker_catalog({**source, 'picker_unavailable_models': ['auto']}, rows), [])
+
+    def test_local_gateway_refresh_keeps_mode_metadata_and_default_provider(self):
+        import default_model
+        with tempfile.TemporaryDirectory() as tmp, patch.object(providers, '_DATA', Path(tmp)), \
+                patch.object(providers, '_builtin_cli', return_value=None), patch('cli_registry.available', return_value=True):
+            root = Path(tmp)
+            online = providers.normalize({'id': 'online', 'protocol': 'chat_completions',
+                'base_url': 'https://example.invalid', 'auth': {'mode': 'none'}, 'model': 'deepseek-flash'})
+            local = providers.normalize({'id': 'local_llm', 'vendor': 'local', 'protocol': 'chat_completions',
+                'base_url': 'http://127.0.0.1:18081/v1', 'auth': {'mode': 'none'}, 'label': '本地 AI',
+                'model': 'auto', 'models': ['auto', {'id': 'fast', 'capabilities': ['text','tools','text_only']},
+                    {'id': 'daily', 'capabilities': ['text','tools','image_input']}],
+                'model_overrides': {'fast': {'context_window_tokens': 8192}}})
+            bound = providers.normalize({'id': 'local_dsh', 'protocol': 'cli_dsh', 'api_source_id': 'local_llm',
+                'base_url': local['base_url'], 'model': 'auto', 'models': []})
+            (root/'providers.json').write_text(json.dumps({'schema_version': 1, 'providers': [online, local, bound]}))
+            settings = root/'settings.json'
+            settings.write_text(json.dumps({'default_provider': 'online', 'default_model': 'deepseek-flash'}))
+            prior = settings.read_bytes()
+            with patch.object(providers, '_api_model_ids', return_value=['daily', 'auto', 'fast', 'special']) as fetch:
+                initial = providers.model_catalogs('local_llm')
+                fetch.assert_not_called()
+                updated = providers.model_catalogs('local_llm', refresh=True)
+                fetch.assert_called_once()
+            self.assertEqual(initial, updated)
+            self.assertEqual(updated['source_catalogs']['local_dsh'], [])
+            models = {row['id']: row for row in updated['models']}
+            self.assertIn('text_only', models['fast']['capabilities'])
+            self.assertIn('image_input', models['daily']['capabilities'])
+            raw = providers.get_provider('local_llm')
+            self.assertEqual(raw['model_overrides']['fast']['context_window_tokens'], 8192)
+            self.assertIn('special', {row['id'] for row in raw['models']})
+            self.assertEqual(default_model.effective(root, providers.providers())['provider'], 'online')
+            self.assertEqual(settings.read_bytes(), prior)
+
     def test_targeted_families_and_same_source_snapshots(self):
         hidden = ['qwen1.5-7b-chat', 'qwen2.5-math-1.5b-instruct', 'gpt-5.4-mini-2026-03-17',
                   'gemini-2.5-flash-lite', 'deepseek-r1-distill-qwen-1.5b', 'MiniMax/speech-02-turbo',

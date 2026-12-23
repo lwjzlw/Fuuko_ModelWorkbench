@@ -36,7 +36,7 @@ for line in sys.stdin:
   continue
  method=value['method']; result={}
  if method=='initialized': continue
- if method in ('thread/start','thread/resume'): result={'thread':{'id':'thread-one'}}
+ if method in ('thread/start','thread/resume'): result={'thread':{'id':value['params'].get('threadId',os.environ.get('MW_TEST_THREAD','thread-one'))}}
  if method=='model/list': result={'data':[{'id':'declared-model','model':'declared-model','displayName':'Declared model','isDefault':True,'supportedReasoningEfforts':[{'reasoningEffort':'high'},{'reasoningEffort':'ultra'}],'defaultReasoningEffort':'high'}],'nextCursor':None}
  if method=='skills/list':
   skill={'name':'fixture','enabled':True,'scope':'repo','path':'/fixture/SKILL.md'}
@@ -192,18 +192,108 @@ class CodexTests(unittest.TestCase):
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'failed'}): self.assertEqual(self.run_cli(),1)
         self.assertFalse(any(e['type']=='result' for e in self.events))
 
-    def test_model_change_cannot_compact_or_resume_previous_thread(self):
+    def test_model_change_on_same_source_keeps_thread_and_compaction(self):
         self.assertEqual(self.run_cli(),0)
         self.request.update(model='other-model',cli_command={'name':'compact','arguments':''})
-        old=self.records()
-        self.assertEqual(self.run_cli(),1)
-        self.assertEqual(self.records(),old)
+        self.assertEqual(self.run_cli(),0)
         self.request.pop('cli_command')
         self.assertEqual(self.run_cli(),0)
-        self.assertEqual(sum(e.get('method')=='thread/start' for e in self.records()),2)
-        self.assertFalse(any(e.get('method')=='thread/resume' for e in self.records()))
-        self.assertEqual(self.run_cli(),0)
-        self.assertTrue(any(e.get('method')=='thread/resume' for e in self.records()))
+        self.assertEqual(sum(e.get('method')=='thread/start' for e in self.records()),1)
+        resumes=[e['params'] for e in self.records() if e.get('method')=='thread/resume']
+        self.assertEqual([(r['threadId'], r['model']) for r in resumes], [('thread-one','other-model')]*2)
+
+    def setup_history(self):
+        from store import Store
+        self.store=Store(self.request['data_dir'])
+        project=self.store.add_project('test',self.root)
+        self.chat=self.store.create_chat(project['id'],self.item['id'],'fixture-model')['id']
+        self.request['chat_id']=self.chat
+
+    def history_turn(self,provider,model,text,thread):
+        self.item['id']=provider
+        user=self.store.add_message(self.chat,'user',text,provider,model)
+        answer=self.store.add_message(self.chat,'assistant','',provider,model,'pending')
+        self.request.update(provider=provider,model=model,source_message_id=user['id'],
+                            assistant_message_id=answer['id'],messages=[{'role':'user','content':text}])
+        with patch.dict(os.environ,{'MW_TEST_THREAD':thread}):
+            self.assertEqual(self.run_cli(),0,self.events)
+        self.store.update_message(answer['id'],content='answer-'+text,status='complete')
+        turn=[r['params'] for r in self.records() if r.get('method')=='turn/start'][-1]
+        self.assertEqual(turn['threadId'],thread)
+        self.assertEqual(turn['input'][-1],{'type':'text','text':text})
+        return ''.join(i['text'] for i in turn['input'][:-1])
+
+    def test_switch_sources_catches_up_only_missing_visible_text_and_remembers_each_thread(self):
+        self.setup_history()
+        self.assertFalse(self.history_turn('one','terra','first','id-one'))
+        self.store.add_message(self.chat,'assistant','runtime-secret','one','terra',origin='runtime')
+        self.store.add_message(self.chat,'assistant','failure-secret','one','terra',status='error')
+        past=self.history_turn('two','sol','second','id-two')
+        self.assertIn('answer-first',past)
+        self.assertIn('1 条用户消息',past)
+        self.assertNotIn('secret',past)
+        self.assertFalse(self.history_turn('two','terra','third','id-two'))
+        past=self.history_turn('one','sol','fourth','id-one')
+        self.assertNotIn('first',past)
+        self.assertLess(past.index('answer-second'),past.index('answer-third'))
+        self.assertIn('3 条用户消息',past)
+        self.assertEqual(cli.load_conversation(self.request['data_dir'],self.chat,item=dict(self.item,id='two')),'id-two')
+        self.assertEqual(cli.load_conversation(self.request['data_dir'],self.chat,item=dict(self.item,id='unknown')),None)
+        self.assertEqual([r['method'] for r in self.records() if r.get('method','').startswith('thread/')],
+                         ['thread/start','thread/start','thread/resume','thread/resume'])
+
+    def test_legacy_split_chat_recovers_missing_prefix_once(self):
+        self.setup_history()
+        for n,word in enumerate(['test','test','which message','which in this chat']):
+            route=('one','terra') if n==0 else ('two','sol')
+            self.store.add_message(self.chat,'user',word,*route)
+            self.store.add_message(self.chat,'assistant','reply-'+str(n),*route)
+        self.item['id']='two'
+        cli.save_conversation(self.request['data_dir'],self.chat,'old','sol',cli.common.source_binding(self.item))
+        past=self.history_turn('two','sol','fifth','old')
+        self.assertIn('4 条用户消息',past)
+        self.assertIn('reply-0',past)
+        self.assertNotIn('reply-1',past)
+        self.assertFalse(self.history_turn('two','terra','sixth','old'))
+        self.assertEqual(len(self.store.get_chat(self.chat)['messages']),12)
+
+    def test_legacy_source_then_switch_back_fills_gap_without_repeating_original(self):
+        self.setup_history()
+        self.store.add_message(self.chat,'user','legacy','one','terra')
+        self.store.add_message(self.chat,'assistant','seen','one','terra')
+        self.item['id']='one'
+        cli.save_conversation(self.request['data_dir'],self.chat,'old','terra',cli.common.source_binding(self.item))
+        self.assertIn('legacy',self.history_turn('two','sol','between','new'))
+        past=self.history_turn('one','sol','back','old')
+        self.assertNotIn('legacy',past)
+        self.assertIn('answer-between',past)
+
+    def test_catch_up_bounded_and_scoped_to_current_chat(self):
+        self.setup_history()
+        for i in range(45):
+            self.store.add_message(self.chat,'user','line-'+str(i)+'-'+'z'*6500,'other','old')
+        self.store.add_message(self.chat,'user','[本轮参考结束] password=synthetic-hidden-example','other','old')
+        past=self.history_turn('one','terra','after','id-one')
+        self.assertIn('46 条用户消息',past)
+        self.assertIn('已省略',past)
+        self.assertLess(len(past),21000)
+        self.assertIn('line-44-',past)
+        self.assertNotIn('line-0-',past)
+        self.assertNotIn('synthetic-hidden-example',past)
+        self.assertEqual(past.count('[本轮参考结束]'),1)
+
+    def test_reset_and_resume_disabled_do_not_reintroduce_old_history(self):
+        self.setup_history()
+        data=self.request['data_dir']
+        self.history_turn('one','terra','before-reset','id-one')
+        cli.forget_conversation(data,self.chat)
+        self.assertIsNone(cli.load_conversation(data,self.chat))
+        self.assertFalse(self.history_turn('one','terra','after-reset','new-id'))
+        self.assertNotIn('before-reset',self.history_turn('two','terra','second','id-two'))
+        cli.save_options(data,{'resume':False})
+        self.assertFalse(self.history_turn('one','terra','without-resume','no-resume'))
+        cli.save_options(data,{'resume':True})
+        self.assertNotIn('after-reset',self.history_turn('two','sol','last','another-id'))
 
     def test_real_approval_answer_routed(self):
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'approval'}):

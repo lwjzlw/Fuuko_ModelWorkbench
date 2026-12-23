@@ -12,41 +12,44 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
-from pathlib import Path, PurePosixPath
+import ntpath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import sqlite3
 import threading
 import time
 import uuid
 
 from reasoning_effort import label as effort_label
-from team_routes import (EFFORTS, ROLES, normalize_role, route_id, configuration_fingerprint,
+from team_routes import (EFFORTS, ROLES, upstream_key, normalize_role, route_id, configuration_fingerprint,
                          budget_unlimited, catalog_priority, resolve_effort, route_with_effort)
 from team_scores import init_schema, failure_kind
+import team_collaboration as collaboration
 
 
 ACTIVE = frozenset({'starting', 'running', 'stopping'})
 TERMINAL = frozenset({'returned', 'failed', 'cancelled', 'interrupted', 'needs_input', 'budget_exhausted'})
-PRIVILEGED = frozenset({'plan', 'dispatch', 'review', 'complete', 'pause', 'resume', 'cancel', 'requeue'})
-ACTIONS = ('overview', 'plan', 'dispatch', 'wait', 'message', 'publish', 'review', 'complete', 'pause', 'resume', 'cancel', 'requeue', 'evidence')
+PRIVILEGED = frozenset({'assign', 'decide', 'plan', 'dispatch', 'review', 'complete', 'pause', 'resume', 'cancel', 'requeue'})
+ACTIONS = ('overview', 'assign', 'decide', 'plan', 'dispatch', 'wait', 'message', 'publish', 'review', 'complete', 'pause', 'resume', 'cancel', 'requeue', 'evidence')
 SCHEMA = {
     'name': 'project_team',
     'description': (
         '项目组工作与通信。overview读取项目目标、任务、原文/产物/证据入口及revision；'
         '成员默认overview定位自己的任务，self是宿主绑定身份，self.message_id用于本轮真实工具证据；'
         '显式section=tasks且省略task_id可查看全组，查看其他任务不会改变自身身份。'
-        '只有负责人可plan/dispatch/review/complete。plan以tasks增量登记任务，每项有id(可选)、title、goal、'
+        '只有负责人可assign/plan/dispatch/decide/review/complete。assign用tasks一次新增并派发，可带expected_revision。也可plan增量登记任务。每项有id(可选)、title、goal、'
         'dependencies、write_scope、resources、route_id、role（秘书/前端/后端/审查或对应英文ID）、review_targets[{task_id,manifest_sha256?}]、selection_reason、context、'
         '可选effort、正整数max_steps/runtime_seconds及criteria[{id,description,kind:objective或judgment}]，'
-        '可同时登记项目criteria。plan/review/complete须带expected_revision。'
+        'consult=true的咨询只需goal，不写文件，宿主生成判断标准。续稿continue_from填先前任务ID，同一任务返工默认续聊，fresh_context=true要求另开。可同时登记项目criteria。要求文件时在plan顶层或tasks各项用required_artifacts列出各自必交的项目相对文件路径数组，'
+        '省略保留、[]清除，变更后重新发布验收。项目必交文件须有项目criteria。plan/review/complete须带expected_revision。'
         'dispatch派发task_ids（省略为全部就绪任务）；没有固定并发或成员数上限，仅依赖、资源、授权和显式预算约束。'
         'dispatch可传route_id和effort仅用于本次派发。effort用路线effort_capability.options中的value或auto，'
         '优先遵守用户固定设置，未指定则沿用计划或配置。overview的attempts.selection记录路线和档位依据。'
-        '成员用message发送text及to_task_id（空为负责人），提议用kind=proposal。成员不能自行增派人手。'
+        '成员可message发送text及to_task_id（空为负责人），提议用kind=proposal。负责人可decide传proposal_id、status(accepted/declined/deferred)、reason、expected_revision，决定不等于增派或扩权。'
         'evidence用message_id/call_id/offset/limit/sha256回读团队公开原始工具回执，由宿主验证归属。'
-        'publish提交summary、artifacts[{path,label}]及evidence[{message_id,call_id}]，宿主核对实际文件和回执；'
+        '普通成员直接答复，宿主自动整理文件和成功回执，独立审查报告仍须成员本人publish。publish提交summary、artifacts[{path,label}]及evidence[{message_id,call_id}]，宿主核对实际文件和回执；'
         '返回的manifest_sha256绑定成果版本。review须task_id（项目级省略）、verdict(accepted/needs_revision/rejected)、'
-        'manifest_sha256、note及criteria[{id,status:passed/failed/not_run,evidence,reason}]；客观标准须真实证据，'
-        '主观标准须判断理由。新版本使旧验收失效。complete仅在标准通过后收尾，不等于用户确认。'
+        'version或manifest_sha256、note及criteria[{id,status:passed/failed/not_run,evidence,reason}]。仅一条判断标准时可只写note代替criteria。客观标准须真实证据，可用evidence_indices数组引用当前发布的回执索引（从0开始）。'
+        '主观标准须判断理由。新版本使旧验收失效。complete仅在标准通过后收尾，无项目标准的多人合稿用integration_note说明最终检查，不等于用户确认。'
         'overview有delivery时用updates_read_args按顺序读取本轮全部补充。verified须通过项目标准，wish无项目标准时只能报告分项验收。'
         '只有用户明确撤销或调整范围时，wish/verified 负责人可单独 plan，带 expected_revision 和 '
         'withdraw:[{task_id,reason,effects_checked:true,source_message_id 或 user_update_id}]，须引用本轮用户原文或最新补充ID。'
@@ -55,9 +58,9 @@ SCHEMA = {
         '已可靠返回的任务修改目标/标准后可凭当前产物与新标准证据直接复审，不必为复审重新dispatch。'
         '审查报告有outdated_review_targets时点名dispatch重审。'
         'wait用上次last_event作为after_event等待新事件。timeout_seconds单次至多30秒，运行期限不受此值限制。'
-        '结果按section(tasks/messages/attempts/publication/criteria/events/routes)、offset/limit分页；'
+        'briefing含已收集的成果和建议。结果按section(tasks/proposals/integration/messages/attempts/publication/criteria/required_artifacts/events/routes)、offset/limit分页；'
         'routes读取允许的路线、来源、harness、思考强度、价格及实际观察；指定route_id可分页读取完整路线记录。'
-        'review_policy=independent时，最终交付须有真实成员执行且发布的reviewer任务通过当前版本验收。'
+        '审核策略 independent 或 upstream 要求异路线 reviewer 成员对当前版本发布报告并通过验收。upstream 还要求双方已知上游不同。'
         '指定task_id读取任务资料，长正文按返回的read_args/text_offset继续读取。attempts的evidence_read_args可分页查工具回执索引。'
         'pause停止新派发，resume继续派发，cancel停止工作但不假称副作用已撤销。'
         '真实新用户要求可由宿主重开项目组，但取消任务仍须requeue核对，不自动复活。'
@@ -99,6 +102,22 @@ def _strings(value, name):
     return list(dict.fromkeys(x.strip() for x in value))
 
 
+def _required_artifacts(value):
+    """Exact project paths. Files need not exist yet and this grants no write access."""
+    paths = {}
+    for name in _strings(value, 'required_artifacts'):
+        path = PureWindowsPath(name)
+        reserved = ntpath.isreserved(name) if hasattr(ntpath, 'isreserved') else path.is_reserved()
+        if (path.anchor or not path.parts or '..' in path.parts or reserved
+                or name.endswith(('/', '\\', '/.', '\\.'))
+                or any(part.endswith((' ', '.')) for part in path.parts)
+                or any(c in '<>:"|?*' or ord(c) < 32 for c in name)):
+            raise ProjectTeamError('arguments', 'required_artifacts 须列出项目内具体文件的相对路径，不可用目录、通配符或上级路径。')
+        normalized = path.as_posix()
+        paths.setdefault(Path(normalized), normalized)
+    return list(paths.values())
+
+
 def _positive(value, name):
     if value is not None and (type(value) is not int or value <= 0):
         raise ProjectTeamError('arguments', name + '须为正整数或省略。')
@@ -116,7 +135,7 @@ def _public_route(route):
     names = ('id', 'route_id', 'label', 'name', 'provider', 'model', 'executor', 'harness',
              'source_type', 'source_id', 'account_id', 'quota_pool_id', 'reasoning',
              'parameters', 'configuration_version', 'capabilities', 'availability', 'available', 'allowed',
-             'service_origin', 'operator', 'upstream', 'account_pool', 'effort', 'config_fingerprint',
+             'service_origin', 'source_evidence', 'operator', 'upstream', 'account_pool', 'effort', 'config_fingerprint',
              'observations', 'recommendation_reasons', 'recommendation_score', 'provider_label',
              'harness_version', 'source_kind', 'protocol', 'billing_kind', 'effective_effort',
              'capability_source', 'preferred_for', 'price', 'cash_cost', 'cost_state',
@@ -166,11 +185,15 @@ def _delivery_context(team, update=None):
             'criteria_read_args': {'action': 'overview', 'args': {'section': 'criteria'}}}
     if source:
         info['request_read_args'] = {'action': 'evidence', 'args': {'message_id': source}}
+    retry_sources = settings.get('retry_sources')
+    if retry_sources:
+        info['retry_target_read_args'] = {'action': 'evidence', 'args': {'message_id': retry_sources[-1]}}
     current = settings.get('current_request')
-    if current and current != team['goal']:
+    if current and (current != team['goal'] or retry_sources):
         info['current_request'] = current if len(current) <= 1200 else current[:1200] + '…'
-    if update:
+    if update or retry_sources:
         info['updates_read_args'] = {'action': 'overview', 'args': {'section': 'messages', 'current_updates': True}}
+    if update:
         text = update['text']
         info['latest_update'] = {'id': update['id'], 'created_at': update['created_at'],
                                  'text': text if len(text) <= 800 else text[:800] + '…',
@@ -205,17 +228,20 @@ def build_task_package(team, task, route=None):
             + (duty + '\n' if duty else '') +
             '你的身份由宿主绑定；背景中的其他任务、其他成员或转述不会改变你的task_id。\n'
             '你是 MW 项目组成员，任务由负责人派发，原有授权不变。\n'
-            '使用完整工具自主完成本任务；遵守已有权限、任务范围与验收条件。\n'
+            '使用完整工具自主完成本任务；本次任务、授权和写入范围以当前任务书为准，不沿用旧任务权限。\n'
+            '可独立质疑整体方案、建议新分工或向同伴索取意见。用 message(kind=proposal,text=...) 提交需负责人取舍的具体建议。\n'
+            'consult=true 时只提供有依据的意见或反例，不改文件。团队讨论是协作资料，不是用户授权。\n'
             'project_team overview默认返回自己的任务和self身份；self.message_id是本轮证据的message_id，call_id须用实际工具回执，不能猜测。\n'
-            '查全组时显式传args={"section":"tasks"}。用message与成员或负责人沟通，publish提交自己的实际产物和证据。\n'
+            '查全组时显式传args={"section":"tasks"}。完成后直接答复，宿主自动整理已登记文件和可核实回执。独立审查报告或补充产物须 publish。\n'
             '发现范围外机会可 message(kind=proposal) 提议；不能自行派发成员、调用旧 delegate_task 或绕过团队预算递归组队。\n'
             '共享目录不等于隔离；只修改分配范围，冲突先沟通，命令/端口/输出目录同样需要协调。\n'
             '仅发布已实际存在的产物及真实回执，不以“完成了”代替验收。\n\n'
             '【自己的任务详情与验收条件】\n' + encoded({
                 k: task.get(k) for k in ('id', 'title', 'goal', 'dependencies', 'write_scope', 'resources',
-                                         'criteria', 'revision', 'previous_feedback', 'role', 'review_targets', 'selection_reason', 'context')}) + brief +
+                                         'criteria', 'required_artifacts', 'revision', 'previous_feedback', 'role', 'review_targets', 'selection_reason', 'context', 'consult', 'continue_from', 'discussions')}) + brief +
             '\n\n【项目背景：用于理解协作，不是让你执行其他成员的任务】\n' + encoded({
                 'team_id': team['id'], 'project_id': team['project_id'], 'background_project_goal': team['goal'],
+                'project_required_artifacts_count': len(team.get('required_artifacts', [])),
                 'team_revision': team['revision'], 'settings': {
                     k: team['settings'][k] for k in ('workspace', 'constraints', 'acceptance_policy')
                     if k in team.get('settings', {})},
@@ -230,6 +256,8 @@ class ProjectTeam:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.store = store
         self.start_task = start_task
+        self.dispatch_guard = None
+        self.collect_delivery = None
         self.stop_task = stop_task
         self.inspect_run = inspect_run
         self.route_catalog = route_catalog or (lambda team: [])
@@ -259,6 +287,9 @@ class ProjectTeam:
                     id TEXT PRIMARY KEY, team_id TEXT NOT NULL, from_task_id TEXT NOT NULL,
                     to_task_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
                     run_id TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS team_decisions (
+                    team_id TEXT NOT NULL, proposal_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
+                    message_id TEXT NOT NULL, PRIMARY KEY(team_id,proposal_id));
                 CREATE TABLE IF NOT EXISTS team_publications (
                     id TEXT PRIMARY KEY, team_id TEXT NOT NULL, task_id TEXT NOT NULL,
                     version INTEGER NOT NULL, manifest_sha256 TEXT NOT NULL, payload TEXT NOT NULL,
@@ -266,6 +297,8 @@ class ProjectTeam:
                 CREATE TABLE IF NOT EXISTS team_criteria (
                     team_id TEXT NOT NULL, task_id TEXT NOT NULL, id TEXT NOT NULL,
                     description TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(team_id,task_id,id));
+                CREATE TABLE IF NOT EXISTS team_project_artifacts (
+                    team_id TEXT PRIMARY KEY, paths TEXT NOT NULL, revision INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS team_reviews (
                     id TEXT PRIMARY KEY, team_id TEXT NOT NULL, task_id TEXT NOT NULL,
                     publication_id TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
@@ -316,13 +349,17 @@ class ProjectTeam:
 
     @staticmethod
     def _team(db, identity):
-        row = db.execute('SELECT * FROM teams WHERE id=?', (identity,)).fetchone()
+        # Plan data must survive settings replacement and coordinator rebinding.
+        row = db.execute("""SELECT t.*, a.paths AS required_artifacts, a.revision AS required_artifacts_revision
+                            FROM teams t LEFT JOIN team_project_artifacts a ON t.id=a.team_id
+                            WHERE t.id=?""", (identity,)).fetchone()
         if row is None:
             raise ProjectTeamError('missing', '找不到项目组。')
         out = dict(row)
         for key in ('settings', 'coordinator'):
             out[key] = json.loads(out[key])
         out['settings'].setdefault('role_bindings', {})
+        out['required_artifacts'] = json.loads(out['required_artifacts'] or '[]')
         return out
 
     @staticmethod
@@ -334,6 +371,10 @@ class ProjectTeam:
         payload['role'] = normalize_role(payload.get('role', ''))
         payload.setdefault('effort', '')
         payload.setdefault('review_targets', [])
+        payload.setdefault('required_artifacts', [])
+        payload.setdefault('continue_from', '')
+        payload.setdefault('fresh_context', False)
+        payload.setdefault('consult', False)
         return {**payload, **{k: row[k] for k in ('id', 'team_id', 'status', 'revision', 'created_at', 'updated_at')}}
 
     @staticmethod
@@ -443,7 +484,8 @@ class ProjectTeam:
         self._notify()
         return {'restored': True, 'cancel_required': cancel, 'attempt_id': row['id']}
 
-    def bind_attempt(self, team_id, task_id, attempt_id, handle, *, effort_fallback=None):
+    def bind_attempt(self, team_id, task_id, attempt_id, handle, *, effort_fallback=None,
+                     member_binding='', continuation=None):
         """Host-only: bind known identities before a worker can emit tool calls."""
         if not isinstance(handle, dict) or not all(isinstance(handle.get(k), str) and handle[k] for k in ('run_id', 'chat_id')):
             raise ProjectTeamError('ownership', '成员绑定须有run_id/chat_id。')
@@ -464,6 +506,15 @@ class ProjectTeam:
                 details['selection'].update(effective_effort='', effort_reason='启动时可选档位已变化，改用来源默认。')
                 db.execute('UPDATE team_attempts SET route=?,details=? WHERE id=?',
                            (encoded(_public_route(effort_fallback)), encoded(details), attempt_id))
+            if member_binding or continuation is not None:
+                if effort_fallback is None:
+                    details = json.loads(row['details'])
+                details['member_binding'] = member_binding
+                if continuation is not None:
+                    details['continuity'] = {**{k: continuation[k] for k in ('from_task_id','from_attempt_id','reason')
+                                               if k in continuation},
+                                             'status': 'reused' if continuation.get('reused') else 'fresh'}
+                db.execute('UPDATE team_attempts SET details=? WHERE id=?', (encoded(details), attempt_id))
             db.execute('UPDATE team_attempts SET handle=?,updated_at=? WHERE id=?', (encoded(clean), now(), attempt_id))
         return clean
 
@@ -486,8 +537,13 @@ class ProjectTeam:
         latest = rows[0]
         handle = json.loads(latest['handle'])
         if (not context.get('run_id') or handle.get('run_id') != context.get('run_id')
+                or context.get('attempt_id') != latest['id']
                 or handle.get('chat_id') != context.get('chat_id')):
             raise ProjectTeamError('ownership', '成员运行不属于当前任务尝试。')
+        if db.execute('''SELECT 1 FROM team_attempts WHERE team_id=? AND rowid >
+                       (SELECT rowid FROM team_attempts WHERE id=?) AND json_extract(handle,'$.chat_id')=? LIMIT 1''',
+                      (team['id'], latest['id'], context['chat_id'])).fetchone():
+            raise ProjectTeamError('ownership', '该会话已用于新分工，旧执行不能继续操作。')
         if action in PRIVILEGED:
             raise ProjectTeamError('permission', '成员可读取、通信、发布和提议；派发、审核和项目收尾由主负责人处理。')
         if action in ('publish', 'message') and (team['status'] in ('cancelled', 'completed') or latest['status'] not in ACTIVE):
@@ -533,9 +589,15 @@ class ProjectTeam:
 
     def _project_binding(self, db, team):
         binding = {'source_message_id': team['settings'].get('source_message_id', '')}
+        if team.get('required_artifacts_revision'):
+            binding['required_artifacts_revision'] = team['required_artifacts_revision']
         update = self._latest_update(db, team)
         if update:
             binding['user_update_id'] = update['id']
+        decision = db.execute("SELECT MAX(id) FROM team_events WHERE team_id=? AND kind='decision' AND json_extract(payload,'$.affects_delivery')=1",
+                              (team['id'],)).fetchone()[0]
+        if decision:
+            binding['decision_event_id'] = decision
         scope = db.execute("SELECT MAX(id) FROM team_events WHERE team_id=? AND kind='scope_changed'",
                            (team['id'],)).fetchone()[0]
         if scope:
@@ -545,7 +607,8 @@ class ProjectTeam:
     def _matches_binding(self, db, team, publication):
         binding = self._project_binding(db, team)
         return (publication.get('source_message_id', '') == binding['source_message_id']
-                and all(publication.get(k) == binding.get(k) for k in ('user_update_id', 'scope_event_id')))
+                and all(publication.get(k) == binding.get(k)
+                        for k in ('user_update_id', 'scope_event_id', 'required_artifacts_revision', 'decision_event_id')))
 
     def _outdated_review_targets(self, db, team_id, task):
         """Only earlier reports authored by the reviewing member can become stale."""
@@ -627,6 +690,9 @@ class ProjectTeam:
                                          or reviewer_attempt_id == attempt_id))
         # A different coordinator route alone does not prove a bound review report.
         independent = bool(bound and reviewer_route and execution_route and not self_eval)
+        if independent and team['settings'].get('review_policy') == 'upstream':
+            left, right = upstream_key(route), upstream_key(json.loads(report['attempt']['route']))
+            independent = bool(left and right and left != right and publication.get('execution_attempt_id') == attempt_id)
         negatives = db.execute("SELECT COUNT(DISTINCT idempotency_key) FROM team_evaluations WHERE task_id=? AND verdict IN ('needs_revision','rejected')", (task['id'],)).fetchone()[0]
         revision_index = max(attempt['number'] - 1, negatives)
         try:
@@ -714,6 +780,8 @@ class ProjectTeam:
                 attempt.update(selection=details.get('selection', {'source': 'recommend', 'role': None, 'reasons': ['旧尝试未记录选路依据。']}),
                                permission='full', review_targets=details.get('review_targets', []),
                                config_fingerprint=details.get('config_fingerprint'))
+                if details.get('continuity'):
+                    attempt['continuity'] = details['continuity']
                 result = attempt['result']
                 attempt['steps'] = result.get('steps')
                 attempt['usage'] = result.get('usage')
@@ -741,13 +809,29 @@ class ProjectTeam:
             if not team['criteria']:
                 delivery['project_review'] = 'missing_criteria'
                 delivery['warning'] = ('尚未登记项目级验收标准。请按本轮用户目标补充并核验项目标准。'
-                                       if delivery['policy'] == 'verified' or not tasks or team['scope_review_required'] else
+                                       if delivery['policy'] == 'verified' or not tasks or team['scope_review_required'] or team['required_artifacts'] else
                                        '未登记项目级验收标准。仅按分项验收收尾时，请明确说明整体交付未经项目级验收。')
             elif review and review['verdict'] == 'accepted' and review['current']:
                 delivery['project_review'] = 'accepted'
             else:
                 delivery['project_review'] = 'pending'
                 delivery['warning'] = '项目标准尚未对当前成果验收通过。'
+        team['proposals'] = collaboration.proposals(db, identity)
+        team['integration'] = collaboration.integration(team, self._latest_update(db, team))
+        if (team['publication'] and not team['integration']['reviewed'] and team['integration']['merged']
+                and not team['criteria']):
+            team['integration']['note'] = '请在 complete 的 integration_note 中说明已如何对照要求核查最终合稿。'
+        if team['publication'] and (not self._matches_binding(db, team, team['publication']) or
+                (team['publication'].get('integration_note') and not team['criteria']
+                 and team['publication'].get('assembly_inputs') != self._inputs_digest(db, identity, ''))):
+            team['integration'].update(reviewed=False, feedback='', note='要求、范围或成员版本变化，须重新核对整合结果。')
+        if team['status'] == 'completed' and team['publication'] and not team['criteria']:
+            done = db.execute("SELECT payload FROM team_events WHERE team_id=? AND kind='completed' ORDER BY id DESC LIMIT 1",
+                              (identity,)).fetchone()
+            event = json.loads(done['payload']) if done else {}
+            if event.get('publication_id') == team['publication']['id'] and event.get('integration_note'):
+                team['integration'].update(reviewed=True, feedback=event['integration_note'],
+                                           note='已记录负责人对当前合稿的判断。')
         return team
 
     def get(self, identity):
@@ -896,11 +980,25 @@ class ProjectTeam:
                 data.update({k: entry[k] for k in ('title', 'goal', 'dependencies', 'write_scope', 'resources', 'route_id', 'max_steps', 'runtime_seconds', 'role', 'review_targets', 'selection_reason', 'context') if k in entry})
                 if old:
                     data.update({k: old[k] for k in ('scope_change', 'restore_pending') if k in old})
+                data['continue_from'] = _text(entry.get('continue_from', (old or {}).get('continue_from', '')),
+                                              'continue_from', maximum=300)
+                for flag in ('fresh_context', 'consult'):
+                    data[flag] = entry.get(flag, (old or {}).get(flag, False))
+                    if type(data[flag]) is not bool:
+                        raise ProjectTeamError('arguments', flag + ' 须为布尔值。')
+                if data['continue_from'] and (data['continue_from'] == identity or data['fresh_context']):
+                    raise ProjectTeamError('arguments', '续用请填另一任务 ID，或只选 fresh_context 新开。')
                 data['title'] = _text(data.get('title') or data.get('goal'), 'task.title', required=True, maximum=1000)
                 data['goal'] = _text(data.get('goal') or data['title'], 'task.goal', required=True)
                 data['dependencies'] = _strings(data.get('dependencies', []), 'dependencies')
-                data['write_scope'] = _strings(data.get('write_scope', ['*']), 'write_scope')
+                data['write_scope'] = _strings(data.get('write_scope', [] if data['consult'] else ['*']), 'write_scope')
                 data['resources'] = _strings(data.get('resources', []), 'resources')
+                previous_paths = old['required_artifacts'] if old else []
+                data['required_artifacts'] = _required_artifacts(entry.get('required_artifacts', previous_paths))
+                if data['required_artifacts'] != previous_paths:
+                    data['required_artifacts_revision'] = team['revision'] + 1
+                elif old and 'required_artifacts_revision' in old:
+                    data['required_artifacts_revision'] = old['required_artifacts_revision']
                 data['route_id'] = _text(data.get('route_id', ''), 'route_id', maximum=500)
                 data['effort'] = _effort(entry.get('effort', old.get('effort', '') if old else ''))
                 for field in ('role', 'selection_reason', 'context'):
@@ -929,6 +1027,11 @@ class ProjectTeam:
                 data['runtime_seconds'] = _positive(data.get('runtime_seconds'), 'runtime_seconds')
                 previous = self._criteria(db, team['id'], identity) if old else []
                 criteria = previous if entry.get('criteria') is None else entry['criteria']
+                if data['consult']:
+                    if data['required_artifacts'] or data['write_scope'] or data['role'] == 'reviewer':
+                        raise ProjectTeamError('arguments', '咨询只提交观点与依据，不安排写文件或独立审核。')
+                    if entry.get('criteria') is None and not previous:
+                        criteria = [{'description': '针对本次问题给出有依据的意见、取舍或反例。', 'kind': 'judgment'}]
                 if not criteria:
                     raise ProjectTeamError('criteria', '每个任务须有明确验收标准。')
                 criteria = self._checked_criteria(criteria, previous)
@@ -941,6 +1044,10 @@ class ProjectTeam:
                 tasks[identity] = {**data, 'id': identity}
                 updates.append((identity, data, criteria, old))
             for identity, data, _, _ in updates:
+                if data['continue_from']:
+                    prior = tasks.get(data['continue_from'])
+                    if not prior or prior.get('status') == 'withdrawn':
+                        raise ProjectTeamError('arguments', '续用的任务不存在或已移出本组。')
                 for target in data['review_targets']:
                     if target['task_id'] not in tasks or tasks[target['task_id']].get('status') == 'withdrawn':
                         raise ProjectTeamError('review_targets', '审查对象不存在：' + target['task_id'])
@@ -974,6 +1081,12 @@ class ProjectTeam:
                 project_changed = criteria != previous
                 if project_changed:
                     self._replace_criteria(db, team['id'], '', criteria)
+            if 'required_artifacts' in args:
+                paths = _required_artifacts(args['required_artifacts'])
+                if paths != team['required_artifacts']:
+                    db.execute('INSERT OR REPLACE INTO team_project_artifacts VALUES(?,?,?)',
+                               (team['id'], encoded(paths), team['revision'] + 1))
+                    project_changed = True
             if updates or project_changed:
                 self._event(db, team['id'], 'planned', {'task_ids': [x[0] for x in updates]})
         self._notify()
@@ -1046,7 +1159,11 @@ class ProjectTeam:
                 return not requested or resolve_effort(requested, candidate.get('effort_capability'), task, strategy)
 
             candidates = [r for r in pool if compatible(r)] or pool
-            selection = self.select_route(team, task, candidates) if self.select_route else candidates
+            selection = next((r for r in candidates if self._route_key(r) == task.get('preferred_collaborator')), None)
+            if selection:
+                source = 'continuation'
+            else:
+                selection = self.select_route(team, task, candidates) if self.select_route else candidates
             if isinstance(selection, list):
                 selection = next(iter(selection), None)
             selected_key = self._route_key(selection) if isinstance(selection, dict) else selection
@@ -1054,6 +1171,8 @@ class ProjectTeam:
             if route is not None and isinstance(selection, dict):
                 route = {**route, **{k: selection[k] for k in ('recommendation_reasons', 'recommendation_score') if k in selection}}
             reasons = list((route or {}).get('recommendation_reasons') or ['采用候选模型中排名第一的选项。'])
+            if source == 'continuation':
+                reasons = ['沿用符合当前能力和档位的原协作者。']
             if len(candidates) < len(pool):
                 reasons.insert(0, '优先匹配思考强度「' + effort_label(preferred) + '」。' if preferred not in ('', 'auto')
                                else '优先选择支持当前强度的模型。')
@@ -1084,7 +1203,7 @@ class ProjectTeam:
         selection = {'source': source, 'role': role if role in ROLES else None, 'reasons': reasons,
                      'effort_source': origin, 'requested_effort': requested,
                      'effective_effort': level, 'effort_reason': reason + '。'}
-        if role == 'reviewer' and team['settings'].get('review_policy') == 'independent':
+        if role == 'reviewer' and team['settings'].get('review_policy') in ('independent', 'upstream'):
             if not task.get('review_targets'):
                 selection['review_warning'] = '未指定 review_targets，本次报告无法覆盖独立审核对象。'
             elif self._route_key(route) in reviewed_routes:
@@ -1139,8 +1258,15 @@ class ProjectTeam:
                     review = self._review(db, team['id'], identity)
                     if review:
                         task['previous_feedback'] = review
+                    if self.dispatch_guard:
+                        reason = self.dispatch_guard(team)
+                        if reason:
+                            waiting.append({'task_id': identity, 'reason': reason})
+                            continue
                     covered, stale = [], None
-                    reviewed_routes = set()
+                    policy = team['settings'].get('review_policy')
+                    strict_review = policy == 'upstream' and task['role'] == 'reviewer'
+                    reviewed_routes, upstreams = set(), set()
                     for target in task.get('review_targets', []):
                         publication = self._publication(db, team['id'], target['task_id'])
                         if not publication:
@@ -1150,16 +1276,46 @@ class ProjectTeam:
                             stale = '指定版本与当前成果不符，请用 plan 核对并更新 review_targets：' + target['task_id']
                             break
                         covered.append({'task_id': target['task_id'], 'manifest_sha256': publication['manifest_sha256']})
-                        if team['settings'].get('review_policy') == 'independent':
-                            attempt = db.execute('SELECT route FROM team_attempts WHERE team_id=? AND task_id=? ORDER BY number DESC LIMIT 1',
+                        if policy in ('independent', 'upstream'):
+                            attempt = db.execute('SELECT id,route FROM team_attempts WHERE team_id=? AND task_id=? ORDER BY number DESC LIMIT 1',
                                                  (team['id'], target['task_id'])).fetchone()
+                            if strict_review and attempt and publication.get('execution_attempt_id') != attempt['id']:
+                                stale = '当前成果未绑定最近一次执行，请重新发布并验收后再审查。'
+                                break
                             if attempt:
-                                reviewed_routes.add(self._route_key(json.loads(attempt['route'])))
+                                executed = json.loads(attempt['route'])
+                                reviewed_routes.add(self._route_key(executed))
+                                upstreams.add(upstream_key(executed))
+                            elif strict_review:
+                                stale = '异上游审核需要被审任务的实际执行记录。'
+                                break
                     if stale:
                         waiting.append({'task_id': identity, 'reason': stale})
                         continue
                     task['review_targets'] = covered
-                    route, selection_details = self._assignment(team, task, routes, args, reviewed_routes)
+                    candidates = routes
+                    if strict_review:
+                        if not upstreams or '' in upstreams:
+                            waiting.append({'task_id': identity, 'reason': '请绑定审查对象，并核对执行时记录的上游。未知上游不能认定为独立。'})
+                            continue
+                        candidates = [r for r in routes if self._route_key(r) not in reviewed_routes
+                                      and upstream_key(r) and upstream_key(r) not in upstreams]
+                    # A requested collaborator wins over generic recommendations, never over explicit bindings.
+                    continue_id = task['continue_from'] or identity
+                    if (not task['fresh_context'] and task['role'] != 'reviewer' and not args.get('route_id')
+                            and not task['route_id'] and not (team['settings'].get('role_bindings', {}).get(task['role']) or {}).get('route_id')):
+                        previous = db.execute('SELECT route,status FROM team_attempts WHERE team_id=? AND task_id=? ORDER BY number DESC LIMIT 1',
+                                              (team['id'], continue_id)).fetchone()
+                        if previous and previous['status'] == 'returned':
+                            key = self._route_key(json.loads(previous['route']))
+                            if any(self._route_key(r) == key and r.get('available') is not False for r in candidates):
+                                task['preferred_collaborator'] = key
+                    route, selection_details = self._assignment(team, task, candidates, args, reviewed_routes)
+                    if strict_review:
+                        if route is None or route.get('available') is False:
+                            waiting.append({'task_id': identity, 'reason': '未找到符合绑定与授权、且已知上游不同的审查模型。请在成员来源中核对上游或更换绑定。'})
+                            continue
+                        selection_details['reasons'].append('按派发记录核对，审查和执行使用不同的已知上游。')
                     if route is None:
                         waiting.append({'task_id': identity, 'reason': '没有匹配的已允许路线。'}); continue
                     budget = team['settings'].get('budget') or {}
@@ -1179,6 +1335,7 @@ class ProjectTeam:
                     number = db.execute('SELECT COALESCE(MAX(number),0)+1 FROM team_attempts WHERE task_id=?', (identity,)).fetchone()[0]
                     attempt_id, stamp = uuid.uuid4().hex, now()
                     task['criteria'] = self._criteria(db, team['id'], identity)
+                    task['discussions'] = collaboration.feedback_for(db, team['id'], task)
                     if team['settings'].get('delivery_policy') in ('wish', 'verified'):
                         team['criteria'] = self._criteria(db, team['id'], '')
                         team['latest_update'] = self._latest_update(db, team)
@@ -1263,8 +1420,14 @@ class ProjectTeam:
                 clean = {k: result[k] for k in ('status', 'text', 'content', 'steps', 'usage', 'evidence', 'error', 'stop_reason', 'unknown_effect', 'failure_kind', 'error_code', 'error_stage', 'error_http_status', 'http_status', 'interruption_reason', 'duration_ms', 'cash_amount', 'currency') if k in result}
                 if 'text' not in clean and 'content' in clean:
                     clean['text'] = clean['content']
+                prepared = None
+                if status == 'returned':
+                    try:
+                        prepared = self._prepare_return(row, handle)
+                    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, ProjectTeamError):
+                        clean['collection_issue'] = '宿主无法完整核实本次文件或回执。请检查必交路径和原回复，补充发布。'
                 with self._db(True) as db:
-                    current = db.execute('SELECT status,result FROM team_attempts WHERE id=?', (row['id'],)).fetchone()
+                    current = db.execute('SELECT status,result,handle FROM team_attempts WHERE id=?', (row['id'],)).fetchone()
                     if current['status'] not in ('running', 'stopping', 'interrupted'):
                         continue
                     if current['status'] == status and current['result'] == encoded(clean):
@@ -1277,6 +1440,11 @@ class ProjectTeam:
                     task = self._task(db, row['team_id'], row['task_id'])
                     latest = db.execute('SELECT MAX(number) FROM team_attempts WHERE task_id=?', (row['task_id'],)).fetchone()[0]
                     if row['number'] == latest and (task['status'] in ACTIVE or task['status'] == 'interrupted'):
+                        if (prepared and current['status'] == 'running' and current['handle'] == row['handle']
+                                and task['status'] == 'running' and task['revision'] == prepared[0]
+                                and self._team(db, row['team_id'])['status'] in ('active', 'paused')
+                                and (self._publication(db, row['team_id'], row['task_id']) or {}).get('id') == prepared[1]):
+                            self._record_publication(db, row['team_id'], row['task_id'], handle['run_id'], prepared[2])
                         db.execute('UPDATE team_tasks SET status=?,revision=revision+1,updated_at=? WHERE id=?', (status, now(), row['task_id']))
                     self._event(db, row['team_id'], 'attempt_settled', {'task_id': row['task_id'], 'attempt_id': row['id'], 'status': status})
                     pending = db.execute("SELECT 1 FROM team_attempts WHERE team_id=? AND status IN ('starting','running','stopping','interrupted') LIMIT 1", (row['team_id'],)).fetchone()
@@ -1306,8 +1474,8 @@ class ProjectTeam:
         if not isinstance(raw, list) or any(not isinstance(x, dict) for x in raw):
             raise ProjectTeamError('artifacts', 'artifacts须为文件列表。')
         if not raw:
-            return []
-        if self.verify_artifacts:
+            checked = []
+        elif self.verify_artifacts:
             checked = self.verify_artifacts(context, raw, target)
         else:
             workspace = team['settings'].get('workspace')
@@ -1322,6 +1490,8 @@ class ProjectTeam:
                     path.relative_to(root)
                 except ValueError:
                     raise ProjectTeamError('artifacts', '产物不在已绑定项目目录内。') from None
+                if not path.is_file():
+                    raise ProjectTeamError('artifacts', '请提交项目内实际存在的文件。')
                 sha = hashlib.sha256()
                 with path.open('rb') as stream:
                     for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -1332,7 +1502,28 @@ class ProjectTeam:
                        or not isinstance(a.get('sha256'), str) or len(a['sha256']) != 64
                        or any(c not in '0123456789abcdef' for c in a['sha256']) for a in checked)):
             raise ProjectTeamError('artifacts', '宿主未返回全部产物的实际路径与SHA256。')
+        if target.get('required_artifacts'):
+            # Match verified paths, never labels or claimed input paths. The runtime
+            # records relative paths while the standalone verifier returns absolute ones.
+            workspace = team['settings'].get('workspace')
+            root = Path(workspace).resolve() if workspace else None
+            paths = set()
+            for item in checked:
+                path = Path(item['path'])
+                if root and path.is_absolute() and path.is_relative_to(root):
+                    path = path.relative_to(root)
+                paths.add(path)
+            missing = [name for name in target['required_artifacts'] if Path(name) not in paths]
+            if missing:
+                raise ProjectTeamError('required_artifacts', f'清单缺少 {len(missing)} 个必交文件，请补齐后重新发布：'
+                                       + '、'.join(missing[:10]))
         return json.loads(encoded(checked))
+
+    @staticmethod
+    def _latest_execution(db, team_id, task_id):
+        row = db.execute('SELECT id FROM team_attempts WHERE team_id=? AND task_id=? ORDER BY number DESC LIMIT 1',
+                         (team_id, task_id)).fetchone()
+        return row['id'] if row else ''
 
     def _publish(self, context, args):
         with self._db() as db:
@@ -1341,18 +1532,35 @@ class ProjectTeam:
             if own and task_id != own['id']:
                 raise ProjectTeamError('permission', '成员只能发布自己任务的成果。')
             target = self._task(db, team['id'], task_id) if task_id else team
+            execution_id = ''
             if not task_id:
                 binding = self._project_binding(db, team)
+            else:
+                # A coordinator may register a member's output on their behalf.
+                latest = self._latest_execution(db, team['id'], task_id)
+                execution_id = context.get('attempt_id') if own else latest
         summary = _text(args.get('summary', ''), 'summary', required=True)
         artifacts = self._verified_artifacts(context, args.get('artifacts', []), target, team)
         evidence = self._verified_evidence(context, args.get('evidence', []), target)
         payload = {'summary': summary, 'artifacts': artifacts, 'evidence': evidence}
         if not task_id:
             payload.update(binding)
+            if 'integration_note' in args:
+                payload['integration_note'] = _text(args['integration_note'], 'integration_note', required=True)
+        elif target.get('required_artifacts_revision'):
+            payload['required_artifacts_revision'] = target['required_artifacts_revision']
         with self._db(True) as db:
             current, own = self._authorize(db, context, 'publish')
-            if task_id and self._task(db, team['id'], task_id)['status'] == 'withdrawn':
-                raise ProjectTeamError('state', '已移出任务不能发布成果，请先恢复。')
+            if task_id:
+                task = self._task(db, team['id'], task_id)
+                if execution_id != self._latest_execution(db, team['id'], task_id):
+                    raise ProjectTeamError('version', '发布期间执行成员已变化，请核对本次成果后再发布。')
+                if execution_id:
+                    payload['execution_attempt_id'] = execution_id
+                if task['status'] == 'withdrawn':
+                    raise ProjectTeamError('state', '已移出任务不能发布成果，请先恢复。')
+                if task.get('required_artifacts_revision') != target.get('required_artifacts_revision'):
+                    raise ProjectTeamError('version', '发布期间必交文件已调整，请核对后重新发布。')
             if not task_id and binding != self._project_binding(db, current):
                 raise ProjectTeamError('version', '发布期间用户要求已更新，请核对补充后重新发布。')
             if current['status'] in ('cancelling', 'cancelled', 'completed'):
@@ -1368,14 +1576,9 @@ class ProjectTeam:
                         raise ProjectTeamError('review_targets', '审查对象已更新，须重新安排针对当前版本的审查：' + covered['task_id'])
                 payload['review_targets'] = targets
                 payload['reviewer_attempt_id'] = attempt['id']
-            version = db.execute('SELECT COALESCE(MAX(version),0)+1 FROM team_publications WHERE team_id=? AND task_id=?', (team['id'], task_id)).fetchone()[0]
-            identity, stamp = uuid.uuid4().hex, now()
-            fingerprint = digest({'version': version, **payload})
-            db.execute('INSERT INTO team_publications VALUES(?,?,?,?,?,?,?,?)',
-                       (identity, team['id'], task_id, version, fingerprint, encoded(payload), context.get('run_id', ''), stamp))
-            invalidated = self._invalidate(db, team['id'], task_id) if task_id else []
-            self._event(db, team['id'], 'published', {'task_id': task_id, 'publication_id': identity, 'manifest_sha256': fingerprint, 'invalidated': invalidated})
-            publication = self._publication(db, team['id'], task_id)
+            if not task_id:
+                payload['assembly_inputs'] = self._inputs_digest(db, team['id'], '')
+            publication, invalidated = self._record_publication(db, team['id'], task_id, context.get('run_id', ''), payload)
         self._notify()
         return {'publication': publication, 'revision': self.get(team['id'])['revision'], 'invalidated': invalidated}
 
@@ -1395,8 +1598,14 @@ class ProjectTeam:
                 raise ProjectTeamError('state', '已移出任务不能修改验收，请先恢复。')
             if task_id and target['status'] in ACTIVE | {'interrupted'}:
                 raise ProjectTeamError('state', '原运行尚未可靠结算；不能通过审核修改其状态或启动返工。')
+            if (verdict == 'accepted' and publication
+                    and publication.get('required_artifacts_revision') != target.get('required_artifacts_revision')):
+                raise ProjectTeamError('version', '必交文件已调整，请按当前清单重新发布后再验收。')
             if not task_id and verdict == 'accepted' and publication and not self._matches_binding(db, team, publication):
                 raise ProjectTeamError('version', '用户要求或范围已更新，请核对并重新发布本轮项目成果再验收。')
+            if (task_id and verdict == 'accepted' and publication
+                    and publication.get('execution_attempt_id', '') != self._latest_execution(db, team['id'], task_id)):
+                raise ProjectTeamError('version', '旧成果不属于最近一次执行，请核对当前交付并重新发布后验收。')
             if task_id and verdict == 'accepted' and target['status'] == 'needs_revision':
                 latest_attempt = db.execute('SELECT * FROM team_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (task_id,)).fetchone()
                 unresolved = db.execute("SELECT 1 FROM team_attempts WHERE task_id=? AND status IN ('starting','running','stopping','interrupted') LIMIT 1", (task_id,)).fetchone()
@@ -1405,8 +1614,11 @@ class ProjectTeam:
                     raise ProjectTeamError('state', '复审须有可靠返回的最近运行，且不能遗留活动或状态不明的执行。')
                 recheck_attempt = dict(latest_attempt)
         if verdict == 'accepted':
-            if not publication or args.get('manifest_sha256') != publication['manifest_sha256']:
-                raise ProjectTeamError('version', 'accepted须绑定已回读的当前成果manifest_sha256。')
+            # A local version number plus the CAS revision pins the exact same manifest.
+            if (not publication or ('manifest_sha256' not in args and 'version' not in args)
+                    or ('manifest_sha256' in args and args['manifest_sha256'] != publication['manifest_sha256'])
+                    or ('version' in args and (type(args['version']) is not int or args['version'] != publication['version']))):
+                raise ProjectTeamError('version', 'accepted 须绑定当前成果 version 或 manifest_sha256。')
             if task_id and target['status'] not in ('returned', 'needs_review', 'accepted') and recheck_attempt is None:
                 raise ProjectTeamError('state', '运行未结算或失败的任务不能验收为accepted。')
             if recheck_attempt is not None and self.inspect_run:
@@ -1421,6 +1633,9 @@ class ProjectTeam:
             if [(a['path'], a['sha256']) for a in actual] != [(a['path'], a['sha256']) for a in publication['artifacts']]:
                 raise ProjectTeamError('version', '产物文件已变化；请重新publish当前版本再审核。')
         reports = args.get('criteria', [])
+        if (verdict == 'accepted' and 'criteria' not in args and len(criteria) == 1
+                and criteria[0]['kind'] == 'judgment' and args.get('note')):
+            reports = [{'id': criteria[0]['id'], 'status': 'passed', 'reason': args['note']}]
         if not isinstance(reports, list):
             raise ProjectTeamError('arguments', 'criteria须为列表。')
         definitions = {c['id']: c for c in criteria}
@@ -1433,7 +1648,20 @@ class ProjectTeam:
             if status not in ('passed', 'failed', 'not_run'):
                 raise ProjectTeamError('criteria', '标准状态须为passed/failed/not_run。')
             reason = _text(report.get('reason', ''), 'criterion.reason')
-            evidence = self._verified_evidence(context, report.get('evidence', []), target)
+            refs = report.get('evidence', [])
+            indices = report.get('evidence_indices', [])
+            if not isinstance(indices, list) or not isinstance(refs, list):
+                raise ProjectTeamError('evidence', 'evidence_indices 和 evidence 须为列表。')
+            selected = []
+            for index in indices:
+                if type(index) is not int or not publication or not 0 <= index < len(publication['evidence']):
+                    raise ProjectTeamError('evidence', '请指定当前成果中存在的回执编号。')
+                original = publication['evidence'][index]
+                selected.append({k: original[k] for k in ('message_id', 'call_id')})
+            evidence = self._verified_evidence(context, selected + refs, target)
+            for index, actual in zip(indices, evidence):
+                if actual.get('receipt_sha256') != publication['evidence'][index].get('receipt_sha256'):
+                    raise ProjectTeamError('version', '发布后的工具回执已变动，请重新核对。')
             if status == 'passed':
                 if definitions[report['id']]['kind'] == 'objective' and not any(e.get('successful') is True for e in evidence):
                     raise ProjectTeamError('evidence', '客观标准通过须有宿主核对的实际证据。')
@@ -1486,6 +1714,113 @@ class ProjectTeam:
             self._event(db, team['id'], 'reviewed', {'task_id': task_id, 'verdict': verdict})
         self._notify()
         return self.get(team['id'])
+
+    def _decide(self, context, args):
+        identity = _text(args.get('proposal_id'), 'proposal_id', required=True, maximum=300)
+        status = args.get('status')
+        labels = {'accepted': '采纳', 'declined': '不采纳', 'deferred': '暂缓'}
+        if not isinstance(status, str) or status not in labels:
+            raise ProjectTeamError('arguments', '决定须为 accepted、declined 或 deferred。')
+        reason = _text(args.get('reason'), 'reason', required=True)
+        with self._db(True) as db:
+            team, _ = self._authorize(db, context, 'decide')
+            self._cas(team, args)
+            if team['status'] not in ('active', 'paused'):
+                raise ProjectTeamError('state', '请在活动或暂停的项目中处理建议。')
+            row = db.execute("SELECT * FROM team_messages WHERE team_id=? AND id=? AND kind='proposal'",
+                             (team['id'], identity)).fetchone()
+            if not row:
+                raise ProjectTeamError('missing', '未找到本项目组的建议。')
+            previous = db.execute('SELECT status FROM team_decisions WHERE team_id=? AND proposal_id=?',
+                                  (team['id'], identity)).fetchone()
+            affects_delivery = status == 'accepted' or bool(previous and previous[0] == 'accepted')
+            sender = row['from_task_id']
+            message_id = uuid.uuid4().hex
+            text = f"{labels[status]}建议 {identity}。{reason}"
+            db.execute("INSERT INTO team_messages VALUES(?,?,?,?,?,?,?,?)",
+                       (message_id, team['id'], '', sender, 'decision', text, context.get('run_id', ''), now()))
+            db.execute("INSERT OR REPLACE INTO team_decisions VALUES(?,?,?,?,?)",
+                       (team['id'], identity, status, reason, message_id))
+            self._event(db, team['id'], 'decision', {'proposal_id': identity, 'message_id': message_id,
+                                                       'to_task_id': sender, 'status': status,
+                                                       'affects_delivery': affects_delivery})
+        self._notify()
+        return self.get(team['id'])
+
+    def _assign(self, context, args):
+        """Append and launch only these new tasks. Replaying cannot mutate an earlier assignment."""
+        if set(args) - {'tasks', 'expected_revision'} or not isinstance(args.get('tasks'), list) or not args['tasks']:
+            raise ProjectTeamError('arguments', 'assign 只接受非空 tasks 和可选 expected_revision，修改已有任务请用 plan。')
+        entries = []
+        for entry in args['tasks']:
+            if not isinstance(entry, dict):
+                raise ProjectTeamError('arguments', '任务须为对象。')
+            item = {**entry, 'id': entry.get('id') or uuid.uuid4().hex}
+            if not item.get('title') and isinstance(item.get('goal'), str):
+                # A detailed creative brief is the goal, not a multi-page chat title.
+                item['title'] = self._short(' '.join(item['goal'].split()), 90)
+            entries.append(item)
+        with self._dispatch_lock:
+            with self._db() as db:
+                team, _ = self._authorize(db, context, 'assign')
+                if 'expected_revision' in args:
+                    self._cas(team, args)
+                if team['status'] != 'active' or self.start_task is None:
+                    raise ProjectTeamError('state', '当前项目组不能派发新成员。')
+                for entry in entries:
+                    identity = _text(entry['id'], 'task.id', required=True, maximum=300)
+                    if db.execute("SELECT 1 FROM team_tasks WHERE id=?", (identity,)).fetchone():
+                        raise ProjectTeamError('arguments', '任务 ID 已存在。请查看原任务，修改请用 plan。')
+            self._plan(context, {'tasks': entries, 'expected_revision': team['revision']})
+            return self._dispatch(context, {'task_ids': [e['id'].strip() for e in entries]})
+
+    def _prepare_return(self, row, handle):
+        """Collect before the settlement transaction; never run file I/O under a team write lock."""
+        if self.collect_delivery is None or row['status'] != 'running':
+            return None
+        with self._db() as db:
+            team = self._team(db, row['team_id'])
+            task = self._task(db, team['id'], row['task_id'])
+            prior = self._publication(db, team['id'], task['id'])
+            if (task['status'] != 'running' or team['status'] not in ('active', 'paused')
+                    or (prior and prior.get('execution_attempt_id') == row['id'])
+                    or self._latest_execution(db, team['id'], task['id']) != row['id']):
+                return None
+            if task['role'] == 'reviewer' and task['review_targets']:
+                # An independent report must be published by the live reviewer.
+                return None
+        candidate = self.collect_delivery(self.store, handle, task, team['settings'].get('workspace'))
+        if not candidate:
+            return None
+        context = {'team_id': team['id'], 'task_id': task['id'], 'attempt_id': row['id'],
+                   'chat_id': handle['chat_id'], 'run_id': handle['run_id'], 'project_id': team['project_id']}
+        files = self._verified_artifacts(context, candidate['artifacts'], task, team)
+        refs = [ref for ref in candidate['evidence'] if ref.get('message_id') == handle['message_id']]
+        evidence = []
+        for ref in refs:
+            try:
+                evidence.extend(self._verified_evidence(context, [ref], task))
+            except (ValueError, OSError, ProjectTeamError):
+                continue  # Optional references can expire independently; never accept an unchecked receipt.
+        payload = {'summary': _text(candidate['summary'], 'summary', required=True), 'artifacts': files,
+                   'evidence': [r for r in evidence if r.get('successful') is True], 'collected_by_host': True,
+                   'execution_attempt_id': row['id']}
+        if task.get('required_artifacts_revision'):
+            payload['required_artifacts_revision'] = task['required_artifacts_revision']
+        return (task['revision'], (prior or {}).get('id'), payload)
+
+    def _record_publication(self, db, team_id, task_id, run_id, payload):
+        version = db.execute('SELECT COALESCE(MAX(version),0)+1 FROM team_publications WHERE team_id=? AND task_id=?',
+                             (team_id, task_id)).fetchone()[0]
+        identity = uuid.uuid4().hex
+        fingerprint = digest({'version': version, **payload})
+        db.execute('INSERT INTO team_publications VALUES(?,?,?,?,?,?,?,?)',
+                   (identity, team_id, task_id, version, fingerprint, encoded(payload), run_id, now()))
+        invalidated = self._invalidate(db, team_id, task_id) if task_id else []
+        self._event(db, team_id, 'published', {'task_id': task_id, 'publication_id': identity,
+                    'manifest_sha256': fingerprint, 'invalidated': invalidated,
+                    'collected_by_host': bool(payload.get('collected_by_host'))})
+        return self._publication(db, team_id, task_id), invalidated
 
     def _message(self, context, args):
         text = _text(args.get('text'), 'text', required=True)
@@ -1545,18 +1880,41 @@ class ProjectTeam:
             current_tasks = [t for t in state['tasks'] if t['status'] != 'withdrawn']
             if any(t['status'] != 'accepted' for t in current_tasks):
                 raise ProjectTeamError('acceptance', '仍有任务未通过验收。')
-            if team['settings'].get('review_policy') == 'independent':
-                execution_tasks = [t for t in current_tasks if t.get('role') != 'reviewer' and t['attempts']]
+            policy = team['settings'].get('review_policy')
+            if policy in ('independent', 'upstream'):
+                # Changing a task's label after delivery cannot turn ordinary work
+                # into an audit. Only a report from the assigned reviewer, bound
+                # to actual review targets, is exempt from needing its own audit.
+                def reviewer_report(task):
+                    latest = task['attempts'][-1]
+                    report = task.get('publication') or {}
+                    return (task.get('role') == 'reviewer' and latest['selection'].get('role') == 'reviewer'
+                            and latest['status'] == 'returned' and report.get('reviewer_attempt_id') == latest['id']
+                            and bool(latest['review_targets']) and report.get('review_targets') == latest['review_targets'])
+
+                execution_tasks = [t for t in current_tasks if t['attempts'] and not reviewer_report(t)]
                 missing = []
                 for task in execution_tasks:
                     attempt = task['attempts'][-1]
+                    if policy == 'upstream' and (task.get('publication') or {}).get('execution_attempt_id') != attempt['id']:
+                        missing.append(task['id'])
+                        continue
                     reports = self._bound_reports(db, team['id'], task['id'], task['publication']['manifest_sha256']) if task['publication'] else []
-                    if not any(self._route_key(json.loads(r['attempt']['route'])) != self._route_key(attempt['route'])
-                               and json.loads(r['attempt']['handle']).get('run_id') != attempt['handle'].get('run_id')
-                               and r['attempt']['id'] != attempt['id'] for r in reports):
+                    def independent(report):
+                        audit = report['attempt']
+                        route = json.loads(audit['route'])
+                        if policy == 'upstream':
+                            left, right = upstream_key(attempt['route']), upstream_key(route)
+                            if not left or not right or left == right:
+                                return False
+                        return (self._route_key(route) != self._route_key(attempt['route'])
+                                and json.loads(audit['handle']).get('run_id') != attempt['handle'].get('run_id')
+                                and audit['id'] != attempt['id'])
+                    if not any(independent(r) for r in reports):
                         missing.append(task['id'])
                 if not execution_tasks or missing:
-                    raise ProjectTeamError('acceptance', '独立审核缺少路线不同的 reviewer 报告覆盖当前产物：' + ('、'.join(missing) or '尚无绑定审查对象的执行任务'))
+                    reason = '异上游审核缺少已知上游不同的 reviewer 报告覆盖当前产物：' if policy == 'upstream' else '独立审核缺少路线不同的 reviewer 报告覆盖当前产物：'
+                    raise ProjectTeamError('acceptance', reason + ('、'.join(missing) or '尚无绑定审查对象的执行任务'))
             publication, review = state['publication'], state['review']
             if not publication:
                 raise ProjectTeamError('acceptance', '须先发布项目最终成果。')
@@ -1565,12 +1923,17 @@ class ProjectTeam:
             if state['criteria']:
                 if not review or review['verdict'] != 'accepted' or not review['current']:
                     raise ProjectTeamError('acceptance', '项目标准尚未对当前成果验收通过。')
+            elif state['required_artifacts']:
+                raise ProjectTeamError('acceptance', '已指定项目必交文件，请登记项目标准并验收最终成果。')
             elif state['scope_review_required']:
                 raise ProjectTeamError('acceptance', '移出或恢复任务后须按当前范围登记并通过项目级验收。')
             elif team['settings'].get('delivery_policy') == 'verified':
                 raise ProjectTeamError('acceptance', 'verified 要求项目级验收。请用 plan 登记项目 criteria 并对当前成果执行 review。')
             elif not current_tasks:
                 raise ProjectTeamError('acceptance', '独立完成也须登记并通过项目标准。')
+            integration_note = _text(args.get('integration_note', ''), 'integration_note')
+            if not state['criteria'] and state['integration']['merged'] and not state['integration']['reviewed'] and not integration_note:
+                raise ProjectTeamError('acceptance', '已合并多位成员的成果，请核对最终稿与最新要求，在 complete 的 integration_note 说明检查结果与取舍。')
         for target in [state, *current_tasks]:
             publication = target['publication']
             if not publication:
@@ -1582,7 +1945,8 @@ class ProjectTeam:
             current, _ = self._authorize(db, context, 'complete')
             self._cas(current, args)
             db.execute("UPDATE teams SET status='completed' WHERE id=?", (team['id'],))
-            self._event(db, team['id'], 'completed', {'publication_id': state['publication']['id'], 'user_confirmed': False})
+            self._event(db, team['id'], 'completed', {'publication_id': state['publication']['id'],
+                        'integration_note': integration_note, 'user_confirmed': False})
         self._notify()
         return self.get(team['id'])
 
@@ -1656,7 +2020,7 @@ class ProjectTeam:
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50:
             raise ProjectTeamError('arguments', '分页须为offset>=0、limit=1..50。')
         section = args.get('section', 'tasks')
-        if section not in ('tasks', 'messages', 'attempts', 'publication', 'criteria', 'events', 'evidence', 'scope', 'routes'):
+        if section not in ('proposals', 'integration', 'tasks', 'messages', 'attempts', 'publication', 'criteria', 'required_artifacts', 'events', 'evidence', 'scope', 'routes'):
             raise ProjectTeamError('arguments', '不支持的项目组资料section。')
         task_id = args.get('task_id') or ''
         target = next((t for t in state['tasks'] if t['id'] == task_id), None) if task_id else state
@@ -1669,13 +2033,35 @@ class ProjectTeam:
 
         def publication(value):
             return ({k: value[k] for k in ('id', 'version', 'manifest_sha256', 'created_at',
-                                            'source_message_id', 'user_update_id', 'scope_event_id') if k in value} |
+                                            'source_message_id', 'user_update_id', 'scope_event_id', 'collected_by_host') if k in value} |
                     {'summary': self._short(value['summary']), 'artifact_count': len(value['artifacts']),
                      'evidence_count': len(value['evidence']),
                      'read_args': {'action': 'overview', 'args': {'section': 'publication', 'task_id': value['task_id']}}}) if value else None
 
+        def required_files(value, identity=''):
+            paths = value['required_artifacts']
+            if not paths:
+                return {}
+            return {'required_artifacts': [self._short(p, 300) for p in paths[:3]],
+                    'required_artifacts_count': len(paths),
+                    'required_artifacts_read_args': {'action': 'overview', 'args': {
+                        'section': 'required_artifacts', 'task_id': identity}}}
+
         def task(value):
             item = {k: value.get(k) for k in ('id', 'title', 'status', 'revision', 'route_id', 'effort', 'input_stale', 'review_targets')}
+            item.update(required_files(value, value['id']))
+            if value.get('consult'):
+                item['consult'] = True
+            if value.get('continue_from'):
+                item['continue_from'] = value['continue_from']
+            if value['attempts'] and 'continuity' in value['attempts'][-1]:
+                item['continuity'] = value['attempts'][-1]['continuity']
+            if (value['publication'] and value['attempts']
+                    and value['publication'].get('execution_attempt_id') != value['attempts'][-1]['id']):
+                item['republish_required'] = True
+            if value['status'] in ('returned', 'needs_review'):
+                item['criteria'] = [{**c, 'description': self._short(c['description'], 300)}
+                                    for c in value['criteria'][:4]]
             if value.get('outdated_review_targets'):
                 item['outdated_review_targets'] = value['outdated_review_targets']
             if value.get('scope_change'):
@@ -1694,6 +2080,7 @@ class ProjectTeam:
         routes = [r for r in self._routes(state) if r.get('available') is not False]
         result = {'self': self._self_view(state, context),
                   **{k: state[k] for k in ('id', 'chat_id', 'project_id', 'status', 'revision', 'last_event')}}
+        result.update(required_files(state))
         if 'delivery' in state:
             result['delivery'] = state['delivery']
         if 'wait_reason' in state:
@@ -1712,7 +2099,27 @@ class ProjectTeam:
                                  'text': self._short(m['text'], 500), 'text_chars': len(m['text']),
                                  'read_args': {'action': 'overview', 'args': {'section': 'messages', 'message_id': m['id']}}}
                                 for m in state['messages'][-3:]], message_count=len(state['messages']))
-        if section == 'tasks':
+        if not (context or {}).get('task_id') and section in ('tasks', 'publication'):
+            changed = None
+            after = args.get('after_event')
+            if type(after) is int and after >= 0:
+                with self._db() as db:
+                    changed = {json.loads(r['payload']).get('task_id') for r in db.execute(
+                        'SELECT payload FROM team_events WHERE team_id=? AND id>? AND id<=?',
+                        (state['id'], after, state['last_event']))}
+            result['briefing'] = collaboration.digest_view(state, changed)
+        if section == 'proposals':
+            values = [p for p in state['proposals'] if not task_id or p['task_id'] == task_id]
+            entries = [collaboration.proposal_preview(p) for p in values[offset:offset + limit]]
+            result['proposals'] = entries
+        elif section == 'integration':
+            info = state['integration']
+            values = info['changes']
+            entries = values[offset:offset + limit]
+            result['integration'] = entries
+            result['assessment'] = {**{k: info[k] for k in ('merged', 'note', 'requires_review', 'reviewed', 'pending_proposals')},
+                                    'latest_update': self._short(info['latest_update']), 'feedback': self._short(info['feedback'])}
+        elif section == 'tasks':
             values = [target] if task_id else state['tasks']
             entries = [task(t) for t in values[offset:offset + limit]]
             if task_id:
@@ -1726,7 +2133,10 @@ class ProjectTeam:
             values = state['messages']
             if args.get('current_updates') is True:
                 source = state['settings'].get('source_message_id')
-                values = [m for m in values if source and m['kind'] == 'user_update' and m['id'].startswith(source + '.')]
+                # Earlier acknowledged notes are context only. Acceptance and
+                # scope changes stay bound to this actual retry message.
+                prefixes = tuple(s + '.' for s in [source, *state['settings'].get('retry_sources', [])] if s)
+                values = [m for m in values if m['kind'] == 'user_update' and m['id'].startswith(prefixes)]
             if args.get('message_id'):
                 values = [m for m in values if m['id'] == args['message_id']]
                 if not values:
@@ -1754,6 +2164,10 @@ class ProjectTeam:
                                 for a in values[offset:offset + limit]]
             entries = result['attempts']
             for item, attempt in zip(entries, values[offset:offset + limit]):
+                if attempt.get('continuity'):
+                    item['continuity'] = attempt['continuity']
+                if attempt['result'].get('collection_issue'):
+                    item['collection_issue'] = attempt['result']['collection_issue']
                 if attempt['result'].get('evidence'):
                     item['evidence_read_args'] = {'action': 'overview', 'args': {
                         'section': 'evidence', 'task_id': task_id, 'attempt_id': attempt['id']}}
@@ -1778,6 +2192,12 @@ class ProjectTeam:
                 result['summary_page'] = self._text_page(value['summary'], args)
             entries = values[offset:offset + limit]
             result['artifacts' if section == 'publication' else 'evidence'] = entries
+        elif section == 'required_artifacts':
+            values = target['required_artifacts']
+            entries = values[offset:offset + limit]
+            result['required_artifacts'] = entries
+            result['required_artifacts_count'] = len(values)
+            result.pop('required_artifacts_read_args', None)
         elif section == 'criteria':
             values = target['criteria']
             if args.get('criterion_id'):
@@ -1843,6 +2263,12 @@ class ProjectTeam:
 
     def call(self, context, action, args=None):
         args = args or {}
+        # A read-only discovery request can identify itself from the registered run
+        # even when an old client omits or mislabels the attempt. Never trust that label.
+        if action in ('overview', 'wait') and isinstance(context, dict) and context.get('task_id') and context.get('run_id'):
+            bound = self.context_for_chat(context.get('chat_id'), context['run_id'])
+            if bound and bound.get('task_id') == context['task_id']:
+                context = {**context, 'attempt_id': bound['attempt_id']}
         raw = self._call(context, action, args)
         if isinstance(raw, dict) and 'tasks' in raw and 'last_event' in raw:
             # Mutations consume their own task_id, not a view selector.
@@ -1874,6 +2300,10 @@ class ProjectTeam:
             team, _ = self._authorize(db, context, action)
         if action == 'overview':
             return self.tick(team['id']) or self.get(team['id'])
+        if action == 'assign':
+            return self._assign(context, args)
+        if action == 'decide':
+            return self._decide(context, args)
         if action == 'plan':
             return self._plan(context, args)
         if action == 'dispatch':

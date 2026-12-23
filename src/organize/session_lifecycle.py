@@ -8,8 +8,12 @@ from organization_store import keys, text, identity, boolean, pagination, now, F
 
 def migrate(store):
     with store._connection() as db:
+        # A host and a freshly started worker can see the old schema concurrently.
+        db.execute('BEGIN IMMEDIATE')
         columns = {r['name'] for r in db.execute('PRAGMA table_info(chats)')}
-        for name, declaration in [('title_source', "TEXT NOT NULL DEFAULT 'unknown'"), ('title_revision', 'INTEGER NOT NULL DEFAULT 0'), ('title_source_message_id', "TEXT NOT NULL DEFAULT ''"), ('session_accepted_message_id', "TEXT NOT NULL DEFAULT ''")]:
+        for name, declaration in [('title_source', "TEXT NOT NULL DEFAULT 'unknown'"), ('title_revision', 'INTEGER NOT NULL DEFAULT 0'),
+                                  ('title_locked', 'INTEGER NOT NULL DEFAULT 0 CHECK (title_locked IN (0,1))'),
+                                  ('title_source_message_id', "TEXT NOT NULL DEFAULT ''"), ('session_accepted_message_id', "TEXT NOT NULL DEFAULT ''")]:
             if name not in columns:
                 db.execute('ALTER TABLE chats ADD COLUMN '+name+' '+declaration)
 
@@ -82,10 +86,10 @@ PRIOR_MESSAGES_CHECKED = 30
 def retitle_placeholder(db, chat, message_id):
     """The chat's first human message with real content names it, whatever the current title came from
     (placeholder, continuation, import or a rename): titles are not protected as "manual".
-    Left alone: titles already named from content ('auto': first message or the assistant), and chats
+    Left alone: explicitly locked titles, titles already named from content ('auto': first message or the assistant), and chats
     that already had a substantive message, so a long conversation is not renamed by a later message."""
-    current = db.execute('SELECT title_source,title_revision FROM chats WHERE id=?', (chat['id'],)).fetchone()
-    if current is None or current['title_source'] == 'auto':
+    current = db.execute('SELECT title_source,title_revision,title_locked FROM chats WHERE id=?', (chat['id'],)).fetchone()
+    if current is None or current['title_locked'] or current['title_source'] == 'auto':
         return
     row = db.execute('SELECT content FROM messages WHERE id=?', (message_id,)).fetchone()
     title = provisional_title(row['content'] if row else '')
@@ -133,8 +137,8 @@ def bound_chat(store, db, chat_id, project_id):
 
 def title_change(db, chat, title, revision, source):
     title = text(title,'标题',200,False)
-    # The title's provenance is metadata, not a permanent rename lock. Any
-    # established title can be refined, but only against the queried version.
+    if chat['title_locked']:
+        raise ValueError('用户已固定标题，请保留标题，其他会话整理操作可单独提交。')
     if chat['title_source'] != 'placeholder' and revision is None:
         raise ValueError('修改已有标题需要 title_revision；先查询当前版本。')
     if revision is not None and (type(revision) is not int or revision!=chat['title_revision']):
@@ -227,7 +231,8 @@ def organize(native, args, *, work=None):
             elif work.get('work_path') or work.get('work_node'):
                 changed.append('work_node')
     return {**tree,'chat_id':chat['id'],'title':chat['title'],'title_source':chat['title_source'],'title_revision':chat['title_revision'],
-            'title_editable':True,'title_revision_required':chat['title_source']!='placeholder',
+            'title_editable':not chat['title_locked'],'title_locked':bool(chat['title_locked']),
+            'title_revision_required':chat['title_source']!='placeholder',
             'title_source_message_id':chat['title_source_message_id'],'attribution':attribution,'formal_item':formal,'formal_items':candidates,'changed':changed}
 
 
@@ -242,11 +247,12 @@ def inventory(native,args):
     store = native.store
     with store.organization.connection() as db:
         bound_chat(store,db,native.chat_id,native.project_id)
-        rows = db.execute("""SELECT c.id,c.project_id,c.title,c.title_source,c.title_revision,c.title_source_message_id,c.created_at,c.updated_at,c.archived,p.name AS project_name,l.item_id FROM chats c JOIN projects p ON p.id=c.project_id LEFT JOIN organization_chats l ON l.chat_id=c.id WHERE c.origin='human' AND (? OR c.project_id=?) AND (? OR c.archived=0) AND (?='' OR instr(lower(c.title||' '||p.name),?)>0) ORDER BY c.created_at,c.id LIMIT ? OFFSET ?""",(all_projects,native.project_id,archived,query,query,limit+1,offset)).fetchall()
+        rows = db.execute("""SELECT c.id,c.project_id,c.title,c.title_source,c.title_revision,c.title_locked,c.title_source_message_id,c.created_at,c.updated_at,c.archived,p.name AS project_name,l.item_id FROM chats c JOIN projects p ON p.id=c.project_id LEFT JOIN organization_chats l ON l.chat_id=c.id WHERE c.origin='human' AND (? OR c.project_id=?) AND (? OR c.archived=0) AND (?='' OR instr(lower(c.title||' '||p.name),?)>0) ORDER BY c.created_at,c.id LIMIT ? OFFSET ?""",(all_projects,native.project_id,archived,query,query,limit+1,offset)).fetchall()
         result = []
         for row in rows[:limit]:
             chat = dict(row)
             chat['archived'] = bool(chat['archived'])
+            chat['title_locked'] = bool(chat['title_locked'])
             chat['title'],chat['project_name'] = safe(chat['title']),safe(chat['project_name'])
             item = store.organization.row(db,chat['item_id']) if chat['item_id'] else None
             chat['formal_item'] = {k:safe(item[k]) if k=='title' else item[k] for k in ('id','title','revision','state','archived')} if item else None

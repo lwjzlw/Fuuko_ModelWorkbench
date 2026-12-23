@@ -131,13 +131,14 @@ class AutoMemory:
             jobs=[dict(row) for row in db.execute('SELECT id,chat_id,provider,model,status,created_at,finished_at,note,changes FROM memory_jobs ORDER BY created_at DESC LIMIT 12')]
             used=db.execute('SELECT count(*) FROM memory_jobs WHERE day=?',(day,)).fetchone()[0]
             pending=memory_lifecycle.pending_count(db)
+            held=memory_lifecycle.pending_count(db,shared_only=True) if settings['confirm_shared_notes'] else 0
         for job in jobs:
             try:job['changes']=json.loads(job['changes'])
             except (ValueError,TypeError):job['changes']=[]
         return {'settings':settings,'jobs':jobs,'calls_today':used,'semantic':self.semantic_state,
-                'pending_notes':pending,'settle':dict(self.settle_state),'settle_hours':memory_lifecycle.AUTO_SETTLE_HOURS,
+                'pending_notes':pending,'awaiting_confirmation':held,'settle':dict(self.settle_state),'settle_hours':memory_lifecycle.AUTO_SETTLE_HOURS,
                 'running':self.active.is_set(),'queued':self.manual_pending,'last_result':dict(self.last_result),
-                'note':'工作台运行且会话空闲后自动整理，沿用该对话模型并计入其API用量；整理出的条目通过校验即生效，不需要逐条确认。本机语义检索不调用模型API。'}
+                'note':'空闲时整理模型私有记忆，沿用该对话模型并计入其 API 用量。私有条目通过校验即生效。本机语义检索不调用模型 API。'}
 
     @staticmethod
     def _safe_text(row):

@@ -37,6 +37,20 @@ class TeamPresets:
         # read or write of the registered source credential files is involved.
         self._storage = TeamRoutes(self.data_dir)
 
+    def _write(self, doc):
+        # On disk, keep ordinary snapshots readable by the preceding release.
+        # Never trim project overrides, where explicit defaults mask other values.
+        stored = dict(doc)
+        for section in ('presets', 'history'):
+            stored[section] = []
+            for entry in doc[section]:
+                settings = dict(entry['settings'])
+                for key in ('pause_on_unknown_cost', 'use_role_scores'):
+                    if settings[key] is DEFAULTS[key]:
+                        del settings[key]
+                stored[section].append({**entry, 'settings': settings})
+        self._storage._write(self.path, stored)
+
     def _document(self):
         doc = self._storage._read(self.path, {
             'schema_version': 1, 'revision': 0, 'presets': [], 'history': []})
@@ -65,9 +79,9 @@ class TeamPresets:
                         _project(entry['project_id'])
                     # Refuse malformed or foreign fields in persisted snapshots;
                     # never expose them as public configuration on later reads.
-                    # Both fields were added after the original v1 snapshots.
+                    # Omitted opt-in controls in older snapshots use their original behavior.
                     fields = set(entry['settings'])
-                    if not (set(DEFAULTS) - {'role_bindings', 'delivery_policy'} <= fields <= set(DEFAULTS)):
+                    if not (set(DEFAULTS) - {'role_bindings', 'delivery_policy', 'use_role_scores', 'pause_on_unknown_cost'} <= fields <= set(DEFAULTS)):
                         raise ValueError()
                     entry['settings'] = _snapshot(entry['settings'], route_parts=route_parts)
             return doc
@@ -110,7 +124,7 @@ class TeamPresets:
                 doc['presets'].append(entry)
             entry.update(name=name, settings=snapshot, updated_at=now)
             doc['revision'] += 1
-            self._storage._write(self.path, doc)
+            self._write(doc)
             return copy.deepcopy({'revision': doc['revision'], 'preset': entry})
 
     def remove(self, id, revision):
@@ -122,7 +136,7 @@ class TeamPresets:
                 raise TeamRouteError('team_presets_missing', '该项目组预设不存在，请重新选择。')
             doc['presets'] = [entry for entry in doc['presets'] if entry['id'] != id]
             doc['revision'] += 1
-            self._storage._write(self.path, doc)
+            self._write(doc)
             return {'revision': doc['revision'], 'removed': id}
 
     def resolve(self, selection, project_id=None):
@@ -180,5 +194,5 @@ class TeamPresets:
             entry.update(name=name, settings=snapshot, created_at=_now(), project_id=project_id)
             doc['history'].insert(0, entry)
             doc['revision'] += 1
-            self._storage._write(self.path, doc)
+            self._write(doc)
             return copy.deepcopy(entry)

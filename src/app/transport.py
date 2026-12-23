@@ -6,6 +6,8 @@ resends after transient network/gateway errors per the source retry policy.
 from __future__ import annotations
 import base64, binascii, copy, errno, hashlib, http.client, json, re, socket, ssl, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
+import subprocess
+from pathlib import Path
 from datetime import datetime, timezone
 import providers as registry
 from usage_stats import sanitize_usage
@@ -70,6 +72,39 @@ def _read_response(response, protocol, diagnostics, *, key=''):
         delta_listener=_delta_listener, clock=time.monotonic,
     )
 
+_local_start_lock = threading.Lock()
+
+
+def _ensure_local_gateway(item, url, payload):
+    """Wake the installed sibling Workbench gateway only for an explicit local inference."""
+    if (item.get('id') != 'local_llm' or item.get('vendor') != 'local'
+            or item.get('protocol') != 'chat_completions' or item.get('api_source_id')
+            or url != 'http://127.0.0.1:18081/v1/chat/completions'
+            or not isinstance(payload, dict) or payload.get('model') not in ('auto', 'fast', 'daily')):
+        return
+    # The executable path never comes from the provider, prompt, project or request.
+    local = Path(__file__).resolve().parents[3] / 'LocalLLM'
+    start = local / 'scripts' / 'local_ai.py'
+    if not start.is_file() or not (local / 'llm_app.py').is_file():
+        return  # Remote installations may supply their own compatible loopback server.
+    with _local_start_lock:
+        try:
+            # Windows may take about two seconds to return WSAECONNREFUSED on loopback.
+            with socket.create_connection(('127.0.0.1', 18081), timeout=4):
+                return
+        except ConnectionRefusedError:
+            pass
+        except OSError:
+            return  # A timeout does not prove the server has stopped.
+        try:
+            # The console client checks the user's enabled flag and never unpauses models.
+            subprocess.run([sys.executable, '-B', str(start), 'start'], cwd=local,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=True, timeout=26)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise MicuError('local_gateway', '本地 AI 接口未就绪，请在本地 AI 控制台检查接口设置。') from error
+
+
 def _request(item, path, payload=None, *, key=None, timeout_seconds=None, after_model=None):
     if registry.is_cli(item): raise MicuError('cli_source', 'CLI 外壳来源不能发送 API 请求。')
     mode = item['auth']['mode']
@@ -85,6 +120,7 @@ def _request(item, path, payload=None, *, key=None, timeout_seconds=None, after_
     if mode == 'custom': headers[item['auth']['header']] = item['auth']['prefix'] + key
     if item['protocol'] == 'anthropic': headers.setdefault('anthropic-version','2023-06-01')
     url = _endpoint_url(item['base_url'], path)
+    _ensure_local_gateway(item, url, payload)
     if after_model is not None:
         if path != '/v1/models' or payload is not None: raise ValueError('模型分页仅用于目录 GET。')
         from urllib.parse import urlencode

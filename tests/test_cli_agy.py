@@ -692,6 +692,42 @@ class ProviderTests(AgyTestBase):
             self.assertFalse(cli_agy.probe(first[0]['id'])['ok'])
         self.assertEqual(cli_agy.cached_models(), first)
 
+    def test_expired_directory_is_visible_but_picker_can_rediscover(self):
+        first = cli_agy.list_models(refresh=True)
+        cli_agy._MODELS_CACHE['at'] -= cli_agy.MODELS_TTL + 1
+        item = providers._builtin_agy()
+        self.assertFalse(item['models_loaded'])
+        self.assertEqual([row['id'] for row in item['models']], [row['id'] for row in first])
+        self.assertEqual(self.argv(), [['models']])
+        current = b'gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n'
+        with mock.patch.object(cli_agy.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=current)) as run:
+            self.assertEqual(cli_agy.list_models(), [{'id': 'gemini-pro-orchestrator-argon',
+                                                     'label': 'Orchestrator (Argon)'}])
+            self.assertEqual(cli_agy.list_models(), cli_agy.cached_models())
+            run.assert_called_once()
+        self.assertTrue(providers._builtin_agy()['models_loaded'])
+
+    def test_refresh_does_not_block_cached_source_listing(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        first = cli_agy.list_models(refresh=True)
+        started, release = threading.Event(), threading.Event()
+
+        def fetch(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return mock.Mock(returncode=0, stdout=b'gemini-4-neon-high\tGemini 4 Neon (High)\n')
+
+        with mock.patch.object(cli_agy.subprocess, 'run', side_effect=fetch), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(cli_agy.list_models, refresh=True)
+            try:
+                self.assertTrue(started.wait(2))
+                item = pool.submit(providers._builtin_agy).result(timeout=2)
+                self.assertEqual([row['id'] for row in item['models']], [row['id'] for row in first])
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[0]['id'], 'gemini-4-neon-high')
+
     def test_cannot_save_or_replace(self):
         with self.assertRaises(ValueError):
             providers.save_provider(providers.get_provider('agy_cli'))

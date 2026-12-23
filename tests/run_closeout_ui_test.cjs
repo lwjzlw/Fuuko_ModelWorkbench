@@ -115,12 +115,27 @@ async function main() {
       assert.equal(await page.locator('.process-thought').evaluate(node => node.open && !node.hidden), true);
       assert((await text('.process-thought .process-text')).includes('配置文件位置'));
     });
-    await run({process: [...segments, thought, {seq: 4, step: 4, kind: 'thought', elapsed_ms: 4100, text: '', saved: true}]});
-    await check('a thought whose text the CLI withholds is a plain duration row', async () => {
-      assert.equal(await page.locator('.process-thought-silent').count(), 1);
-      assert.equal(await text('.process-thought-silent'), '思考了 4.1 秒');
-      assert.equal(await page.locator('.process-thought-silent').evaluate(node => node.tagName), 'DIV');
+    const durations = [3300,2600,4700,3900,3100,5000,2300,4200,3000,3300,2500,7000];
+    const silent = Array.from({length:407}, (_,i)=>({seq:i+4,step:i+4,kind:'thought',elapsed_ms:durations[i%12],text:i%2?'  ':'',saved:true}));
+    await run({process: [...segments, thought,...silent]});
+    await check('duration-only events never create rows, count as process, or hide a public summary', async () => {
+      assert.equal(await page.locator('.process-thought-silent').count(), 0);
+      assert.equal(await page.locator('.process-segment').count(),3);
+      assert.equal(await text('.process-count'),' · 3 段');
+      assert.equal(await page.locator('.process-thought[open]').count(),1);
+      assert.equal(await text('.process-thought-summary'),'思考了 2.5 秒');
+      assert.equal(await page.evaluate(events=>{
+        const run={process:[]};
+        for(const s of events)applyTextEvent(run,{text:s.text,segment:{...s,final:false}});
+        return run.process.length;
+      },silent),0);
     });
+    await run({process:silent});
+    await check('a silent-only run leaves no empty process section', async()=>{
+      assert.equal(await page.locator('.process-details').count(),0);
+    });
+    await run({process:[...segments,thought]});
+    await page.locator('.process-thought-summary').click();
     await page.screenshot({path: path.join(output, 'thought-open.png'), animations: 'disabled'});
     await run({process: segments, tools: steps});
 
@@ -133,7 +148,10 @@ async function main() {
     await run({draft: '', waiting: {call_id: 'q1', question: '采用当前显示方式？', options: ['采用', '继续调整']},
       tools: [...done, {name: 'ask_user', call_id: 'q1', status: 'waiting', arguments: {question: '采用当前显示方式？', options: ['采用', '继续调整']}}]});
     await check('waiting question follows activity and resources, right before the answer', async () => {
-      assert.equal(await text('.message-work-heading'), '等你回答');
+      assert.equal(await text('.message-work-heading'), '工作过程');
+      assert.equal(await text('.message-work-latest'), '');
+      assert.match(await text('.ask-card'),/模型在等你回答.*采用当前显示方式/s);
+      assert.equal(await page.locator('.ask-card button').count(),2);
       const order = await page.evaluate(() => [...document.querySelector('#messageList .message.assistant').children].map(node => node.className.split(' ')[0]));
       const at = name => order.indexOf(name);
       assert(at('message-work') >= 0 && at('ask-card') > at('message-work') && at('ask-card') < at('message-content'), order.join(','));
@@ -194,6 +212,53 @@ async function main() {
     await reload();
     await check('simple replies have no activity section', async () => assert.equal(await page.locator('.message-work').count(), 0));
 
+    await check('a text-only reply saved as the backend exited is reconciled once, even after switching chats',async()=>{
+      const notices=[];
+      await page.exposeFunction('recordNotice',n=>notices.push(n));
+      await page.evaluate(()=>{
+        window.chrome.webview={postMessage:m=>{if(m.type==='attention')recordNotice(m.kind);}};
+      });
+      await page.route('**/api/run?*',r=>r.fulfill({status:400,contentType:'application/json',body:JSON.stringify({code:'run_missing',error:'任务记录不存在'})}));
+      for(const switchAway of [false,true]){
+        chat.messages[1]=fresh();
+        await reload();
+        await run({id:'missing',tools:[],process:[],waiting:null});
+        chat.messages[1]={...chat.messages[1],content:'刚好完成',status:'complete'};
+        const after=await page.evaluate(async away=>{
+          const r=state.runs.get('c1');
+          if(away)state.chat={id:'elsewhere',messages:[]};
+          await pollRun(r);
+          return [state.runs.has('c1'),state.chat.id,state.chat.messages.at(-1)?.content||'',$('errorBanner').hidden];
+        },switchAway);
+        assert.deepEqual(after,[false,switchAway?'elsewhere':'c1',switchAway?'':'刚好完成',true]);
+      }
+      assert.deepEqual(notices,['complete','complete']);
+      await page.unroute('**/api/run?*');
+    });
+    await check('an adopted replay does not re-notify answered questions or resend user input',async()=>{
+      chat.messages[1]=fresh();
+      await reload();
+      await run({id:'adopted',tools:[],process:[],draft:'旧片段',after:14,instanceId:'old'});
+      const cursors=[];
+      await page.route('**/api/run?*',r=>{
+        const after=new URL(r.request().url()).searchParams.get('after');cursors.push(after);
+        const events=after==='0'?[
+          {type:'tool',name:'ask_user',status:'waiting',call_id:'q',arguments:{question:'还在吗？'}},
+          {type:'input',kind:'answer',id:'a',question_id:'q',text:'在',consumed:true},
+          {type:'input',kind:'note',id:'n',text:'补充',consumed:true},
+          {type:'delta',text:'已恢复的片段'}]:[];
+        return r.fulfill({contentType:'application/json',body:JSON.stringify({instance_id:'new',status:'running',events,next:4})});
+      });
+      const observed=await page.evaluate(async()=>{
+        const notifications=[];window.chrome.webview.postMessage=m=>notifications.push(m.kind);
+        const r=state.runs.get('c1');await pollRun(r);
+        state.runs.delete('c1');
+        return [r.draft,notifications,r.waiting?.submitted,r.tools.find(t=>t.call_id==='note-n')?.status];
+      });
+      assert.deepEqual(cursors,['14','0']);
+      assert.deepEqual(observed,['已恢复的片段',[],true,'complete']);
+      await page.unroute('**/api/run?*');
+    });
     await page.setViewportSize({width: 390, height: 800});
     chat.messages[1] = fresh({status: 'complete', content: '已优化运行状态。', process: segments, tools: done, activity});
     await page.evaluate(async () => {closeSidebar?.(); await loadChat('c1');});

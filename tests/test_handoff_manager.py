@@ -42,6 +42,8 @@ class HandoffManagerTests(unittest.TestCase):
         self.app = SimpleNamespace(store=self.store, lock=threading.RLock(), runs={},
             auto_memory=SimpleNamespace(active=threading.Event()), provider=lambda *args: None,
             _source_fingerprint=handoff_worker.source_fingerprint)
+        from run_slots import RunSlots
+        self.app.slots = RunSlots(self.app.lock, lambda: len(self.app.runs) + self.manager.active_count(), exec_limit=3)
         self.app.handoff_store = HandoffStore(self.store)
         self.requests = []
         self.mode, self.protocol = 'normal', 'chat_completions'

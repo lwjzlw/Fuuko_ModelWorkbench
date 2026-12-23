@@ -33,6 +33,50 @@ def tiny_png():
             + chunk(b'IDAT', zlib.compress(b'\x00\x12\x34\x56')) + chunk(b'IEND', b''))
 
 
+class ImageSetupTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(folder)
+        self.enterContext(patch.object(local_settings, 'tool_services_dir', return_value=self.root))
+        self.enterContext(patch.object(mw, '_setup_streams'))
+        self.enterContext(patch.dict(os.environ, {'MW_TOOL_CONTEXT': ''}))
+        self.enterContext(patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('unexpected network')))
+        self.output = io.StringIO()
+        self.enterContext(redirect_stdout(self.output))
+        self.enterContext(patch('sys.stderr', self.output))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'DPAPI')
+    def test_interactive_encrypted_setup_and_explicit_replacement(self):
+        with patch.object(mw, 'interactive_terminal', return_value=True), \
+                patch('getpass.getpass', side_effect=['dummy-one', 'dummy-two']) as prompt:
+            args = ['--data-dir', str(self.root), 'image-key']
+            self.assertEqual(mw.main(args), 0)
+            self.assertTrue(plugin.configured(self.root))
+            path = plugin._credential_path(self.root)
+            self.assertNotIn(b'dummy-one', path.read_bytes())
+            self.assertEqual(plugin._key(self.root), 'dummy-one')
+            self.assertNotEqual(mw.main(args), 0)
+            self.assertEqual(prompt.call_count, 1)
+            self.assertEqual(plugin._key(self.root), 'dummy-one')
+            self.assertEqual(mw.main(args + ['--replace']), 0)
+            self.assertEqual(plugin._key(self.root), 'dummy-two')
+            self.assertNotIn('dummy-', self.output.getvalue())
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_refuses_redirected_input_managed_context_and_invalid_key(self):
+        with patch.object(mw, 'interactive_terminal', return_value=False) as tty, patch('getpass.getpass') as prompt:
+            self.assertEqual(mw.main(['image-key']), mw.EXIT_USAGE)
+            tty.return_value = True
+            with patch.dict(os.environ, {'MW_TOOL_CONTEXT': '{}'}):
+                self.assertEqual(mw.main(['image-key']), mw.EXIT_USAGE)
+            self.assertEqual(mw.main(['image-key', '--json']), mw.EXIT_USAGE)
+            prompt.assert_not_called()
+            prompt.return_value = 'bad key'
+            self.assertNotEqual(mw.main(['image-key']), 0)
+            self.assertNotIn('bad key', self.output.getvalue())
+            self.assertFalse(plugin.configured(self.root))
+
+
 class ImageToolTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

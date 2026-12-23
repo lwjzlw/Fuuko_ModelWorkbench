@@ -1,6 +1,7 @@
 """Public CLI progress is saved independently from the answer and native state."""
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,91 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(self.events[-1]['agent_id'], 'child-a')
         self.sink('tool', name='Read', status='running', call_id='parent-read')
         self.assertEqual([s['text'] for s in self.segments()], ['子代理 A：已完成检查', '父答复'])
+        child, main = self.segments()
+        for key, value in {'agent_id':'child-a', 'parent_call_id':'spawn-a', 'agent_label':'A'}.items():
+            self.assertEqual(self.events[1]['segment'][key], value)
+            self.assertEqual(child[key], value)
+            self.assertNotIn(key, main)
+
+    def test_old_database_remains_readable_and_migrates_without_guessing_ownership(self):
+        self.store.save_process_segment(self.message['id'], 1, 1, 'original')
+        with self.store._connection() as db:
+            db.execute('ALTER TABLE message_process DROP COLUMN agent_origin')
+        def read_only():
+            return Store(self.temp.name, read_only=True).get_chat(self.chat['id'])['messages'][-1]['process']
+        before = read_only()
+        self.assertNotIn('agent_id', before[0])
+        updated = Store(self.temp.name)
+        updated.save_process_segment(self.message['id'], 2, 2, '', kind='thought', elapsed_ms=1200,
+                                     origin={'parent_call_id':'spawn'})
+        after = read_only()
+        self.assertEqual(after[:1], before)
+        self.assertEqual(after[1]['parent_call_id'], 'spawn')
+        self.assertEqual(after[1]['elapsed_ms'], 1200)
+        with self.assertRaises(ValueError):
+            updated.save_process_segment(self.message['id'], 3, 3, 'visible', origin={'text':'override'})
+        with self.store._connection() as db:
+            db.execute('UPDATE message_process SET agent_origin=?', ('{"text":"override"}',))
+        self.assertEqual(read_only()[0], before[0])
+
+    def test_codex_nested_work_and_summary_keep_their_own_chain(self):
+        import cli_codex
+        turn = cli_codex.Turn(self.sink, None)
+        turn.thread_id = 'main'
+        def complete(thread, item_type, key, **parts):
+            turn.notify('item/completed', {'threadId':thread, 'item':dict(type=item_type,id=key,**parts)})
+        turn.notify('item/started', {'threadId':'main','item':{'type':'collabAgentToolCall','id':'spawn',
+                                                              'tool':'spawnAgent','receiverThreadIds':['a']}})
+        complete('main','collabAgentToolCall','spawn')
+        complete('a','subAgentActivity','grand',kind='started',agentPath='helper',agentThreadId='b')
+        self.assertEqual(self.events[0]['target_agent_id'], 'a')
+        self.assertEqual(self.events[1]['target_agent_id'], 'a')
+        self.assertEqual(self.events[2]['target_agent_id'], 'b')
+        self.assertEqual(self.events[2]['agent_id'], 'a')
+        self.sink('delta', text='main answer')
+        complete('b','reasoning','summary',summary=['Public summary'],content=['private'],encrypted_content='private')
+        complete('b','agentMessage','answer',text='Child answer')
+        self.assertEqual(self.sink.pending,'main answer')
+        self.assertFalse(turn.final)
+        self.assertFalse(turn.thought.active)
+        self.assertNotIn('private', json.dumps(self.events))
+        rows = self.segments()
+        self.assertEqual([(r['kind'],r['agent_id'],r['agent_label'],r['parent_call_id']) for r in rows],
+                         [('thought','b','helper','a/grand'),('text','b','helper','a/grand')])
+        self.assertEqual(rows[0]['text'],'Public summary')
+
+    def test_claude_agent_notification_and_result_cannot_finalize_the_parent(self):
+        import cli_claude
+        mapper = cli_claude._Mapper(self.sink)
+        mapper.feed(json.dumps({'type':'assistant','message':{'content':[
+            {'type':'tool_use','name':'Agent','id':'run','input':{'description':'audit'}}]}}))
+        mapper.feed(json.dumps({'type':'system','subtype':'task_started','tool_use_id':'run','task_id':'background'}))
+        mapper.feed(json.dumps({'type':'system','subtype':'task_progress','task_id':'background','description':'checked'}))
+        mapper.feed(json.dumps({'type':'system','subtype':'task_notification','task_id':'background','status':'completed'}))
+        mapper.feed(json.dumps({'type':'assistant','parent_tool_use_id':'run',
+                                'message':{'content':[{'type':'text','text':'  '}]}}))
+        mapper.feed(json.dumps({'type':'system','subtype':'init','agent_id':'a','session_id':'other'}))
+        child = mapper.feed(json.dumps({'type':'result','parent_tool_use_id':'run','result':'child response'}))
+        self.assertIsNone(child)
+        self.assertFalse(mapper.finals)
+        self.assertFalse(mapper.session_id)
+        self.assertFalse(self.sink.pending)
+        rows = self.segments()
+        self.assertEqual([(r['parent_call_id'],r['agent_label']) for r in rows],[('cc-run','audit')] * 3)
+        self.assertIn('checked',rows[1]['text'])
+        self.assertFalse(mapper.task_origins)
+
+    def test_dsh_tagged_public_text_is_not_a_parent_delta_or_final(self):
+        import cli_dsh
+        mapper = cli_dsh.Mapper(self.sink)
+        mapper.feed({'type':'text','text':'parent'})
+        mapper.feed({'type':'text','agentId':'child','text':'progress'})
+        mapper.feed({'type':'thinking','agentId':'child','text':'private'})
+        mapper.feed({'type':'final','agentId':'child','text':'answer'})
+        self.assertEqual(self.sink.pending,'parent')
+        self.assertIsNone(mapper.final)
+        self.assertEqual([(r['agent_id'],r['text']) for r in self.segments()],
+                         [('child','子代理 child\n\nprogress'),('child','子代理 child\n\nanswer')])
 
     def test_running_tool_updates_do_not_split_a_parent_draft(self):
         self.sink('tool', name='commandExecution', status='running', call_id='shell')

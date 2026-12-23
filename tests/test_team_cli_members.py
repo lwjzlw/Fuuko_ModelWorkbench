@@ -26,10 +26,10 @@ class TeamShellTests(unittest.TestCase):
         return fixture
 
     def test_binding_and_legacy_copy(self):
-        for mode in ('verified', 'wish'):
+        for mode in ('classic', 'verified', 'wish'):
             self.assertFalse(cli_registry.unsupported_delegation({**member_args(), 'team_delivery_policy': mode}))
         for change in (dict(team_context={}), dict(team_bridge={}), dict(run_id='different'),
-                       dict(chat_id='different'), dict(mode='read'), dict(team_delivery_policy='classic'),
+                       dict(chat_id='different'), dict(mode='read'), dict(team_delivery_policy='invalid'), dict(team_delivery_policy=None),
                        dict(workspace_mode='copy'), dict(dev_copy={'id': 'copy'}), dict(elevated=True),
                        dict(cli_command={'name': 'skill'}), dict(delegation_enabled=True)):
             self.assertTrue(cli_registry.unsupported_delegation({**member_args(), **change}))
@@ -38,7 +38,7 @@ class TeamShellTests(unittest.TestCase):
         case = self.fixture(codex.CodexTests)
         case.request['delegation_depth'] = 1
         self.assertEqual(case.run_cli(), 1)
-        case.request.update(member_args())
+        case.request.update(member_args(), team_delivery_policy='classic')
         self.assertEqual(case.run_cli(), 0, case.events)
         start = next(e for e in case.records() if e.get('method') == 'thread/start')
         self.assertEqual(start['params']['sandbox'], 'workspace-write')
@@ -94,8 +94,14 @@ class TeamMemberBridgeTests(unittest.TestCase):
     invoke = bridge.TeamCliBridgeTests.invoke
 
     def test_live_member_bridge_can_read_but_not_plan(self):
+        self.check_active_bridge('wish')
+
+    def test_classic_member_has_same_live_bridge_only(self):
+        self.check_active_bridge('classic')
+
+    def check_active_bridge(self, policy):
         settings = self.app.team_routes.settings(self.project['id'])
-        self.app.team_routes.save_settings({'revision': settings['revision'], 'delivery_policy': 'wish'},
+        self.app.team_routes.save_settings({'revision': settings['revision'], 'delivery_policy': policy},
                                            self.project['id'])
         owner, team_id = self.initial()
         member = self.dispatch_member(owner)
@@ -109,7 +115,9 @@ class TeamMemberBridgeTests(unittest.TestCase):
             view = self.invoke({'action': 'overview'})['result']
             self.assertEqual(view['id'], team_id)
             self.assertEqual(view['self']['task_id'], 'member-return')
-            self.assertEqual(view['delivery']['policy'], 'wish')
+            self.assertEqual(request['team_delivery_policy'], policy)
+            if policy == 'wish':
+                self.assertEqual(view['delivery']['policy'], 'wish')
             error = self.invoke({'action': 'plan', 'args': {'expected_revision': view['revision']}}, success=False)
             self.assertIn('成员', str(error))
         self.assertTrue(cli_registry.unsupported_delegation(request))

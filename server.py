@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -21,19 +22,18 @@ from urllib.parse import urlsplit, parse_qs
 import uuid
 
 import mw_paths  # module folders under src/ (entry scripts stay here)
+import auxiliary_chats
 import foreground
 
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.6.63'
+VERSION = '0.6.79'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
 FRAME_ANCESTORS = "'self' http://127.0.0.1:17800 http://localhost:17800"
 AGENT_MAX_STEPS = 400  # per-turn agent step budget (worker allows 1-512)
-EXEC_SLOTS = 3      # runs actively calling models/tools at once
-RESIDENT_RUNS = 6   # live worker processes a new top-level send may join
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # Backend file mtimes when this server started; the launcher restarts a server whose loaded code is outdated.
 STARTUP_CODE = {p.name: p.stat().st_mtime_ns for p in [*ROOT.glob('*.py'), *ROOT.glob('src/*/*.py')]}
@@ -155,10 +155,13 @@ class Workbench(TeamRuntimeMixin):
         import transport
         transport.configure(self.data_dir)
         self.store = Store(self.data_dir)
+        from codex_desktop import DesktopCodex
+        self.codex_desktop = DesktopCodex(self.data_dir, self.store.projects)
         from long_memory import LongMemory
         self.long_memory = LongMemory(self.store)
         self.long_memory.sync()
         self.token = secrets.token_urlsafe(32)
+        self.instance_id = uuid.uuid4().hex  # run event cursors are local to this backend
         # Fuuko stop secret (X-WB-Control) and the runtime files this process announced itself in.
         self.control = secrets.token_urlsafe(24)
         self.runtime_files = []
@@ -192,17 +195,15 @@ class Workbench(TeamRuntimeMixin):
         self.handoff_store = HandoffStore(self.store)
         self.handoffs = HandoffManager(self)
         from run_slots import RunSlots
-        self.slots = RunSlots(self.lock, self._executing_count, self._resident_count,
-                              exec_limit=EXEC_SLOTS, resident_limit=RESIDENT_RUNS)
+        import default_model
+        self.slots = RunSlots(self.lock, self._executing_count,
+                              exec_limit=default_model.preferences(self.data_dir)['parallel_limit'])
         self.init_project_teams()
 
     def _executing_count(self):
         # A parent blocked on delegate_task holds no execution slot.
         return (sum(r['status'] == 'running' and not r.get('waiting_calls') and not r.get('team_id') for r in self.runs.values())
                 + self.handoffs.active_count())
-
-    def _resident_count(self):
-        return sum(r['status'] == 'running' and not r.get('team_id') for r in self.runs.values()) + self.handoffs.active_count()
 
     def _child_wait_begin(self, run, call_id):
         with self.lock:
@@ -761,9 +762,9 @@ class Workbench(TeamRuntimeMixin):
                     models = registry.models(provider)
                 except Exception:
                     models = []
-            if reasoning_effort.agy_model_family(model) != model and not reasoning_effort.agy_selection(item, model, models)[0]:
-                # Exact IDs saved before picker filtering still support native session continuation.
-                models = cli_agy.cached_models()
+            if not reasoning_effort.agy_selection(item, model, models)[0]:
+                # Team-only families and saved exact IDs may be outside the single-chat picker.
+                models = cli_agy.cached_models() or models
         elif registry.is_cli(item):
             import cli_registry
             adapter = cli_registry.module(item)
@@ -867,8 +868,13 @@ class Workbench(TeamRuntimeMixin):
                 'context_window_tokens': policy['window_tokens'], 'output_tokens': request['max_tokens'],
                 'omitted_messages': context.get('omitted_uncovered_messages', context['omitted_messages'])}
 
-    def send(self, body):
+    def send(self, body, *, auxiliary_parent=None):
         team_settings = None
+        if 'team_assist' in body and type(body['team_assist']) is not bool:
+            raise ValueError('总监建议选项须为布尔值。')
+        if 'team_assist_settings' in body and (not isinstance(body['team_assist_settings'], dict)
+                or not body.get('team_assist') or body.get('mode', 'full') != 'full'):
+            raise ValueError('请在开启项目组建议的新聊天中使用草稿模板。')
         if body.get('mode') == 'team':
             body, team_settings = self.prepare_team_request(body)
         provider, model = body.get('provider'), body.get('model')
@@ -954,6 +960,11 @@ class Workbench(TeamRuntimeMixin):
                 reasoning_effort.check(effort_cap, effort)
             except ValueError:
                 effort = ''
+        if not team_mode and mode == 'full' and (not cli_command or 'team_assist_settings' in body):
+            enabled = body['team_assist'] if 'team_assist' in body else self.team_choice(chat['id'])['team_assist']
+            if enabled:
+                import team_director
+                team_director.prepare_members(self)
         source_fingerprint = self._source_fingerprint(provider, model)
         with self.lock:
             if self.handoffs.busy(chat['id']):
@@ -961,17 +972,32 @@ class Workbench(TeamRuntimeMixin):
             if any(r['chat_id'] == chat['id'] and r['status'] == 'running' for r in self.runs.values()):
                 raise ValueError('当前对话正在生成，请先停止或等待完成。')
             if not team_mode and not self.slots.can_send():
-                raise ValueError('最多同时运行 '+str(EXEC_SLOTS)+' 个任务（等待子任务的父任务不占名额），请等一个任务完成。')
+                if self.slots.waiting():
+                    raise ValueError('已有子任务或父任务排队等待执行，请稍后再试。')
+                raise ValueError(f'当前设置最多同时运行 {self.slots.exec_limit} 个普通任务，可在设置 → 常规调整。')
             if (team_mode and body.get('team_config') == {'mode': 'chat'}
                     and self.team_selection(chat['id']) != team_settings['team_config']):
                 raise ValueError('本聊天配置已变化，请重新读取后再发送。')
+            director_note = ''
+            if not team_mode:
+                # Older clients inherit the chat switch. Resolve the template before accepting a turn.
+                assist = body['team_assist'] if 'team_assist' in body else self.team_choice(chat['id'])['team_assist']
+                if assist and mode == 'full' and (not cli_command or 'team_assist_settings' in body):
+                    import team_director
+                    template = team_director.template(self, chat['id'], provider=provider, model=model,
+                                                      draft=body.get('team_assist_settings'))
+                    if not cli_command:
+                        director_note = team_director.guidance(template, cli=is_cli)
             self.store.update_chat(chat['id'], provider=provider, model=model, **({'effort': effort} if effort_given and not team_mode else {}))
             # Acceptance boundary: the human message and first-session metadata
             # commit atomically. Later attachment/context/launch failure retains
             # this accepted message (marked error), not a fake successful run.
             user = self.store.add_message(chat['id'], 'user', text.strip(), provider=provider, model=model,
                                           accept_lifecycle=True)
-            self._save_team_selection(chat['id'], team_settings.get('team_config', {'mode': 'auto'}) if team_mode else None)
+            if team_mode:
+                self._save_team_selection(chat['id'], team_settings.get('team_config', {'mode': 'auto'}))
+            else:
+                self.save_team_assist(chat['id'], assist)
             try:
                 if ids:
                     self.store.attach_message(user['id'], ids)
@@ -992,7 +1018,8 @@ class Workbench(TeamRuntimeMixin):
             except Exception:
                 self.store.update_message(user['id'], status='error')
                 raise
-            assistant = self.store.add_message(chat['id'], 'assistant', '', provider=provider, model=model, status='pending')
+            assistant = self.store.add_message(chat['id'], 'assistant', '', provider=provider, model=model, status='pending',
+                                               auxiliary_parent=auxiliary_parent)
             run = {'id': uuid.uuid4().hex, 'chat_id': chat['id'], 'message_id': assistant['id'],
                    'status': 'running', 'events': [], 'process': None, 'group': None, 'text': '', 'cancel': False,
                    'agent': mode != 'chat', 'tools': [], 'inputs': [], 'waiting': None,
@@ -1007,6 +1034,8 @@ class Workbench(TeamRuntimeMixin):
                        'chat_id': chat['id'], 'project_id': project['id'],
                        'source_message_id':user['id'],'assistant_message_id':assistant['id']}
             request['source_fingerprint'] = source_fingerprint
+            if not team_mode and getattr(self.slots, 'exec_limit', None) is not None:
+                request['delegation_parallel_limit'] = self.slots.exec_limit
             if native_policy:
                 request['native_harness'] = native_policy
             if (not effort and effort_cap.get('executor') == 'agy' and effort_cap.get('mode') == 'level'
@@ -1037,6 +1066,8 @@ class Workbench(TeamRuntimeMixin):
                         '原生 write_file/edit_file 在写锁内校验版本、备份被覆盖文件并写入：'
                         '修改已有文件必须将 read_file 返回的 file_sha256 传为 expected_sha256；'
                         '新建文件使用 write_file(create_only=true)，遇冲突重新读取再合并。')
+                if director_note:
+                    request['workspace_context'] += '\n' + director_note
                 request['turn_context'] = (request['turn_context'] + '\n' + request['workspace_context']).strip()
                 peers = [r for r in self.runs.values() if r is not run and r['status'] == 'running'
                          and r.get('mode') == 'full' and r.get('project_id') == project['id']
@@ -1204,6 +1235,7 @@ class Workbench(TeamRuntimeMixin):
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env['PYTHONIOENCODING'] = 'utf-8'
+        auxiliary_chats.worker_environment(env, self.token, run)
         with open(journal_path, 'wb') as sink:
             process = subprocess.Popen([sys.executable, '-u', str(self.worker)], cwd=ROOT, env=env,
                                        stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.DEVNULL,
@@ -1235,9 +1267,15 @@ class Workbench(TeamRuntimeMixin):
         idle = .02
         answered = None
         try:
+            if run.get('replaying') and not replay_until:
+                self._finish_replay(run)
             while True:
                 rows = tail.read()
                 if not rows:
+                    # A crash can leave a partial last line. Do not block the UI on a
+                    # worker that is waiting for an answer before writing anything else.
+                    if run.get('replaying'):
+                        self._finish_replay(run)
                     if run.get('handed_over'):
                         return
                     if process.poll() is None:
@@ -1259,12 +1297,22 @@ class Workbench(TeamRuntimeMixin):
                             return
                         spoke = self._run_event(run, request, raw, outcome, replay=end <= replay_until)
                         run['journal_offset'] = end
+                        if run.get('replaying') and end >= replay_until:
+                            self._finish_replay(run)
                     if spoke and guard_modules is not None:
                         # The worker imported and spoke: these module versions are known to start.
                         self.worker_guard.remember(guard_modules)
                         guard_modules = None
         finally:
             tail.close()
+
+    def _finish_replay(self, run):
+        """Publish only the public input ledger, after its questions and delivery receipts."""
+        with self.lock:
+            keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'consumed')
+            for item in run['inputs']:
+                self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
+            run['replaying'] = False
 
     def _run_event(self, run, request, raw, outcome, replay=False):
         """Apply one journal line (a worker event) to the run; True when the line was an event."""
@@ -1384,6 +1432,8 @@ class Workbench(TeamRuntimeMixin):
             # Only final/legacy text belongs to the answer, including on error.
             if not (isinstance(segment, dict) and segment.get('final') is False):
                 run['text'] += str(event.get('text', ''))
+            elif type(segment.get('seq')) is int and 0 < segment['seq'] <= 2**53 - 1:
+                run['last_process_seq'] = segment['seq']
             if len(run['text']) > 900000:
                 raise ValueError('结果超过工作台限制。')
         elif kind == 'error':
@@ -1402,6 +1452,10 @@ class Workbench(TeamRuntimeMixin):
                 if isinstance(value, str) and 0 < len(value) <= 1024:
                     saved[field] = value
             previous = next((item for item in run['tools'] if item.get('call_id') and item.get('call_id') == event.get('call_id')), None)
+            # Anchor a receipt at its first event, even if it finishes several
+            # updates later. Replaying the worker journal yields the same order.
+            anchor = (previous or {}).get('after_segment', run.get('last_process_seq', 0))
+            event['after_segment'] = saved['after_segment'] = anchor
             if previous is not None:
                 if saved.get('status') in ('complete', 'error') and saved.get('arguments') in ({}, None) and previous.get('arguments'):
                     saved.pop('arguments', None)
@@ -1456,6 +1510,7 @@ class Workbench(TeamRuntimeMixin):
                             identity = 'note-' + item['id']
                             if not any(t.get('call_id') == identity for t in run['tools']):
                                 receipt = {'name': 'user_followup', 'call_id': identity,
+                                           'after_segment': item.get('after_segment', run.get('last_process_seq', 0)),
                                            'arguments': followup_arguments(item), 'status': 'complete',
                                            'result': {'ok': True, 'result': {'delivered': True,
                                                       'send_now': item.get('send_now', False)}}}
@@ -1528,6 +1583,7 @@ class Workbench(TeamRuntimeMixin):
                 if item['consumed'] or item.get('kind') != 'note':
                     continue
                 receipt = {'name': 'user_followup', 'call_id': 'note-' + item['id'],
+                           'after_segment': item.get('after_segment', run.get('last_process_seq', 0)),
                            'arguments': followup_arguments(item), 'status': 'cancelled',
                            'result': {'ok': False, 'result': {'delivered': False, 'returned': True}}}
                 run['tools'].append(receipt)
@@ -1691,7 +1747,8 @@ class Workbench(TeamRuntimeMixin):
                    'waiting': None, 'mode': mode,
                    'project_id': request.get('project_id') or row['project_id'],
                    'provider': request.get('provider') or info.get('provider'),
-                   'adopted': True, 'journal': journal, 'manifest': manifest_path, 'pump_lock': threading.Lock()}
+                   'adopted': True, 'replaying': True, 'journal': journal, 'manifest': manifest_path,
+                   'pump_lock': threading.Lock()}
             if manifest.get('dev_copy'):
                 run['adopted_dev_copy'] = True
             if request.get('team_context'):
@@ -1732,6 +1789,8 @@ class Workbench(TeamRuntimeMixin):
                 self.emit(run, {'type': 'error', 'text': outcome.error, 'stage': 'local_worker'})
         finally:
             if not run.get('handed_over'):
+                if run.get('replaying'):
+                    self._finish_replay(run)
                 if run.get('adopted_dev_copy') and outcome.final is not None:
                     outcome.final += '\n\n（后台重启后接管：本轮的开发副本没有自动汇入，请到副本中核对改动。）'
                     run['text'] = (run.get('text') or '') + '\n\n（后台重启后接管：本轮的开发副本没有自动汇入，请到副本中核对改动。）'
@@ -1899,6 +1958,8 @@ class Workbench(TeamRuntimeMixin):
                 raise ValueError('该任务已结束或工作台已重启。')
             if run['status'] != 'running' or run['cancel'] or run.get('input_closed'):
                 raise ValueError('任务已结束或已进入最终提交；请作为新消息发送。')
+            if run.get('replaying'):
+                raise ValueError('正在恢复本轮进度，请稍后再发送。')
             # Optional compare-and-set used by remote clients: an old phone screen
             # must not answer a different question that appeared in the meantime.
             if 'expected_waiting' in body:
@@ -1945,6 +2006,7 @@ class Workbench(TeamRuntimeMixin):
                 raise ValueError('待送达的补充过多，请等模型处理后再发。')
             blocks, metadata = self._run_input_blocks(run, attachment_ids) if attachment_ids else ([], [])
             item = {'id': uuid.uuid4().hex, 'kind': 'answer' if run['waiting'] else 'note', 'text': text.strip(), 'consumed': False, 'state': 'received',
+                    'after_segment': run.get('last_process_seq', 0),
                     'send_now': bool(send_now), 'delivery': 'immediate' if send_now else 'queued'}
             if metadata:
                 item['attachments'] = metadata
@@ -2023,6 +2085,7 @@ class Workbench(TeamRuntimeMixin):
         handover = self.handover_requested
         self.remove_runtime_files()
         self.terminals.shutdown()
+        self.codex_desktop.close()
         self.handoffs.stop()
         self.auto_memory.stop()
         import mcp_plugins
@@ -2385,6 +2448,69 @@ class Workbench(TeamRuntimeMixin):
         foreground.raise_later(state, foreground.names_for(path, 'open'))
         return {'ok': True, 'path': str(path), 'action': 'open'}
 
+    _thumbnail_slots = threading.BoundedSemaphore(2)
+
+    def _thumbnail_path(self, body):
+        """Automatic previews only inspect an explicit, ordinary local file. No search or shell."""
+        import stat
+        raw = body.get('path')
+        if not isinstance(raw, str) or not raw or len(raw) > 4096:
+            return None
+        value = self.clean_reference(raw)
+        if not value or value.replace('\\', '/').startswith('//') or '\x00' in value:
+            return None
+        path = Path(value)
+        if not path.is_absolute():
+            if path.drive or path.root or '..' in path.parts:
+                return None
+            project = next((p for p in self.store.projects() if p['id'] == body.get('project_id')), None)
+            if project is None:
+                return None
+            path = Path(project['path']) / path
+        if not path.is_absolute() or '..' in path.parts or path.suffix.lower() not in {
+                '.png', '.jpg', '.jpeg', '.jfif', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.avif', '.ico'}:
+            return None
+        if os.name == 'nt':
+            import ctypes
+            if not re.fullmatch(r'[a-zA-Z]:', path.drive) or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+                return None  # fixed local drives only, never UNC, device paths or mapped network shares
+            if any(':' in part or part.endswith((' ', '.')) or
+                   re.match(r'^(?:con|aux|nul|prn|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)', part, re.I)
+                   for part in path.parts[1:]):
+                return None
+        # Check each component before accessing any descendants, including cloud placeholders.
+        for part in [*reversed(path.parents), path]:
+            info = part.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x1400:
+                return None  # FILE_ATTRIBUTE_REPARSE_POINT or FILE_ATTRIBUTE_OFFLINE
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 32 * 1024 * 1024:
+            return None
+        return path
+
+    def resource_thumbnail(self, body):
+        """An optional first-frame raster preview. Never fall back to serving the original."""
+        import io
+        with self._thumbnail_slots:
+            try:
+                path = self._thumbnail_path(body)
+                if path is None:
+                    return None
+                from PIL import Image, ImageOps
+                formats = ('PNG', 'JPEG', 'GIF', 'WEBP', 'BMP', 'TIFF', 'ICO', 'AVIF')
+                with path.open('rb') as stream, Image.open(stream, formats=formats) as image:
+                    if max(image.size) > 16384 or image.width * image.height > 24_000_000:
+                        return None
+                    image.thumbnail((224, 224), Image.Resampling.LANCZOS)
+                    thumb = ImageOps.exif_transpose(image).convert('RGBA')
+                    thumb.info.clear()  # discard EXIF, location, text chunks and colour profile
+                    out = io.BytesIO()
+                    thumb.save(out, format='PNG')
+                    return out.getvalue()
+            except Exception:
+                # Missing optional decoder, unsupported/corrupt data or a file disappearing
+                # while a tool edits it: retain the click-to-open link and icon.
+                return None
+
     def resource_image(self, body):
         """Read a local image using its actual format; the browser handles image decoding."""
         result = self.open_path({**body, 'resolve_only': True})
@@ -2478,7 +2604,7 @@ class Handler(BaseHTTPRequestHandler):
             # xterm generates font metrics and terminal colours inside this dedicated local frame.
             policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; frame-src http://127.0.0.1:*; base-uri 'none'; frame-ancestors 'self'"
         else:
-            policy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors " + FRAME_ANCESTORS
+            policy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors " + FRAME_ANCESTORS
         self.send_header('Content-Security-Policy', policy)
         self.end_headers()
         try:
@@ -2592,9 +2718,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authenticate(False):
                 return
             files = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/attachments.js': 'attachments.js',
-                     '/cli-receipts.js': 'cli-receipts.js',
+                     '/cli-receipts.js': 'cli-receipts.js', '/codex_desktop.js': 'codex_desktop.js',
                      '/project_team.js': 'project_team.js', '/project_team.css': 'project_team.css',
-                     '/settings.css': 'settings.css',
+                     '/settings.css': 'settings.css', '/themes.js': 'themes.js', '/themes.css': 'themes.css',
+                     '/pet_renderer.js': 'pet_renderer.js', '/theme_pets.js': 'theme_pets.js',
+                     '/pet_expressions.js': 'pet_expressions.js',
                      '/cli-terminal.html': 'cli-terminal.html', '/cli-terminal.js': 'cli-terminal.js',
                      '/vendor/xterm/xterm.js': 'vendor/xterm/xterm.js', '/vendor/xterm/addon-fit.js': 'vendor/xterm/addon-fit.js',
                      '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css',
@@ -2634,17 +2762,23 @@ class Handler(BaseHTTPRequestHandler):
                 path = attachments.checked_path(self.app.store, record)
                 mime = record['mime'] if record['kind'] == 'image' else 'application/octet-stream'
                 return self.respond(200, path.read_bytes(), mime)
+            elif route.path == '/api/resource-thumbnail':
+                raw = self.app.resource_thumbnail(q)
+                return self.respond(200 if raw else 204, raw or b'', 'image/png')
             elif route.path == '/api/resource':
                 raw, mime = self.app.resource_image(q)
                 return self.respond(200, raw, mime)
             elif route.path == '/api/bootstrap':
                 sources = transport.providers()
                 import default_model
-                default = default_model.effective(self.app.data_dir, sources)
+                with self.app.lock:
+                    default = default_model.effective(self.app.data_dir, sources)
+                    preferences = default_model.preferences(self.app.data_dir)
                 data = {'version': VERSION, 'providers': sources, 'projects': self.app.store.projects(), 'data_path': str(self.app.data_dir),
+                        'codex_desktop': self.app.codex_desktop.available(),
                         'default_provider': default['provider'], 'default_model': default['model'],
                         'default_model_source': default['source'],
-                        'default_mode': 'full', 'executor': 'native'}
+                        'default_mode': 'full', 'executor': 'native', 'run_preferences': preferences}
             elif route.path == '/api/effort':
                 # Reasoning control for an exact source/model; reads settings and probe records only.
                 data = self.app.effort_capability(q.get('provider'), q.get('model'))
@@ -2669,9 +2803,33 @@ class Handler(BaseHTTPRequestHandler):
                 import ui_theme
                 data = win_theme.current()
                 data['preference'] = ui_theme.load(self.app.data_dir)
+            elif route.path == '/api/theme/catalog':
+                import ui_theme
+                data = ({'profile': ui_theme.profile(self.app.data_dir, q['id'])} if 'id' in q
+                        else {'items': ui_theme.catalog(self.app.data_dir)})
+            elif route.path == '/api/theme/pets':
+                import ui_pets
+                if 'id' in q:
+                    import pet_expressions
+                    data = {'pet': ui_pets.get(self.app.data_dir, q['id'])}
+                    try:
+                        data['expressions'] = pet_expressions.catalog(self.app.data_dir, q['id'])
+                    except ValueError:
+                        # A missing or damaged optional collection must not disable a saved character.
+                        data.update(expressions=[], expressionWarning='表情包索引异常，仍可使用基础动作。')
+                else:
+                    data = ui_pets.catalog(self.app.data_dir)
+            elif route.path == '/api/theme/pets/expression':
+                import ui_pets
+                import pet_expressions
+                key = q.get('id')
+                if key not in {item['id'] for item in ui_pets.catalog(self.app.data_dir)['items']}:
+                    raise ValueError('请先选择角色库中的角色。')
+                data = {'expression': pet_expressions.get(self.app.data_dir, key, q.get('expression'))}
             elif route.path == '/api/ping':
                 busy = self.app.busy()
-                data = {'ok': True, 'version': VERSION, 'pid': os.getpid(), 'stale': backend_stale(), 'busy': busy,
+                data = {'ok': True, 'version': VERSION, 'pid': os.getpid(), 'instance_id': self.app.instance_id,
+                        'stale': backend_stale(), 'busy': busy,
                         # A restart for a code update keeps running turns (handover); these would still stop.
                         'handover': True, 'handover_blocked': self.app.handover_blockers() if busy else []}
             elif route.path == '/api/plugins':
@@ -2718,6 +2876,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.app.long_memory.search(q.get('project_id'),q.get('provider'),q.get('model'),q.get('q',''),int(q.get('limit','20')),archived=q.get('archived')=='true',status=q.get('status','active'))
             elif route.path == '/api/long-memory/item':
                 data = {'item':self.app.long_memory.get(q.get('project_id'),q.get('provider'),q.get('model'),q.get('id'))}
+            elif route.path == '/api/codex/threads':
+                data = self.app.codex_desktop.threads(q)
+            elif route.path == '/api/codex/thread':
+                data = self.app.codex_desktop.thread(q)
             elif route.path == '/api/chats/recent':
                 if q.get('archived', 'false') not in ('true', 'false'):
                     raise ValueError('归档筛选无效。')
@@ -2728,7 +2890,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Sidebar / phone "running" group and phone notifications: top-level human chats with a live run
                 # (any window). A sub-agent's chats and 辅助工作 (tests, probes a model started) stay out of it.
                 with self.app.lock:
-                    live = [(r['chat_id'], r['id'], bool(r.get('waiting'))) for r in self.app.runs.values() if r['status'] == 'running']
+                    live = [(r['chat_id'], r['id'], bool(r.get('waiting') and not r.get('replaying')))
+                            for r in self.app.runs.values() if r['status'] == 'running']
                 headers = {c['id']: c for c in self.app.store.chat_headers([c for c, _, _ in live])}
                 auxiliary = {p['id'] for p in self.app.store.projects() if p.get('kind') == 'auxiliary'}
                 data = {'runs': [dict(headers[c], run_id=i, waiting=w) for c, i, w in live if c in headers
@@ -2738,6 +2901,13 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'chats': [c for c in self.app.store.chats(q.get('project_id')) if c.get('origin','human') != 'delegation']}
             elif route.path == '/api/delegations':
                 data = {'delegations': self.app.delegations.list_for_chat(q.get('chat_id'))}
+            elif route.path == '/api/auxiliary-chats':
+                data = {'rows': auxiliary_chats.list_for_chat(self.app.store, q.get('chat_id'))}
+            elif route.path == '/api/team/director':
+                import team_director
+                team_director.prepare_members(self.app)
+                data = team_director.template(self.app, q.get('chat_id', ''), provider=q.get('provider'),
+                                              model=q.get('model'))
             elif route.path in ('/api/team', '/api/team/settings', '/api/team/routes', '/api/team/presets', '/api/team/scores'):
                 data = self.app.team_http_get(route.path, q)
             elif route.path == '/api/chat/links':
@@ -2746,13 +2916,13 @@ class Handler(BaseHTTPRequestHandler):
             elif route.path == '/api/chat' and q.get('view') == 'header':
                 data = {'chat': self.app.store.chat_header(q.get('id'))}
                 data['chat']['team'] = self.app.teams.get_for_chat(q.get('id'))
-                data['chat']['team_selection'] = self.app.team_selection(q.get('id'))
+                data['chat'].update(self.app.team_choice(q.get('id')))
             elif route.path == '/api/chat':
                 data = {'chat': self.app.store.get_chat(q.get('id'))}
                 data['chat']['delegations'] = self.app.delegations.list_for_chat(q.get('id'))
                 data['chat']['parent_delegation'] = self.app.delegations.parent_for_chat(q.get('id'))
                 data['chat']['team'] = self.app.teams.get_for_chat(q.get('id'))
-                data['chat']['team_selection'] = self.app.team_selection(q.get('id'))
+                data['chat'].update(self.app.team_choice(q.get('id')))
                 with self.app.lock:
                     data['active_run_id'] = next((r['id'] for r in self.app.runs.values() if r['chat_id'] == q.get('id') and r['status'] == 'running'), None)
             elif route.path == '/api/memories':
@@ -2782,10 +2952,14 @@ class Handler(BaseHTTPRequestHandler):
             elif route.path == '/api/run':
                 with self.app.lock:
                     run = self.app.runs.get(q.get('id'))
-                    if not run:
-                        raise ValueError('任务记录不存在；请重新打开对话查看已保存内容。')
-                    after = max(0, int(q.get('after', '0')))
-                    data = {'id': run['id'], 'status': run['status'], 'events': run['events'][after:], 'next': len(run['events'])}
+                    if run:
+                        after = max(0, int(q.get('after', '0')))
+                        replaying = bool(run.get('replaying'))
+                        data = {'id': run['id'], 'status': run['status'], 'instance_id': self.app.instance_id,
+                                'replaying': replaying, 'events': [] if replaying else run['events'][after:],
+                                'next': after if replaying else len(run['events'])}
+                if not run:
+                    return self.respond(400, {'code': 'run_missing', 'error': '任务记录不存在；请重新打开对话查看已保存内容。'})
             else:
                 return self.respond(404, {'error': '接口不存在。'})
             self.respond(200, data)
@@ -2814,6 +2988,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {'attachment': data})
             if length <= 0:
                 raise ValueError('请求大小无效。')
+            if route.path.startswith('/api/theme'):
+                limit = 34 if route.path in ('/api/theme/pets', '/api/theme/pets/preview') else 4
+                if length > limit * 1024 * 1024:
+                    raise ValueError('主题请求过大。')
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('请求格式须为 JSON。')
             body = json.loads(self._read_body(length))
@@ -2821,8 +2999,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('请求格式无效。')
             path = urlsplit(self.path).path
             store = self.app.store
-            if path in ('/api/team', '/api/team/settings', '/api/team/presets', '/api/team/selection', '/api/team/rate'):
+            if path == '/api/team/director':
+                import team_director
+                team_director.prepare_members(self.app)
+                data = team_director.template(self.app, body.get('chat_id', ''), provider=body.get('provider'),
+                                              model=body.get('model'), update=body)
+            elif path in ('/api/team', '/api/team/settings', '/api/team/presets', '/api/team/selection', '/api/team/rate'):
                 data = self.app.team_http_post(path, body)
+            elif path == '/api/codex/queue':
+                data = self.app.codex_desktop.queue(body)
+            elif path == '/api/codex/open':
+                data = self.app.codex_desktop.open_on_pc(body)
             elif path in ('/api/work-items', '/api/work-item/update', '/api/work-item/chat', '/api/work-item/evidence', '/api/work-item/undo'):
                 from organization_store import http_post
                 data = http_post(self.app, path, body, route.query)
@@ -2844,10 +3031,33 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/theme':
                 import ui_theme
                 data = {'preference': ui_theme.save(self.app.data_dir, body)}
+            elif path == '/api/theme/preview':
+                import theme_import
+                data = {'items': theme_import.preview(body.get('text'), body.get('filename'))}
+            elif path == '/api/theme/remove':
+                import ui_theme
+                ui_theme.forget(self.app.data_dir, body.get('id'))
+                data = {'ok': True}
+            elif path == '/api/theme/pets/preview':
+                import theme_pet
+                data = {'pet': theme_pet.unpack(body.get('files'))}
+            elif path == '/api/theme/pets':
+                import ui_pets
+                data = ui_pets.update(self.app.data_dir, body)
             elif path == '/api/default-model':
                 import default_model
                 import transport
-                data = {'default': default_model.save(self.app.data_dir, body, transport.providers())}
+                sources = transport.providers()
+                with self.app.lock:
+                    data = {'default': default_model.save(self.app.data_dir, body, sources)}
+            elif path == '/api/run-preferences':
+                import default_model
+                import transport
+                sources = transport.providers()
+                with self.app.lock:
+                    prefs = default_model.save_preferences(self.app.data_dir, body, sources)
+                    self.app.slots.exec_limit = prefs['parallel_limit']
+                    data = {'run_preferences': prefs, 'default': default_model.effective(self.app.data_dir, sources)}
             elif path == '/api/projects':
                 data = {'project': store.add_project(body.get('name'), body.get('path'),
                     kind=body.get('kind', 'regular'), parent_project_id=body.get('parent_project_id'))}
@@ -3023,7 +3233,9 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get('auxiliary'):
                     # Tests, comparisons and probes a model starts are filed under 辅助工作, not the main chat list.
                     project_id = store.auxiliary_project(project_id, body['auxiliary'])['id']
-                data = {'chat': store.create_chat(project_id, body.get('provider'), body.get('model'), title=body.get('title', '新对话'))}
+                parent = auxiliary_chats.active_parent(self.app, self.headers.get(auxiliary_chats.HEADER))
+                data = {'chat': store.create_chat(project_id, body.get('provider'), body.get('model'),
+                                                   title=body.get('title', '新对话'), auxiliary_parent=parent)}
             elif path == '/api/chat/link':
                 data = {'links': store.link_chats(body.get('chat_id'), body.get('source_chat_id'))}
             elif path == '/api/chat/unlink':
@@ -3041,9 +3253,14 @@ class Handler(BaseHTTPRequestHandler):
                 with self.app.lock:
                     existing = store.get_chat(body.get('id'))
                     changing_model = ('provider' in body or 'model' in body)
+                    if 'project_id' in body and ('title_locked' in body or 'title_revision' in body or
+                                                 ('title' in body and existing.get('title_locked'))):
+                        raise ValueError('请分别移动对话和修改标题。')
                     if 'select_ordinary' in body and 'project_id' in body:
                         raise ValueError('请分别移动对话和选择模型。')
-                    if (changing_model or body.get('archived') or 'project_id' in body) and any(
+                    if 'team_assist' in body and (set(body) != {'id', 'team_assist'} or existing.get('origin') == 'delegation'):
+                        raise ValueError('请在主对话中选择协作方式。')
+                    if (changing_model or body.get('archived') or 'project_id' in body or 'team_assist' in body) and any(
                             r['chat_id'] == body.get('id') and r['status'] == 'running' for r in self.app.runs.values()):
                         raise ValueError('会话正在执行，请结束后再更换模型、归档或移动。')
                     if 'project_id' in body:
@@ -3054,7 +3271,7 @@ class Handler(BaseHTTPRequestHandler):
                         store.move_chat(body.get('id'), body['project_id'])
                     if changing_model:
                         self.app.provider(body.get('provider', existing['provider']), body.get('model', existing['model']))
-                    fields = {k: body[k] for k in ('title', 'provider', 'model', 'archived', 'effort') if k in body}
+                    fields = {k: body[k] for k in ('title', 'title_locked', 'title_revision', 'provider', 'model', 'archived', 'effort') if k in body}
                     if 'effort' in body or (changing_model and existing.get('effort')):
                         import reasoning_effort
                         cap = self.app.effort_capability(body.get('provider', existing['provider']),
@@ -3070,9 +3287,12 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(ordinary, bool) or (ordinary and (
                             not changing_model or existing.get('origin') == 'delegation' or 'project_id' in body)):
                         raise ValueError('请在主聊天中选择普通模型。')
-                    data = {'chat': store.update_chat(body.get('id'), select_ordinary=ordinary, **fields)}
-                    if ordinary:
-                        data['chat']['team_selection'] = None
+                    if 'team_assist' in body:
+                        self.app.save_team_assist(existing['id'], body['team_assist'])
+                        data = {'chat': existing}
+                    else:
+                        data = {'chat': store.update_chat(body.get('id'), select_ordinary=ordinary, **fields)}
+                    data['chat'].update(self.app.team_choice(existing['id']))
             elif path == '/api/memory':
                 project, provider, model = body.get('project_id'), body.get('provider'), body.get('model')
                 scope, text = body.get('scope'), body.get('text')
@@ -3086,7 +3306,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/memory/restore':
                 data = {'revision': store.restore_memory(body.get('revision_id'))}
             elif path == '/api/send':
-                data = self.app.send(body)
+                parent = auxiliary_chats.active_parent(self.app, self.headers.get(auxiliary_chats.HEADER))
+                data = self.app.send(body, auxiliary_parent=parent) if parent else self.app.send(body)
             elif path == '/api/cancel':
                 data = self.app.cancel(body.get('run_id'))
             elif path == '/api/run/input':
@@ -3108,11 +3329,14 @@ class Handler(BaseHTTPRequestHandler):
             self.safe_error(error)
 
     def safe_error(self, error):
+        from codex_desktop import DesktopError
         from transport import MicuError
         from ai_platform.contracts.tools import ToolError
         from organization_store import OrganizationError
         if isinstance(error, ValueError) and getattr(error, 'code', '') in ('revision', 'team_revision', 'team_settings_conflict', 'team_presets_conflict'):
             self.respond(409, {'error': str(error)[:1000], 'code': error.code})
+        elif isinstance(error, DesktopError):
+            self.respond(error.status, {'error': str(error), 'code': 'codex_desktop'})
         elif isinstance(error, OrganizationError):
             self.respond(error.status, {'error': str(error)[:1000], 'code': error.code})
         elif isinstance(error, ToolError):
@@ -3128,10 +3352,50 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(500, {'error': '本机操作未完成；请检查路径、配置或写入权限。'})
 
 
+class WorkbenchHTTPServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR can bind over another local listener, routing authenticated
+    # requests unpredictably. The old listener must be gone before a hot restart.
+    if os.name == 'nt':
+        allow_reuse_address = False
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def read_desktop_handover(data_dir, stream):
+    """Only a launcher replacing this data directory's previous process may resume its UI."""
+    try:
+        previous = json.loads(stream.read(1025))
+        saved = json.loads((data_dir / 'session.json').read_text(encoding='utf-8'))
+        if (isinstance(previous, dict) and isinstance(saved, dict)
+                and type(previous.get('pid')) is int and previous['pid'] > 0
+                and type(previous.get('port')) is int and 0 < previous['port'] <= 65535
+                and isinstance(previous.get('token'), str) and re.fullmatch(r'[A-Za-z0-9_-]{43}', previous['token'])
+                and all(saved.get(key) == previous[key] for key in ('pid', 'port', 'token'))):
+            return previous
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def listen_desktop(port, previous=None):
+    """Keep the WebView origin and its token together, or issue a fresh pair."""
+    if previous and not port:
+        try:
+            return WorkbenchHTTPServer(('127.0.0.1', previous['port']), Handler), previous['token']
+        except OSError:
+            pass  # Never send the old credential to a new listener.
+    return WorkbenchHTTPServer(('127.0.0.1', port), Handler), None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path, default=DEFAULT_DATA)
     parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--from-launcher', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--handover-stdin', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--worker', type=Path)
     parser.add_argument('--idle-seconds', type=int, default=180)
     parser.add_argument('--no-background-memory',action='store_true')
@@ -3139,10 +3403,18 @@ def main():
                         help='Fuuko runtime file to announce this server in (app/pid/url/control); removed on exit')
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
+    startup_lock = None
     lock_handle = (args.data_dir / 'server.lock').open('a+b')
     if os.name == 'nt':
         import msvcrt
         try:
+            # Direct CLI/director starts must not win server.lock between the two
+            # backends of a launcher update. Acquire locks in launcher order. When
+            # contended, the caller already polls for the winning session.
+            if not args.from_launcher:
+                startup_lock = (args.data_dir / 'launcher.lock').open('a+b')
+                startup_lock.seek(0)
+                msvcrt.locking(startup_lock.fileno(), msvcrt.LK_NBLCK, 1)
             lock_handle.seek(0)
             if not lock_handle.read(1):
                 lock_handle.write(b'0')
@@ -3150,8 +3422,16 @@ def main():
             lock_handle.seek(0)
             msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
+            if startup_lock is not None:
+                startup_lock.close()
+            lock_handle.close()
             return 0
+    previous = read_desktop_handover(args.data_dir, sys.stdin.buffer) if args.handover_stdin else None
+    # Reserve the listener before the potentially lengthy history and journal recovery.
+    server, resumed_token = listen_desktop(args.port, previous)
     app = Workbench(args.data_dir, worker=args.worker)
+    if resumed_token:
+        app.token = resumed_token
     # Runs an earlier backend handed over (or left behind) continue here; only the rest are closed as interrupted.
     adopted = app.adopt_runs()
     app.store.recover_interrupted(exclude=adopted)
@@ -3160,7 +3440,6 @@ def main():
         daily = default_workspace_path(args.data_dir)
         daily.mkdir(parents=True, exist_ok=True)
         app.store.add_project('日常对话', str(daily.resolve()))
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     server.daemon_threads = True
     server.app = app
     app.httpd = server
@@ -3169,6 +3448,8 @@ def main():
     temp = args.data_dir / ('session-' + uuid.uuid4().hex + '.tmp')
     temp.write_text(json.dumps(session), encoding='utf-8')
     os.replace(temp, session_path)
+    if startup_lock is not None:
+        startup_lock.close()  # normal direct starts own launcher.lock only until publication
     for runtime_file in args.runtime_file:
         try:
             app.attach_runtime_file(str(Path(runtime_file).resolve()))

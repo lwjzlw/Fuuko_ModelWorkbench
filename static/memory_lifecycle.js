@@ -35,9 +35,14 @@ function appendMemoryLifecycle(body, item, context, stillCurrent) {
     Number.isInteger(item.revision) ? '版本 '+item.revision : ''].filter(Boolean).join(' · ')));
   if(item.subject) info.append(el('p','field-hint','主题：'+item.subject));
   if(item.source_valid===false) info.append(el('p','long-memory-error','保存依据已变化或不可用，此条目当前不会用于自动召回。'));
-  if(item.status==='candidate') info.append(el('p','field-hint',item.managed_by==='user'
-    ? '编辑只保存内容；核对后需单独采用，才会用于后续对话。'
-    : '与已有条目冲突，暂未生效。不用处理：约 3 天后会自动采用或撤回，撤回的可在“已撤回”里恢复。'));
+  if(item.status==='candidate') {
+    const hint=item.requires_confirmation
+      ? '等待你确认。点「采用」后才会用于后续对话。开启人工确认期间，后台不会自动采用或撤回这条共享记忆。'
+      : item.managed_by==='user'
+        ? '编辑只保存内容，核对后需单独采用，才会用于后续对话。'
+        : '暂未生效。后台复核通过后自动采用。自上次更新满 72 小时仍未通过时，后台会尝试撤回。可在“已撤回”里恢复。';
+    info.append(el('p','field-hint',hint));
+  }
   if(item.status==='stale') info.append(el('p','field-hint','编辑只保存内容；核对后需单独采用，才会用于后续对话。'));
   if(item.status==='superseded') info.append(el('p','field-hint','已被新条目替代。要退回这一版：先撤回新条目，再点「恢复这一版」。'));
   for(const [key, label] of [['valid_from','开始适用'],['valid_until','有效至'],['review_after','复核日期']]) {
@@ -49,6 +54,7 @@ function appendMemoryLifecycle(body, item, context, stillCurrent) {
     try {
       await api('/api/long-memory/transition',{...context,id:item.id,action,expected_revision:item.revision,...(metadata?{metadata}:{})});
       if(stillCurrent()) await loadLongMemory();
+      if(item.requires_confirmation) await loadAutoMemory();
       toast('记忆状态已更新');
     } finally {actions.querySelectorAll('button').forEach(b=>b.disabled=false);}
   };

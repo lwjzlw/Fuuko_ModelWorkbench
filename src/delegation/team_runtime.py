@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 
+ASSIST_CHOICE = {'mode': 'assist'}
+
 
 class TeamRuntimeMixin:
     def init_project_teams(self):
@@ -25,18 +27,36 @@ class TeamRuntimeMixin:
             inspect_run=self._inspect_team_run, route_catalog=self._team_route_catalog,
             verify_evidence=self._team_evidence, verify_artifacts=self._team_artifacts,
             select_route=lambda team, task, routes: self.team_routes.recommend(task, routes))
+        from team_collection import collect_member_delivery
+        self.teams.collect_delivery = collect_member_delivery
+        self.teams.dispatch_guard = self._team_dispatch_guard
+        import team_director
         with self.teams._db(True) as db:
+            team_director.initialize(db)
             db.execute('CREATE TABLE IF NOT EXISTS team_runtime_cursor (team_id TEXT PRIMARY KEY, event_id INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS team_chat_selection (chat_id TEXT PRIMARY KEY, selection TEXT NOT NULL)')
 
-    def team_selection(self, chat_id):
+    def team_choice(self, chat_id):
+        # One persisted choice makes assisted and managed chats mutually exclusive.
+        # Only a managed selection can wake an old coordinator.
         with self.teams._db() as db:
             row = db.execute('SELECT selection FROM team_chat_selection WHERE chat_id=?', (chat_id,)).fetchone()
         if row is not None:
-            return json.loads(row['selection'])
-        # Existing teams predate the separate model-picker selection.
-        team = self.teams.get_for_chat(chat_id)
-        return copy.deepcopy(team['settings'].get('team_config', {'mode': 'auto'})) if team else None
+            choice = json.loads(row['selection'])
+        else:
+            # Existing teams predate the separate model-picker selection.
+            team = self.teams.get_for_chat(chat_id)
+            choice = copy.deepcopy(team['settings'].get('team_config', {'mode': 'auto'})) if team else None
+        assist = choice == ASSIST_CHOICE
+        return {'team_assist': assist, 'team_selection': None if assist else choice}
+
+    def team_selection(self, chat_id):
+        return self.team_choice(chat_id)['team_selection']
+
+    def save_team_assist(self, chat_id, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('项目组开关须为布尔值。')
+        self._save_team_selection(chat_id, ASSIST_CHOICE if enabled else None)
 
     def _save_team_selection(self, chat_id, selection):
         with self.teams._db(True) as db:
@@ -48,7 +68,8 @@ class TeamRuntimeMixin:
         if bound.get('team_config', {}).get('mode', 'auto') != 'auto':
             return copy.deepcopy(bound)
         settings = self.team_routes.settings(team['project_id'])
-        for key in ('workspace', 'source_message_id', 'current_request', 'coordinator_source_fingerprint', 'coordinator_effort', 'team_config'):
+        for key in ('workspace', 'source_message_id', 'current_request', 'retry_sources',
+                    'coordinator_source_fingerprint', 'coordinator_effort', 'team_config'):
             if key in bound:
                 settings[key] = copy.deepcopy(bound[key])
         return settings
@@ -271,6 +292,58 @@ class TeamRuntimeMixin:
         available = [r for r in routes if r['allowed'] and r['available']]
         return available if only_route_id else self.team_routes.recommend({}, available)
 
+    def _team_retry_notice(self, team, settings, text):
+        """Recover a failed team directive for a bare retry, without replaying a turn."""
+        def retry(value):
+            return value.strip().rstrip('。.!！').casefold() in ('重试', '请重试', '再试一次', 'retry')
+        if not team or not retry(text) or team['status'] in ('cancelled', 'cancelling', 'completed'):
+            return ''
+        from context_state import excerpt
+        source = settings['source_message_id']
+        bound = team['settings'].get('source_message_id')
+        # Older versions persisted only "retry" as current_request. Check the
+        # contiguous failed turns against the host's first message for each
+        # coordinator run. The directive itself always comes from human history.
+        first = {}
+        for m in team['messages']:
+            if not m['from_task_id'] and m['run_id']:
+                first.setdefault(m['run_id'], m['text'].split('\n', 1)[0])
+        headers = set(first.values())
+        sources = []
+        with self.store._connection() as db:
+            rows = db.execute("""SELECT id,role,status,origin,content FROM messages
+                    WHERE chat_id=? AND sequence < (SELECT sequence FROM messages WHERE id=? AND chat_id=?)
+                    ORDER BY sequence DESC""", (team['chat_id'], source, team['chat_id']))
+            while True:
+                answer = rows.fetchone()
+                if not answer or answer['role'] != 'assistant' or answer['status'] != 'error':
+                    return ''
+                # A manual continuation adds an assistant message only.
+                user = rows.fetchone()
+                while user and user['role'] == 'assistant' and user['status'] == 'error':
+                    user = rows.fetchone()
+                if (not user or user['role'] != 'user' or user['origin'] != 'human'
+                        or user['status'] != 'complete'
+                        or '用户本轮要求，原文message_id=' + user['id'] + '：' not in headers):
+                    return ''
+                if not sources and source != bound and (user['id'] != bound
+                        or answer['id'] != team['coordinator'].get('message_id')):
+                    return ''
+                sources.append(user['id'])
+                if not retry(user['content']):
+                    break
+        if not user['content'].strip() or user['content'].startswith('/'):
+            return ''
+        target = excerpt(user['content'], 1200)
+        check_updates = ''
+        if settings.get('delivery_policy') in ('wish', 'verified'):
+            settings.update(current_request=target, retry_sources=sources)
+            check_updates = '通过 overview 的 updates_read_args 核对补充。'
+        return ('本轮重试此前失败的项目组要求。先核对已有成果、已送达补充和工具回执，只接续未完成部分，'
+                '不重复派工或重放有副作用的操作。可用 project_team evidence 读取原文，message_id='
+                + user['id'] + '。' + check_updates + '原要求摘录如下。\n'
+                + json.dumps(target, ensure_ascii=False))
+
     def bind_team_request(self, run, request, goal):
         # Keep the previous coordinator's durable handle available until its
         # ledger state is reconciled; ensure() below binds the new human turn.
@@ -294,6 +367,12 @@ class TeamRuntimeMixin:
         if settings.get('delivery_policy') in ('wish', 'verified'):
             from context_state import safe_text
             settings['current_request'] = safe_text(summary)
+        retry_notice = self._team_retry_notice(previous_team, settings, goal)
+        if retry_notice:
+            # Native workers consume turn_context. CLI adapters see only
+            # workspace_context and the current user message, even on resume.
+            for key in ('turn_context', 'workspace_context'):
+                request[key] = request.get(key, '') + '\n' + retry_notice
         self._bind_team_prompt(request, settings)
         team = self.teams.ensure(run['chat_id'], request['project_id'], summary, settings, coordinator)
         context = self.teams.context_for_chat(run['chat_id'], run['id'])
@@ -323,6 +402,12 @@ class TeamRuntimeMixin:
                 (team['id'], self.teams.get(team['id'])['last_event']))
         self.emit(run, {'type': 'status', 'text': '项目组模式：按任务分工与来源选型，不设固定并行上限。', 'team_id': team['id']})
 
+    def _team_dispatch_guard(self, team):
+        """Check again before reserving each member of a multi-task dispatch."""
+        if team['settings'].get('pause_on_unknown_cost') is not True:
+            return ''
+        return self.team_budget.snapshot(team['id'], team['settings'])['dispatch_pause_reason']
+
     def _start_team_task(self, team, task, route, package):
         from team_routes import resolve_effort, route_with_effort
         # Re-resolve at the actual launch boundary; configuration and allowlist can change.
@@ -331,6 +416,10 @@ class TeamRuntimeMixin:
         route = next((r for r in candidates if r['route_id'] == route.get('route_id')), None)
         if route is None:
             raise ValueError('派发时路线已不可用或不在本项目允许集合。')
+        if team['settings'].get('review_policy') == 'upstream':
+            from team_routes import upstream_key
+            if upstream_key(selected) != upstream_key(route):
+                raise ValueError('派发时模型上游已变化，请重新核对审查独立性后再派发。')
         provider, model = route['provider'], route['model']
         # Dispatch has already resolved automatic effort for this task. Verify
         # again against the exact live model before creating its worker chat.
@@ -351,8 +440,13 @@ class TeamRuntimeMixin:
         project = next((p for p in self.store.projects() if p['id'] == team['project_id']), None)
         if project is None or not Path(project['path']).is_dir():
             raise ValueError('项目目录不存在，未派发成员。')
-        chat = self.store.create_chat(team['project_id'], provider, model,
-            title='项目组 · ' + task['title'][:70], origin='delegation')
+        from team_member_chat import prepare_member_chat
+        fingerprint = self._source_fingerprint(provider, model)
+        chat, package, history, binding, continuation = prepare_member_chat(
+            self, team, task, route, project['path'], fingerprint, package)
+        if chat is None:
+            chat = self.store.create_chat(team['project_id'], provider, model,
+                title='项目组 · ' + task['title'][:70], origin='delegation')
         user = self.store.add_message(chat['id'], 'user', package, provider, model)
         answer = self.store.add_message(chat['id'], 'assistant', '', provider, model, status='pending')
         run = {'id': uuid.uuid4().hex, 'chat_id': chat['id'], 'message_id': answer['id'], 'status': 'running',
@@ -361,9 +455,11 @@ class TeamRuntimeMixin:
                'provider': provider, 'team_id': team['id'], 'team_task_id': task['id']}
         handle = {'run_id': run['id'], 'chat_id': chat['id'], 'message_id': answer['id']}
         self.teams.bind_attempt(team['id'], task['id'], task['attempt_id'], handle,
-                                effort_fallback=route if fallback else None)
+                                effort_fallback=route if fallback else None, member_binding=binding,
+                                continuation=continuation)
         context = self.teams.context_for_chat(chat['id'], run['id'])
-        request = {'kind': 'agent', 'provider': provider, 'model': model, 'messages': [{'role': 'user', 'content': package}],
+        request = {'kind': 'agent', 'provider': provider, 'model': model,
+                   'messages': history.get('messages', []) + [{'role': 'user', 'content': package}],
                    'system': '你是当前项目组的成员。按分配目标自主工作，通过项目组工具交流和提交产物。',
                    'max_tokens': self._output_budget(provider, model), 'max_steps': task.get('max_steps'),
                    'workspace': project['path'], 'mode': 'full', 'workspace_mode': 'shared',
@@ -371,9 +467,11 @@ class TeamRuntimeMixin:
                    'project_id': team['project_id'], 'source_message_id': user['id'], 'assistant_message_id': answer['id'],
                    'interactive': True, 'delegation_depth': 1, 'delegation_enabled': False,
                    'delegation_scope': task.get('write_scope', []), 'team_context': context,
-                   'source_fingerprint': self._source_fingerprint(provider, model),
+                   'source_fingerprint': fingerprint,
                    'turn_context': '共享项目目录，修改即时落盘；只处理分配范围。版本冲突先重读和协商，保留他人改动。'
                      '无整项目副本。读写范围和运行资源须与其他成员协调。' }
+        if history.get('native_turns'):
+            request['native_turns'] = history['native_turns']
         self._bind_team_prompt(request, team['settings'])
         if route.get('effort'):
             request['effort'] = route['effort']
@@ -396,11 +494,14 @@ class TeamRuntimeMixin:
                     (handle.get('message_id'), handle.get('chat_id'))).fetchone()
             if row and row['status'] in ('complete', 'error', 'cancelled'):
                 return {'status': row['status'], 'text': row['content'], 'usage': None,
-                        **self.team_budget.evaluation_metrics(self.teams.context_for_chat(handle['chat_id'])['team_id'], handle['run_id'])}
+                        **self.team_budget.evaluation_metrics(self.teams.context_for_chat(handle['chat_id'], handle['run_id'])['team_id'], handle['run_id'])}
             return {'status': 'interrupted', 'unknown_effect': True,
                     'text': '没有可接管的在途执行；已有文件和回执保留，核对后再续做。'}
         if run['status'] == 'running' or run.get('process') and run['process'].poll() is None:
             return {'status': 'running'}
+        if run['status'] == 'complete':
+            from team_member_chat import record_cli_session
+            record_cli_session(self, run)
         return {**self.team_budget.evaluation_metrics(run['team_id'], run['id']),
                 'status': run['status'], 'text': run.get('final_content', run.get('text', '')),
                 'steps': run.get('steps'), 'usage': run.get('usage'),
@@ -422,11 +523,30 @@ class TeamRuntimeMixin:
 
     def _team_evidence(self, context, evidence, target):
         from delegation import NON_EVIDENCE_TOOLS
+        from team_collection import is_coordination_receipt, successful_tool_receipt
         found = []
+        if context.get('task_id'):
+            with self.teams._db() as db:
+                attempt = db.execute('SELECT handle FROM team_attempts WHERE id=? AND task_id=? AND team_id=?',
+                    (context.get('attempt_id'), context['task_id'], context['team_id'])).fetchone()
+            handle = json.loads(attempt['handle']) if attempt else {}
+            if handle.get('run_id') != context.get('run_id') or handle.get('chat_id') != context.get('chat_id'):
+                raise ValueError('验证证据的成员执行身份已变化。')
         for reference in evidence:
             if not isinstance(reference, dict) or not reference.get('message_id') or not reference.get('call_id'):
                 raise ValueError('验证证据需要真实 message_id 与 call_id。')
             owner = self._team_message_owner(context, reference['message_id'])
+            if (context.get('task_id') and owner['chat_id'] == context['chat_id']
+                    and reference['message_id'] != handle.get('message_id')):
+                raise ValueError('历史对话仅供查阅，不能作为本次任务尝试的验证回执。')
+            if isinstance(target, dict) and target.get('id') and target.get('team_id'):
+                with self.teams._db() as db:
+                    prior = db.execute('''SELECT 1 FROM team_attempts a WHERE a.team_id=? AND a.task_id=?
+                        AND json_extract(a.handle,'$.message_id')=? AND EXISTS (
+                        SELECT 1 FROM team_attempts b WHERE b.task_id=a.task_id AND b.number>a.number)''',
+                        (context['team_id'], target['id'], reference['message_id'])).fetchone()
+                if prior:
+                    raise ValueError('不能用同一任务较早尝试的回执证明最近一次执行。')
             # CLI public receipts may have arrived before the final turn settles.
             live = next((r for r in self.runs.values() if r['message_id'] == reference['message_id']), None)
             if live and live.get('tools'):
@@ -450,17 +570,10 @@ class TeamRuntimeMixin:
             output = payload.get('result') if isinstance(payload, dict) else None
             if name == 'toolbox_call' and isinstance(output, dict):
                 name, output = output.get('tool'), output.get('result')
-            if name in NON_EVIDENCE_TOOLS or name in ('project_team', 'user_followup'):
+            if (name in NON_EVIDENCE_TOOLS or name in ('project_team', 'user_followup')
+                    or is_coordination_receipt({**row, 'result': payload}, ledger)):
                 raise ValueError('协作、计划或报告回执不能当成验证证据。')
-            successful = row.get('status') == 'complete' and isinstance(payload, dict) and payload.get('ok') is True
-            if isinstance(payload, dict):
-                successful = successful and payload.get('evidence_saved') is not False and payload.get('output_archived') is not False
-                successful = successful and not (payload.get('truncated') and not payload.get('full_result_evidence'))
-            if isinstance(output, dict):
-                successful = successful and not any(output.get(k) for k in ('isError', 'error', 'running', 'timed_out', 'cancelled'))
-                successful = successful and all(output.get(k) is not False for k in ('ok', 'success', 'evidence_saved', 'output_archived'))
-                if name in ('run_command', 'command_session'):
-                    successful = successful and type(output.get('exit_code')) is int and output['exit_code'] == 0
+            successful = row.get('status') == 'complete' and successful_tool_receipt(name, payload, output)
             found.append({'message_id': reference['message_id'], 'call_id': reference['call_id'],
                 'name': name, 'receipt_sha256': hashlib.sha256(text.encode()).hexdigest(), 'successful': bool(successful)})
         return found
@@ -526,12 +639,13 @@ class TeamRuntimeMixin:
                         args.get('message_id'), args.get('call_id', ''), args.get('offset', 0), args.get('limit', 8000),
                         expected_sha256=args.get('sha256', ''), include_question=include_question)
                 else:
-                    if action == 'dispatch':
+                    if action in ('assign', 'dispatch'):
                         state = self.teams.get(context['team_id'])
                         settings = self._team_effective_settings(state)
                         self.teams.ensure(state['chat_id'], state['project_id'], settings=settings)
                         check = self.team_budget.check(state['id'], settings)
                         if check['stop']: raise ValueError(check['reason'])
+                        if check['dispatch_paused']: raise ValueError(check['dispatch_pause_reason'])
                         self._watch_team_budget(state['id'])
                     if action in ('pause', 'resume', 'cancel'):
                         with self.lock:
@@ -542,12 +656,15 @@ class TeamRuntimeMixin:
                         state = self.teams.get(context['team_id'])
                         settings = self._team_effective_settings(state)
                         envelope['result']['policy'] = {k: settings.get(k) for k in (
-                            'strategy', 'review_policy', 'delivery_policy', 'workspace_policy', 'max_cash', 'cash_currency', 'max_runtime', 'max_steps')}
-                        envelope['result']['original_request'] = {'message_id': state['settings'].get('source_message_id'),
+                            'strategy', 'review_policy', 'delivery_policy', 'workspace_policy', 'max_cash', 'cash_currency',
+                            'max_runtime', 'max_steps', 'use_role_scores', 'pause_on_unknown_cost')}
+                        original = state['settings'].get('retry_sources') or [state['settings'].get('source_message_id')]
+                        envelope['result']['original_request'] = {'message_id': original[-1],
                             'read_tool': 'project_team', 'action': 'evidence'}
-                        costs = self.team_budget.snapshot(state['id'])
+                        costs = self.team_budget.snapshot(state['id'], settings)
                         envelope['result']['cost'] = {k: costs.get(k) for k in (
-                            'cash', 'subscriptions', 'wall_seconds', 'steps', 'known_steps', 'unknown_requests', 'run_count')}
+                            'cash', 'subscriptions', 'wall_seconds', 'steps', 'known_steps', 'unknown_requests', 'run_count',
+                            'metered_unknown_requests', 'metered_runs_without_usage', 'dispatch_paused', 'dispatch_pause_reason')}
             except Exception as error:
                 envelope['error'] = str(error)[:1600]
             try:
@@ -603,7 +720,7 @@ class TeamRuntimeMixin:
 
     def _team_bound_user(self, state):
         with self.store._connection() as db:
-            user = db.execute("SELECT id FROM messages WHERE chat_id=? AND role='user' ORDER BY sequence DESC LIMIT 1",
+            user = db.execute("SELECT id,content FROM messages WHERE chat_id=? AND role='user' ORDER BY sequence DESC LIMIT 1",
                               (state['chat_id'],)).fetchone()
         if not user or user['id'] != state['settings'].get('source_message_id'):
             raise ValueError('主对话已有新的用户消息，请在项目组模式发送新要求后继续。')
@@ -678,6 +795,7 @@ class TeamRuntimeMixin:
             # from the versioned team state and evidence, not disguised as a new user.
             end = max(i for i, m in enumerate(context['messages']) if m['role'] == 'user') + 1
             user = self._team_bound_user(state)  # A context rebuild can take time.
+            retry_notice = self._team_retry_notice(state, settings, user['content'])
             current = self.teams.get(team_id)
             if (current['status'] != state['status'] or current['coordinator'] != state['coordinator']
                     or getattr(self, '_team_shutting_down', False)):
@@ -689,9 +807,13 @@ class TeamRuntimeMixin:
                 'events': [], 'process': None, 'group': None, 'text': '', 'cancel': False, 'agent': True,
                 'tools': [], 'inputs': [], 'waiting': None, 'mode': 'full', 'project_id': state['project_id'],
                 'provider': provider, 'team_id': team_id}
-            notice = ('宿主事件接续；没有新增用户授权。继续原目标，从project_team overview读取当前任务和成员成果，'
+            notice = ('宿主事件接续；没有新增用户授权。继续原目标，按下方进度处理当前任务和成员成果，'
                 '核对证据、处理局部返工并完成集成交付。已有任务不要重复派发。先完成不依赖用户决定的部分，仅余关键取舍时才pause，说明问题和建议。'
                 '前次负责人回复message_id=' + str(state['coordinator'].get('message_id', '')))
+            from team_collaboration import continuation_notice
+            notice += continuation_notice(state)
+            if retry_notice:
+                notice += '\n' + retry_notice
             if settings.get('delivery_policy') in ('wish', 'verified'):
                 updates = [m for m in state['messages'] if m['kind'] == 'user_update'
                            and m['id'].startswith(user['id'] + '.')]
@@ -711,6 +833,8 @@ class TeamRuntimeMixin:
                 'delegation_enabled': False, 'auto_handoff_enabled': False, 'team_continuation': True,
                 'team_continuation_note': notice, 'cli_input': self._accepts_cli_input(provider)}
             self._bind_team_prompt(request, settings)
+            if retry_notice and request.get('workspace_context', '').endswith('\n' + retry_notice):
+                request['workspace_context'] = request['workspace_context'].removesuffix('\n' + retry_notice)
             request.pop('team_bridge', None)
             request.pop('cli_command', None)  # Never replay a one-shot CLI command on a team event.
             request['effort'] = effort
@@ -832,7 +956,8 @@ class TeamRuntimeMixin:
     def _team_with_cost(self, team):
         if team is None: return None
         self._reconcile_team_cost(team)
-        team['cost'] = {**team.get('cost', {}), **self.team_budget.snapshot(team['id'])}
+        settings = self._team_effective_settings(team)
+        team['cost'] = {**team.get('cost', {}), **self.team_budget.snapshot(team['id'], settings)}
         return team
 
     def team_http_get(self, path, query):
@@ -861,6 +986,12 @@ class TeamRuntimeMixin:
         """Resume the bound turn without replacing a different next-turn choice."""
         team_id, chat_id = context['team_id'], context['chat_id']
         state = self.teams.get(team_id)
+        if isinstance(args, dict) and 'retry_run_id' in args:
+            owner = state['coordinator']
+            if (state['status'] != 'active' or not owner.get('run_id')
+                    or owner['run_id'] != args['retry_run_id']
+                    or self._inspect_team_run(owner)['status'] != 'error'):
+                raise ValueError('负责人状态已变化，请刷新后再决定是否重试。')
         if state['status'] in ('cancelling', 'cancelled'):
             raise ValueError('项目组已停止，请在项目组模式发送新要求。')
         live = next((r for r in self.runs.values() if r['chat_id'] == chat_id and r['status'] == 'running'), None)
@@ -870,7 +1001,8 @@ class TeamRuntimeMixin:
             # Pausing dispatch leaves an existing coordinator running.
             return self.teams.call(context, 'resume', args)
 
-        selection = self.team_selection(chat_id)
+        choice = self.team_choice(chat_id)
+        selection = choice['team_selection']
         result = None
         def activate():
             nonlocal result
@@ -884,7 +1016,7 @@ class TeamRuntimeMixin:
                 self.teams.call(self.teams.context_for_chat(chat_id), 'pause', {})
             raise
         bound = state['settings'].get('team_config', {'mode': 'auto'})
-        if selection is None:
+        if selection is None and not choice['team_assist']:
             self._save_team_selection(chat_id, bound)
         elif selection != bound:
             self.emit(self.runs[run_id], {'type': 'status', 'text': '继续本轮原配置，新选择将在下次发送时使用。'})

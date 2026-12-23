@@ -1,4 +1,12 @@
 /* Project-team configuration and activity use the application's existing palette. */
+#settingsDialog #runPreferences{margin-top:12px}
+#runPreferences .team-field{max-width:320px}
+.run-source-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:4px 14px;max-height:27vh;overflow:auto;margin-bottom:10px}
+.run-source-list label{display:flex;gap:8px;align-items:center;overflow-wrap:anywhere;font-size:13px;padding:5px 0;cursor:pointer}
+.run-source-list input{accent-color:var(--accent);flex:none}
+.team-required-files{margin:10px 0}
+.team-required-files code{display:block;font-size:13px;overflow-wrap:anywhere}
+.team-cost-warning{padding:10px 14px;line-height:1.6;font-size:13px;border-left:3px solid #c58a2c;background:color-mix(in srgb,#c58a2c 10%,var(--bg));color:var(--fg);overflow-wrap:anywhere}
 .team-dialog{width:min(960px,calc(100vw - 40px));max-width:960px;max-height:90dvh;padding:26px;overflow:auto;color:var(--fg);background:var(--bg)}
 .team-dialog[open]{display:block}.team-dialog [hidden]{display:none!important}.team-dialog h3{font-size:15px;margin:0 0 12px}.team-dialog h4{font-size:13px;margin:8px 0}.team-dialog .field-hint{font-size:12px;line-height:1.7}
 .team-tabs{display:flex;gap:5px;flex-wrap:wrap;border-bottom:1px solid color-mix(in srgb,var(--fg) 15%,var(--bg));padding-bottom:9px;margin:0 0 20px}.team-tab{border:0;border-radius:6px;padding:8px 12px;background:transparent;color:var(--fg);font:inherit;font-size:13px;cursor:pointer}.team-tab[aria-selected=true]{background:color-mix(in srgb,var(--fg) 9%,var(--bg));font-weight:600}.team-tab:focus-visible,.team-task-button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -6,7 +14,7 @@
 @media(max-width:700px){.team-dialog{width:calc(100vw - 20px);max-height:95dvh;padding:20px 15px}.team-form-grid,.team-task-layout{grid-template-columns:1fr}.team-overview-head{flex-direction:column}.team-actions{justify-content:flex-start}.team-task-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.team-task-button{padding:10px}.team-route-row{align-items:flex-start}.team-route-row>.caption-button{font-size:11px}.team-tabs{gap:3px}.team-tab{padding:8px;font-size:12px}}
 @media(max-width:420px){.team-task-list{grid-template-columns:1fr}.team-route-row{flex-wrap:wrap}.team-route-row>.caption-button{margin-left:25px}.team-tabs{gap:0}.team-tab{padding:8px 6px}}
 
-.team-model-manage{align-self:flex-start;margin:10px 12px 16px}.team-model-option .model-option-main{flex:1}.team-preset-actions{justify-content:flex-start;margin:14px 0}.team-preset-actions button{white-space:normal}
+.team-model-option .model-option-main{flex:1}.team-preset-actions{justify-content:flex-start;margin:14px 0}.team-preset-actions button{white-space:normal}
 /* 岗位分工、评价与历史（2026-12-11） */
 .team-role-history{margin:10px 0 0;font-size:12px;line-height:1.7;color:var(--text-2);display:flex;flex-direction:column;gap:4px}
 .team-role-tip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--fg)}
@@ -74,15 +82,12 @@
   #settingsDialog .dialog-footer>button{padding-inline:9px}
 }
 /* Team choices share the model picker. Filter controls for single models stay out of this tab. */
-#modelDialog.teams-only :is(.model-filter-row,.model-family-tabs,.exact-model,.model-default-row){display:none!important}
-#modelDialog.teams-only .model-catalog{max-height:calc(90dvh - 212px)}
-#modelDialog.teams-only .model-option-main{gap:4px}
-#modelDialog .team-model-option .model-option-source{white-space:normal;overflow-wrap:anywhere;font-size:12px;line-height:1.45}
-.team-picker-summary,.team-picker-history>summary{font-size:12px;line-height:1.45;color:color-mix(in srgb,var(--fg) 62%,var(--bg));overflow-wrap:anywhere}
+/* Managed configurations have their own list in the collaboration picker. */
+.team-picker-history>summary{font-size:12px;line-height:1.45;color:color-mix(in srgb,var(--fg) 62%,var(--bg));overflow-wrap:anywhere}
 .team-picker-history{border-top:1px solid color-mix(in srgb,var(--fg) 10%,var(--bg));margin-top:5px;padding:6px 0}
 .team-picker-history>summary{cursor:pointer;padding:9px 12px}
 .team-picker-history>summary:hover{color:var(--fg)}
-#modelDialog .team-model-manage{margin:7px 12px;padding:6px 0}
+
 #settingsDialog .team-lead-duty{grid-column:1/-1;font-size:12px;line-height:1.5;color:var(--settings-muted);margin:-6px 0 2px}
 #settingsDialog .team-role-duty{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:6px;color:var(--settings-muted);font-size:12px}
 #settingsDialog .team-role-duty strong{color:var(--fg);font-size:13px}
@@ -99,13 +104,25 @@
   #settingsDialog .team-role-card .team-form-grid{grid-template-columns:minmax(0,1fr) minmax(118px,38%);gap:7px}
   #settingsDialog .team-role-card .team-field>.text-input{padding:7px 5px;font-size:12px}
   #settingsDialog .team-role-duty{gap:4px 8px}
-  #modelDialog.teams-only .model-catalog{max-height:calc(90dvh - 200px)}
 }
 
 #settingsDialog .team-model-field{display:flex;align-items:end;gap:3px;min-width:0}
 #settingsDialog .team-model-field .team-field{flex:1;min-width:0}
 #settingsDialog .team-model-field .icon-button{width:28px;height:34px;flex:none;color:var(--settings-muted)}
-#settingsDialog #teamLoadCli{margin:0 0 6px;padding:4px 0}
+/* The same display filter is available next to the owner, members and search. */
+.team-route-filters{grid-column:1/-1;display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;min-width:0}
+.team-route-kinds{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.team-route-kinds .team-kind{appearance:none;background:none;color:inherit;border:0;font:inherit;font-size:12px;padding:6px 8px;line-height:1.3;border-radius:6px;cursor:pointer;white-space:nowrap}
+.team-route-kinds .team-kind:hover{background:color-mix(in srgb,var(--fg) 6%,transparent)}
+.team-route-kinds .team-kind[aria-pressed=true]{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);font-weight:600}
+.team-route-filters select.text-input{flex:1;min-width:106px;max-width:100%;width:0;font-size:12px;padding:5px 7px;height:31px;text-overflow:ellipsis}
+.team-route-filters .team-cli-refresh{white-space:nowrap;font-size:12px;margin:0;padding:5px 0;color:var(--accent)}
+.team-route-filters [hidden]{display:none!important}
+#teamPoolFilters,#teamSearchFilters{margin-bottom:9px}
+@media(max-width:620px){
+  .team-route-kinds{flex-basis:100%;justify-content:space-between}
+  .team-route-kinds .team-kind{padding:6px 5px}
+}
 #teamModelSearchDialog{width:min(540px,calc(100vw - 22px));padding:18px}
 #teamModelSearchDialog .dialog-heading{margin-bottom:12px}
 #teamModelSearchDialog input{width:100%}
@@ -115,3 +132,159 @@
 .team-search-item span{font-size:12px;color:color-mix(in srgb,var(--fg) 62%,var(--bg))}
 .team-search-item:is(:hover,:focus-visible,[aria-pressed=true]){background:color-mix(in srgb,var(--accent) 10%,var(--bg))}
 .team-search-item:disabled{opacity:.52}
+
+/* Session continuity, proposal decisions and final assembly stay with the existing team record. */
+#projectTeamDialog{--team-line:color-mix(in srgb,var(--fg) 13%,var(--bg));--team-muted:color-mix(in srgb,var(--fg) 70%,var(--bg));--team-ink:color-mix(in srgb,var(--accent) 74%,var(--fg))}
+.team-inline-link,.team-proposal-jump{appearance:none;background:transparent;border:none;font:inherit;cursor:pointer;text-align:left;color:var(--team-ink);padding:0}
+.team-inline-link{overflow-wrap:anywhere;text-decoration:underline;text-decoration-color:color-mix(in srgb,currentColor 45%,transparent);text-underline-offset:3px}
+.team-inline-link:hover{text-decoration-color:currentColor}
+:is(.team-inline-link,.team-proposal-jump,.team-message[tabindex],.team-task-detail h3):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.team-pending-count{display:inline-block;min-width:17px;line-height:17px;margin-left:6px;padding:0 4px;border-radius:6px;font-size:11px;background:color-mix(in srgb,var(--accent) 13%,var(--bg));color:var(--team-ink)}
+.team-task-context,.team-collected{font-size:12px;font-weight:400;color:var(--team-muted)}
+.team-collected{margin-inline-start:10px}
+.team-continuity{display:flex;align-items:baseline;gap:4px 10px;flex-wrap:wrap;margin:8px 0;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;line-height:1.65}
+.team-continuity-reason{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--team-muted)}
+.team-integration-head,.team-proposal-totals,.team-message-heading{display:flex;gap:5px 14px;flex-wrap:wrap;align-items:baseline}
+.team-integration-head,.team-proposal-totals{font-size:13px;line-height:1.6;margin-bottom:8px}
+.team-dialog :is(.team-integration-head,.team-proposal-totals) h3{margin:0 auto 0 0}
+.team-proposals,.team-integration{margin-bottom:12px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.team-proposal-jump{display:grid;grid-template-columns:minmax(0,23%) minmax(0,1fr) auto;width:100%;gap:12px;border-top:1px solid var(--team-line);padding:8px 5px}
+.team-proposal-jump :is(strong,span){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-proposal-jump:hover{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
+.team-message-heading{line-height:1.65}
+.team-proposal-status{margin-inline-start:auto}
+.team-message[data-proposal=open] .team-proposal-status,.team-integration-row[data-kind=omitted]>span:first-child{color:color-mix(in srgb,#b54708 75%,var(--fg))}
+.team-message[data-proposal=accepted] .team-proposal-status{color:var(--team-ink)}
+.team-proposal-reason,.team-integration-note{margin:6px 0;line-height:1.7;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--team-muted)}
+.team-proposal-reason{padding-left:12px;border-left:2px solid var(--team-line)}
+.team-integration-rows{border-bottom:1px solid var(--team-line);max-height:32dvh;overflow:auto}
+.team-integration-row{display:grid;grid-template-columns:7em minmax(0,1fr) minmax(0,26%);gap:5px 12px;align-items:baseline;border-top:1px solid var(--team-line);padding:8px 0}
+.team-integration-row code{font-size:12px;white-space:pre-wrap}
+.team-integration-row .team-inline-link{justify-self:start;max-width:100%}
+@media(max-width:560px){
+  .team-integration-row{grid-template-columns:6.3em minmax(0,1fr);gap:2px 6px}
+  .team-integration-row .team-inline-link{grid-column:2}
+  .team-proposal-jump{grid-template-columns:minmax(0,1fr) auto;gap:1px 8px}
+  .team-proposal-jump strong{grid-column:1/-1}
+}
+
+/* A chat may use the ordinary model with optional collaboration guidance. */
+.team-assist:not([hidden]){display:flex;align-items:center;flex:none}
+#teamModeButton{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 8px;border:0;border-radius:8px;font-size:13px;color:var(--text-2);background:transparent;white-space:nowrap;cursor:pointer}
+#teamModeButton:disabled{cursor:default;opacity:.62}
+#teamModeButton [data-icon],.team-mode-option [data-icon]{display:grid;place-items:center;flex:none}
+#teamModeButton svg,.team-mode-menu svg{height:16px;width:16px}
+#teamModeButton [data-icon=chevron] svg{width:12px;height:12px}
+.team-assist:not([data-mode=direct]) #teamModeButton{color:var(--fg);background:color-mix(in srgb,var(--accent) 9%,var(--bg));font-weight:550}
+#teamModeButton:not(:disabled):hover,.team-mode-menu button:hover{background:var(--hover);color:var(--fg)}
+#teamModeButton:focus-visible,.team-mode-menu button:focus-visible,#teamPickerDialog :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.team-mode-menu{
+  position:fixed;inset:auto;margin:0;padding:5px;width:min(350px,calc(100vw - 16px));max-height:calc(100dvh - 16px);
+  border-radius:14px;background:var(--bg);color:var(--fg);border:1px solid var(--line);
+  box-shadow:0 7px 32px #0002,0 1px 3px #0001;box-sizing:border-box;
+}
+.team-mode-item{display:grid;grid-template-columns:minmax(0,1fr) 42px;gap:3px;align-items:center}
+.team-mode-option{display:grid;grid-template-columns:18px 1fr 15px;gap:9px;align-items:center;padding:10px;min-width:0;text-align:left;color:var(--fg);border-radius:9px;cursor:pointer}
+.team-mode-option[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 7%,var(--bg))}
+.team-mode-option strong{display:block;font-size:14px;font-weight:550;line-height:1.5}
+.team-mode-option small{display:block;font-size:12px;line-height:1.5;color:var(--text-2);margin-top:2px}
+.team-mode-option[aria-pressed=false] [data-icon=check]{visibility:hidden}
+.team-mode-item .icon-button{width:40px;height:32px;font-size:12px;white-space:nowrap;color:var(--text-2);border-radius:8px}
+#teamPickerDialog{width:min(530px,calc(100vw - 22px));padding:20px;max-height:calc(100dvh - 28px)}
+#teamPickerDialog[open]{display:flex;flex-direction:column;overflow:hidden}
+#teamPickerDialog .dialog-heading{margin-bottom:12px}
+#teamPickerDialog .model-search-row{display:flex;align-items:center;gap:8px}
+#teamPickerDialog .model-search{flex:1;min-width:0}
+#teamPickerList{min-height:0;overflow:auto;overscroll-behavior:contain;max-height:min(54dvh,570px);margin:12px 0 0;padding:3px 0;scrollbar-width:thin}
+#teamPickerList .model-option{min-height:0;padding:11px 9px;border-radius:9px;gap:10px}
+#teamPickerList .model-option-main{gap:3px}
+#teamPickerList .model-option-main strong{white-space:normal;overflow-wrap:anywhere}
+#teamPickerList .team-model-option .model-option-source{white-space:normal;overflow-wrap:anywhere;font-size:12px;line-height:1.45}
+.team-picker-footer{display:flex;align-items:center;gap:6px;justify-content:space-between;border-top:1px solid var(--line);padding-top:10px;color:var(--text-2);font-size:12px}
+.team-picker-footer button{white-space:nowrap}
+@media(max-width:560px){
+  #teamModeButton{font-size:12px;gap:4px;padding-inline:5px}
+  #teamModeButton [data-icon=share]{display:none}
+  #teamPickerDialog{padding:14px}
+  #teamPickerList .model-family-icon{display:none}
+}
+#teamDirectorDialog{width:min(820px,calc(100vw - 24px));max-height:calc(100dvh - 24px);padding:18px 22px}
+#teamDirectorDialog[open]{display:flex;flex-direction:column;overflow:hidden}
+#teamDirectorDialog .dialog-heading{margin:0 4px 8px;flex:none}
+#teamDirectorDialog :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.director-body{line-height:1.6;font-size:13px;overflow-wrap:anywhere;overflow:auto;overscroll-behavior:contain;padding:2px 4px 4px;scrollbar-width:thin;scroll-padding:10px}
+.director-body .text-input:not(.team-warning){color:var(--fg)}
+.director-owner,.director-identity{display:flex;align-items:center;gap:4px 10px}
+.director-identity{flex-wrap:wrap;min-width:0}
+.director-owner{justify-content:space-between;margin-bottom:12px}
+.director-identity span{color:var(--text-2);font-size:12px}
+.director-scope{flex:none;background:var(--hover);padding:3px 8px;border-radius:6px;font-size:12px}
+.director-paths{border-bottom:1px solid var(--line);margin:3px 0 10px;padding-bottom:6px}
+.director-current{flex:1;color:var(--text-2);font-size:12px;font-weight:400}
+.director-paths p{display:grid;grid-template-columns:6em minmax(0,1fr);margin:6px 0;line-height:1.55}
+.director-paths p span{color:var(--text-2)}
+.director-body .director-options{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.director-options .text-input{height:34px;padding:6px 7px;text-overflow:ellipsis}
+.director-options:not(:has(#directorTemplate)){grid-template-columns:repeat(2,minmax(0,1fr))}
+.director-body .field-hint{margin:6px 0 10px}
+.director-summary{margin:10px 0;background:color-mix(in srgb,var(--fg) 4%,transparent);border-radius:8px;padding:8px 11px}
+.director-summary .field-hint{margin:0;color:var(--text-2)}
+.director-summary .field-hint:empty{display:none}
+#directorPolicy{color:var(--fg)}
+.director-roster{margin-top:12px}
+.director-roster,.director-help{border-top:1px solid var(--line);--settings-muted:var(--text-2)}
+.director-roster>summary,.director-help>summary{font-weight:600;min-height:40px;border-radius:6px}
+.director-roster>summary:hover,.director-help>summary:hover{background:var(--hover)}
+.director-priority{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-2);font-weight:400}
+.director-count{font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+.director-roster .team-inline-heading{margin-bottom:6px}
+.director-roster .field-hint{margin:0}
+#directorAdd{flex:none;min-height:32px}
+#directorNote{resize:vertical;min-height:42px;max-height:34dvh;line-height:1.5;padding:8px 9px}
+.director-member{display:grid;grid-template-columns:40px minmax(0,1fr) minmax(0,1.5fr) 108px auto;gap:7px;align-items:center;padding:5px 0;border-top:1px solid var(--line)}
+.director-rank,.director-order{display:flex;align-items:center;gap:4px}
+.director-rank{cursor:pointer;color:var(--text-2);font-variant-numeric:tabular-nums}
+.director-rank input{accent-color:var(--accent);width:15px;height:15px;margin:2px}
+.director-member .text-input{min-width:0;width:100%;margin:0;font-size:13px;padding:6px 7px;height:33px;text-overflow:ellipsis}
+.director-member:has(input:not(:checked)) select{color:var(--text-2);background:transparent}
+.director-order button{height:30px;width:29px;padding:0;justify-content:center;font-size:16px}
+.director-order button[data-move="0"]:hover{color:var(--danger,#b6483b)}
+.director-order button:disabled{cursor:default;opacity:.3}
+.director-roster[open]+div .director-help{margin-top:5px}
+.director-footer{flex:none;flex-wrap:wrap;align-items:center;margin-top:10px;border-top:1px solid var(--line);padding:12px 4px 0;justify-content:flex-end}
+.director-footer button{white-space:nowrap;min-height:32px}
+#directorNotice{margin:0 auto 0 0;flex:1 1 160px;min-width:0;font-size:12px;overflow-wrap:anywhere;max-height:4.5em;overflow:auto}
+#directorNotice.team-error{flex-basis:100%}
+.director-guide,.director-tools li{white-space:pre-wrap}
+.director-tools{padding-left:1.4em}
+.director-tools li+li{margin-top:6px}
+@media(max-width:710px){
+  #teamDirectorDialog{padding:14px 10px}
+  .director-member{grid-template-columns:35px minmax(0,1fr) minmax(0,1fr);gap:5px;padding-block:8px}
+  .director-rank{grid-row:span 2}
+  .director-member .text-input{font-size:12px;padding:5px}
+  .director-order{justify-content:flex-end;gap:3px}
+  .director-order button{width:30px;height:32px}
+  .director-body .team-form-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #directorNotice{flex-basis:100%}
+  #teamDirectorDialog .director-footer{gap:5px;padding-top:8px;margin-top:4px}
+  #teamDirectorDialog .director-footer button{padding:6px 8px;font-size:12px}
+}
+@media(max-width:425px){
+  .director-roster>summary{display:grid;grid-template-columns:1fr auto 16px;gap:2px 7px}
+  .director-priority{grid-area:2 / 1 / 3 / -1;font-size:12px}
+  #teamDirectorDialog .director-footer{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #directorNotice,#directorReload{grid-column:1/-1}
+  #directorReset:not(:has(+ #directorFollow)){grid-column:1/-1}
+  .director-order button{width:min(29px,8.5vw)}
+}
+@media(max-height:460px){
+  #teamDirectorDialog{padding-block:6px}
+  #teamDirectorDialog .dialog-heading{margin-bottom:0}
+  #teamDirectorDialog .director-footer{max-height:38dvh;overflow:auto;margin-top:3px;padding-block:4px}
+}
+@container (width < 510px){
+  .topbar:has(.team-assist:not([hidden])) .model-picker-trigger{max-width:calc(100% - 200px);padding-inline:4px;gap:4px}
+}
+.topbar-actions #openProjectTeam { width:auto;min-width:36px;padding-inline:7px!important;flex:none;white-space:nowrap;margin-right:3px }
+@media(max-width:900px){#openProjectTeam .team-records-label{display:none}}

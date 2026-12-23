@@ -48,6 +48,7 @@ import org.json.JSONObject;
 public final class MainActivity extends Activity {
     private static final String START_URL = "https://remote.example.invalid/mw/";
     private WebView web;
+    private WorkspaceBar workspace;
     private LinearLayout errorPanel;
     private TextView errorMessage;
     private Button retryButton;
@@ -62,6 +63,17 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Route launcher starts before creating a remote WebView. Notifications and
+        // explicit Workstation intents must still open their desktop destination.
+        Intent launch = getIntent();
+        if (savedInstanceState == null && launch != null && Intent.ACTION_MAIN.equals(launch.getAction())
+                && chatFrom(launch) == null && Alerts.prefs(this).getBoolean("open_mobile", true)) {
+            WatchService.start(this); // No-op unless an existing task or explicit watch needs it.
+            startActivity(new Intent(this, PhoneActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            finish();
+            return;
+        }
         WebView.setWebContentsDebuggingEnabled(false);
         FrameLayout frame = new FrameLayout(this);
         web = new WebView(this);
@@ -72,12 +84,12 @@ public final class MainActivity extends Activity {
         int padding = Math.round(28 * getResources().getDisplayMetrics().density);
         errorPanel.setPadding(padding, padding, padding, padding);
         errorMessage = new TextView(this);
-        errorMessage.setText("暂时连不上 MW 遥控\n请检查手机网络后重试。电脑上的任务会继续运行。");
+        errorMessage.setText("暂时无法连接");
         errorMessage.setTextSize(17);
         errorMessage.setGravity(Gravity.CENTER);
         errorPanel.addView(errorMessage, new LinearLayout.LayoutParams(-1, -2));
         retryButton = new Button(this);
-        retryButton.setText("重试连接");
+        retryButton.setText("重试");
         retryButton.setOnClickListener(v -> {
             errorPanel.setVisibility(View.GONE);
             web.loadUrl(START_URL);
@@ -87,9 +99,10 @@ public final class MainActivity extends Activity {
         errorPanel.addView(retryButton, retryParams);
         errorPanel.setVisibility(View.GONE);
         frame.addView(errorPanel, new FrameLayout.LayoutParams(-1, -1));
-        setContentView(frame);
-        applySystemTheme(getResources().getConfiguration());
         updates = new UpdateController(this);
+        workspace = new WorkspaceBar(this, web, false, updates, () -> pageReady && resumed);
+        setContentView(workspace.wrap(frame));
+        applySystemTheme(getResources().getConfiguration());
 
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -161,8 +174,11 @@ public final class MainActivity extends Activity {
                 String capability = bridgeGuard.activate(pageReady ? url : "");
                 if (capability != null) view.evaluateJavascript(NativeBridgeGuard.wrapper(capability), value -> {
                     if (!bridgeGuard.allows(capability)) return;
-                    if (errorPanel.getVisibility() != View.VISIBLE && resumed) event("mw-resume");
+                    view.evaluateJavascript("if(typeof window.mwWorkspaceMenu==='function'){document.documentElement.classList.add('native-menu');if(window.mwWorkspaceMenu.shared)document.documentElement.classList.add('shared-menu')}",null);
+                    // A late page load can finish after the user switched to Mobile.
+                    event(errorPanel.getVisibility() != View.VISIBLE && resumed ? "mw-resume" : "mw-pause");
                     openPendingChat();
+                    workspace.openPendingMenu();
                 });
             }
 
@@ -244,8 +260,12 @@ public final class MainActivity extends Activity {
     private final class Bridge {
         @JavascriptInterface public void setToken(String capability, String token) {
             if (!bridgeGuard.allows(capability)) return;
-            Alerts.prefs(MainActivity.this).edit().putString("token", token == null ? "" : token.trim()).apply();
-            if (token == null || token.trim().isEmpty()) WatchService.stop(MainActivity.this);
+            String next = token == null ? "" : token.trim();
+            android.content.SharedPreferences prefs = Alerts.prefs(MainActivity.this);
+            if (!next.equals(prefs.getString("token", ""))) {
+                WatchService.stop(MainActivity.this);
+                prefs.edit().putString("token", next).remove("active").apply();
+            }
         }
         @JavascriptInterface public void setActive(String capability, String runs) {
             if (!bridgeGuard.allows(capability)) return;
@@ -288,6 +308,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (web == null) return;
+        Alerts.prefs(this).edit().putBoolean("open_mobile", false).apply();
         resumed = true;
         applySystemTheme(getResources().getConfiguration());
         WatchService.stop(this); // in the foreground the page itself shows reminders
@@ -297,16 +319,17 @@ public final class MainActivity extends Activity {
             event("mw-resume");
         }
         if (updates != null) updates.onResume();
+        if (workspace != null) workspace.refresh();
     }
 
     @Override protected void onPause() {
         resumed = false;
-        WatchService.start(this);
+        if (web != null) WatchService.start(this);
         if (updates != null) updates.onPause();
         event("mw-pause");
         if (web != null) {
             web.onPause();
-            web.pauseTimers();
+            // pauseTimers() would also freeze the on-device workspace in this process.
         }
         super.onPause();
     }
@@ -347,12 +370,13 @@ public final class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applySystemTheme(newConfig);
+        if(workspace!=null)workspace.reTheme(newConfig);
     }
 
     private void applySystemTheme(Configuration config) {
         boolean night = config != null && (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        int bg = night ? Color.rgb(0x12, 0x12, 0x14) : Color.rgb(0xF7, 0xF6, 0xF2);
-        int ink = night ? Color.rgb(0xEC, 0xEB, 0xE6) : Color.rgb(0x18, 0x18, 0x1B);
+        int bg = night ? Color.rgb(0x14, 0x1B, 0x1A) : Color.rgb(0xF6, 0xF7, 0xF5);
+        int ink = night ? Color.rgb(0xE6, 0xEF, 0xEB) : Color.rgb(0x19, 0x2B, 0x28);
         Window window = getWindow();
         if (window != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);

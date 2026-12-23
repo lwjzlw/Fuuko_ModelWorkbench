@@ -228,6 +228,115 @@ class ProjectTeamTests(unittest.TestCase):
         self.assert_code('evidence', lambda: self.call('publish', {'summary': 'x', 'evidence': [{'message_id': 'fake', 'call_id': 'fake'}]}))
         self.assertIsNone(self.call('overview')['publication'])
 
+    def test_required_artifact_paths_must_be_relative_files_and_plan_is_atomic(self):
+        for path in ('../x', r'..\x', 'x/../y', '/x', r'\\server\share', 'C:foo', 'D:/x',
+                     '.', './', '', 'x/', 'folder/.', 'x*.png', 'x?.txt', 'x:stream', 'x\x00', 'x. '):
+            with self.subTest(path=path):
+                self.assert_code('arguments', lambda: self.plan(required_artifacts=[path]))
+        for raw in ('a.txt', [None], None, [3]):
+            self.assert_code('arguments', lambda: self.call('plan', {
+                'tasks': [{'id': 'a', 'title': 'a', 'criteria': [{'id': 'c', 'description': 'ok'}]}],
+                'required_artifacts': raw}, cas=True))
+        self.assertEqual(self.call('overview')['task_count'], 0)
+
+    def test_required_files_reach_member_and_must_be_verified_by_host(self):
+        self.plan(required_artifacts=[r'.\out\a.txt', 'out/a.txt', 'b.txt'])
+        self.call('plan', {'tasks': [{'id': 'a', 'title': 'Renamed'}]}, cas=True)
+        self.call('dispatch')
+        self.assertIn('"required_artifacts":["out/a.txt","b.txt"]', self.started[0]['package'])
+        handle = self.started[0]['handle']
+        member = self.service.context_for_chat(handle['chat_id'], handle['run_id'])
+        self.assertEqual(self.call('overview', context=member)['task']['required_artifacts'], ['out/a.txt', 'b.txt'])
+        (self.workspace / 'out').mkdir()
+        for path in ('a.txt', 'b.txt', 'out/a.txt'):
+            (self.workspace / path).write_text('content')
+        args = {'summary': 'delivered'}
+        self.assert_code('required_artifacts', lambda: self.call('publish', args, member))
+        # Both files already exist. Neither a label nor a same-name file elsewhere counts.
+        args['artifacts'] = [{'path': 'b.txt'}, {'path': 'a.txt', 'label': 'out/a.txt'}]
+        self.assert_code('required_artifacts', lambda: self.call('publish', args, member))
+        self.assertIsNone(self.task('a')['publication'])
+        args['artifacts'].append({'path': 'out/a.txt'})
+        self.call('publish', args, member)
+        self.settle(); self.review(); self.publish('')
+        (self.workspace / 'out/a.txt').write_text('changed')
+        self.assert_code('version', lambda: self.call('complete', cas=True))
+
+    def test_required_task_files_change_rebinds_previous_manifest(self):
+        self.plan(); self.call('dispatch'); self.settle(); self.publish(); self.review()
+        self.call('plan', {'tasks': [{'id': 'a', 'required_artifacts': ['new.txt']}]}, cas=True)
+        self.assertFalse(self.task('a')['review']['current'])
+        self.assert_code('version', lambda: self.review())
+        self.assert_code('required_artifacts', lambda: self.publish())
+        self.call('plan', {'tasks': [{'id': 'a', 'required_artifacts': []}]}, cas=True)
+        self.assert_code('version', lambda: self.review())
+        self.call('publish', {'task_id': 'a', 'summary': 'analysis only'})
+        self.review()
+
+    def test_required_project_files_force_final_review_and_survive_settings_rebind(self):
+        self.plan(); self.call('dispatch'); self.settle(); self.publish(); self.review()
+        self.call('plan', {'required_artifacts': ['project.txt']}, cas=True)
+        self.service.ensure('main-chat', 'project', settings={'workspace': str(self.workspace), 'strategy': 'auto'})
+        self.assertEqual(self.call('overview')['required_artifacts'], ['project.txt'])
+        self.assert_code('required_artifacts', lambda: self.call('publish', {'summary': 'no files'}))
+        self.publish('')
+        self.assert_code('acceptance', lambda: self.call('complete', cas=True))
+        self.call('plan', {'criteria': [{'id': 'p', 'description': 'final result checked'}]}, cas=True)
+        self.review('')
+        self.call('plan', {'required_artifacts': []}, cas=True)
+        self.call('plan', {'required_artifacts': ['project.txt']}, cas=True)
+        self.assertFalse(self.call('overview')['review']['current'])
+        self.assert_code('version', lambda: self.review(''))
+        self.assert_code('acceptance', lambda: self.call('complete', cas=True))
+        self.publish(''); self.review('')
+        self.assertEqual(self.call('complete', cas=True)['status'], 'completed')
+
+    def test_required_files_page_and_host_relative_path_receipt(self):
+        paths = [f'out/{n}.txt' for n in range(40)]
+        view = self.call('plan', {'required_artifacts': paths}, cas=True)
+        self.assertEqual(view['required_artifacts_count'], len(paths))
+        args, result = view['required_artifacts_read_args'], []
+        while args:
+            page = self.call(**args)
+            result.extend(page['required_artifacts'])
+            args = page['page']['next_read_args']
+        self.assertEqual(paths, result)
+        # Only the host's verified paths count, even when the caller claims the right name.
+        def verify(context, raw, target):
+            return [{'path': p, 'sha256': 'a' * 64} for p in verified]
+        self.service.verify_artifacts = verify
+        verified = paths[:-1] + ['out/other.txt']
+        args = {'summary': 'delivered', 'artifacts': [{'path': p} for p in paths]}
+        self.assert_code('required_artifacts', lambda: self.call('publish', args))
+        verified = [str(Path(p)) for p in paths]
+        self.call('publish', args)
+
+    def test_required_files_changed_during_hashing_prevent_publish(self):
+        self.plan()
+        def verify(context, raw, target):
+            self.call('plan', {'tasks': [{'id': 'a', 'required_artifacts': ['new.txt']}]}, cas=True)
+            return [{'path': 'a.txt', 'sha256': 'b' * 64}]
+        self.service.verify_artifacts = verify
+        self.assert_code('version', lambda: self.publish())
+        self.assertIsNone(self.task('a')['publication'])
+
+    def test_required_files_use_real_runtime_verifier_across_restart(self):
+        from team_runtime import TeamRuntimeMixin
+        runtime = TeamRuntimeMixin()
+        self.call('plan', {'required_artifacts': ['成品/报告.md'],
+                           'criteria': [{'id': 'p', 'description': '已交付'}]}, cas=True)
+        runtime.teams = self.service = self.make_service(verify_artifacts=runtime._team_artifacts)
+        self.assertEqual(self.call('overview')['required_artifacts'], ['成品/报告.md'])
+        path = self.workspace / '成品' / '报告.md'
+        path.parent.mkdir()
+        path.write_text('v1')
+        args = {'summary': 'ready', 'artifacts': [{'path': str(path)}]}
+        self.call('publish', args)
+        path.write_text('v2')
+        self.assert_code('version', lambda: self.review(''))
+        self.call('publish', args); self.review('')
+        self.assertEqual(self.call('complete', cas=True)['status'], 'completed')
+
     def test_accepted_requires_current_publication_and_actual_evidence(self):
         self.plan(); self.call('dispatch'); self.settle()
         self.assert_code('version', lambda: self.review())
@@ -362,6 +471,73 @@ class ProjectTeamTests(unittest.TestCase):
         self.plan('audit', role='reviewer'); self.call('dispatch'); self.settle('audit')
         self.publish('audit'); self.review('audit'); self.publish('')
         self.assert_code('acceptance', lambda: self.call('complete', {}, cas=True))
+
+    def test_unknown_cost_can_pause_mid_batch_without_spending_attempt(self):
+        self.plan('a'); self.plan('b')
+        self.service.dispatch_guard = lambda team: '费用待核实' if self.started else ''
+        result = self.call('dispatch', {'task_ids':['a','b']})
+        self.assertEqual(result['waiting'], [{'task_id':'b', 'reason':'费用待核实'}])
+        self.assertFalse(self.task('b')['attempts'])
+        self.assertEqual(self.task('b')['status'], 'planned')
+
+    def test_different_upstream_requires_known_names_and_honours_assignments(self):
+        self.service.ensure('main-chat', 'project', settings={'workspace': str(self.workspace), 'review_policy': 'upstream'})
+        self.routes[0].update(operator='Example AI',source_evidence='configured_endpoint')
+        self.plan('work', route_id='official')
+        self.plan('audit', role='reviewer', dependencies=['work'], review_targets=[{'task_id':'work'}])
+        self.call('dispatch'); self.settle('work'); self.publish('work'); self.review('work')
+        for upstream in ('', 'unknown', 'EXAMPLEai'):
+            self.routes[1]['upstream'] = upstream
+            result = self.call('dispatch')
+            self.assertIn('上游', result['waiting'][0]['reason'])
+            self.assertEqual(self.task('audit')['attempts'], [])
+        self.routes[1]['upstream'] = 'Other'
+        self.assertFalse(self.call('dispatch', {'route_id':'official'})['started'])
+        self.call('dispatch')
+        member = self.service.context_for_chat(self.started[-1]['handle']['chat_id'])
+        self.publish('audit', context=member); self.settle('audit'); self.review('audit'); self.publish('')
+        self.assertEqual(self.task('audit')['attempts'][0]['route']['upstream'], 'Other')
+        self.call('complete', cas=True)
+
+    def test_upstream_review_never_attributes_an_old_report_to_a_new_member(self):
+        self.service.ensure('main-chat','project',settings={'workspace':str(self.workspace),'review_policy':'upstream'})
+        self.routes[0]['upstream'], self.routes[1]['upstream'] = 'A','B'
+        self.plan('work')
+        self.call('dispatch', {'route_id':'official'})
+        self.publish('work',context=self.service.context_for_chat(self.started[-1]['handle']['chat_id']))
+        self.settle('work'); self.review('work','needs_revision')
+        self.call('dispatch', {'route_id':'relay'}); self.settle('work')
+        with self.assertRaisesRegex(ProjectTeamError,'最近一次执行'):
+            self.review('work')
+        self.publish('work',content='republished after checking latest execution')
+        self.review('work')
+
+    def test_renaming_a_completed_assignment_to_reviewer_cannot_skip_review(self):
+        self.service.ensure('main-chat', 'project', settings={'workspace': str(self.workspace), 'review_policy': 'upstream'})
+        self.routes[0]['upstream'], self.routes[1]['upstream'] = 'A', 'B'
+        for identity in ('work', 'realwork'):
+            self.plan(identity, route_id='official')
+            self.call('dispatch'); self.settle(identity); self.publish(identity); self.review(identity)
+        self.call('plan', {'tasks': [{'id': 'realwork', 'role': 'reviewer'}]}, cas=True)
+        self.review('realwork')
+        self.plan('audit', role='reviewer', route_id='relay', review_targets=[{'task_id': 'work'}])
+        self.call('dispatch')
+        member = self.service.context_for_chat(self.started[-1]['handle']['chat_id'])
+        self.publish('audit', context=member); self.settle('audit'); self.review('audit'); self.publish('')
+        with self.assertRaisesRegex(ProjectTeamError, '审核.*realwork'):
+            self.call('complete', cas=True)
+
+    def test_stricter_review_rechecks_original_attempts_on_completion(self):
+        self.service.ensure('main-chat','project',settings={'workspace':str(self.workspace),'review_policy':'independent'})
+        self.plan('work'); self.plan('audit',role='reviewer',dependencies=['work'],review_targets=[{'task_id':'work'}])
+        self.call('dispatch'); self.settle('work'); self.publish('work'); self.review('work')
+        self.call('dispatch')
+        member = self.service.context_for_chat(self.started[-1]['handle']['chat_id'])
+        self.publish('audit',context=member); self.settle('audit'); self.review('audit'); self.publish('')
+        self.routes[0]['upstream'], self.routes[1]['upstream'] = 'A', 'B'
+        self.service.ensure('main-chat','project',settings={'workspace':str(self.workspace),'review_policy':'upstream'})
+        with self.assertRaisesRegex(ProjectTeamError,'上游'):
+            self.call('complete',cas=True)
 
     def test_independent_policy_acceptance_tracks_reviewer_input_version(self):
         self.service.ensure('main-chat', 'project', settings={'workspace': str(self.workspace), 'review_policy': 'independent'})

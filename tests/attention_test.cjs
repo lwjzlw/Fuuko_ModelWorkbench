@@ -39,5 +39,5 @@ assert.strictEqual(posted.length, 1);
 // Hooks are wired where runs finish, fail, lose the backend, or wait for the user.
 assert(text.includes("if(data.status==='complete')notifyAttention('complete',run.chatId);else if(data.status==='error')notifyAttention('error'"), 'finish hook missing');
 assert(text.includes("notifyAttention('error',run.chatId,'与后台的连接中断')"), 'lost-backend hook missing');
-assert(text.includes("if(run.waiting?.call_id!==event.call_id)notifyAttention('waiting'"), 'waiting hook missing (and must fire once per question)');
+assert(text.includes("if(!run.waiting.submitted&&previous?.call_id!==run.waiting.call_id)notifyAttention('waiting'"), 'notify only for new, still unanswered questions');
 console.log('attention helpers: ok');

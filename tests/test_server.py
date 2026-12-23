@@ -817,6 +817,17 @@ class ServerTests(unittest.TestCase):
         code, data = self.request("POST", "/api/default-model", {"provider": "", "model": ""})
         self.assertEqual((code, data["default"]["source"]), (200, "auto"))
 
+    def test_run_preferences_auth_bootstrap_and_versions(self):
+        old = self.request('GET','/api/bootstrap')[1]['run_preferences']
+        request = {'parallel_limit':6,'exclude_auto_sources':['grok'],'previous':old}
+        self.assertEqual(self.request('POST','/api/run-preferences',request,auth=False)[0],401)
+        self.assertEqual(self.request('POST','/api/run-preferences',request)[0],200)
+        self.assertEqual(self.request('POST','/api/run-preferences',request)[0],400)
+        boot = self.request('GET','/api/bootstrap')[1]
+        self.assertEqual(boot['run_preferences']['parallel_limit'],6)
+        self.assertNotEqual(boot['default_provider'],'grok')
+        self.assertEqual(self.request('POST','/api/default-model',{'provider':'grok','model':'grok-exact'})[0],400)
+
     def test_default_mode_and_memory_revision_api(self):
         code,data=self.request("GET","/api/bootstrap")
         self.assertEqual(code,200,data)

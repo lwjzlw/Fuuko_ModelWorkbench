@@ -16,14 +16,14 @@ class CountFreeWorkerTests(DelegationWorkerTests):
         return [{'id':'child-'+str(i),'name':'delegate_task','arguments':
                  {'task':str(i),'mode':'full','scope':['file-'+str(i)],'max_steps':1}} for i in range(n)]
 
-    def test_three_and_five_same_batch_are_budgeted_bounded_and_all_observed(self):
+    def test_all_admitted_children_overlap_by_default_and_are_observed(self):
         for n in (3,5):
             active,peak=[0],[0]; lock=threading.Lock(); seen=[]; observed=[]
-            rendezvous=threading.Barrier(3)
+            rendezvous=threading.Barrier(n)
             def fake(req,emit,name,args,identity,step):
                 with lock:
                     active[0]+=1;peak[0]=max(peak[0],active[0]);seen.append(identity)
-                if int(identity.split('-')[-1])<3:rendezvous.wait(timeout=5)
+                rendezvous.wait(timeout=5)
                 time.sleep(.02)
                 with lock:active[0]-=1
                 return {'charged_steps':1,'status':'returned','result':identity}
@@ -37,7 +37,7 @@ class CountFreeWorkerTests(DelegationWorkerTests):
                     return {'text':'done','calls':[]}
             with patch('delegation_client.call',side_effect=fake),contextlib.redirect_stdout(io.StringIO()):
                 worker.run({**self.request,'max_steps':30},session_factory=Session)
-            self.assertEqual(peak[0],3);self.assertEqual(len(seen),n);self.assertEqual(len(observed),n)
+            self.assertEqual(peak[0],n);self.assertEqual(len(seen),n);self.assertEqual(len(observed),n)
             self.assertEqual([r['result']['result'] for r in observed],[c['id'] for c in calls])
 
     def test_budget_rejects_before_submission_and_keeps_parent_reserve(self):
@@ -55,7 +55,7 @@ class CountFreeWorkerTests(DelegationWorkerTests):
             started.append(identity)
             return {'charged_steps':1,'status':'interrupted','parent_must_stop':identity=='child-0'}
         with patch('delegation_client.call',side_effect=fake):
-            result=worker.parallel_delegations({'max_steps':30},lambda *a,**k:None,self.calls(6),{'delegate_task':{}},1)
+            result=worker.parallel_delegations({'max_steps':30, 'delegation_parallel_limit':3},lambda *a,**k:None,self.calls(6),{'delegate_task':{}},1)
         self.assertEqual(len(started),3)
         self.assertTrue(all(result['child-'+str(i)][1] for i in range(3,6)))
 

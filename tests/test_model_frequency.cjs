@@ -34,9 +34,9 @@ const rows=()=>$('modelCatalog').children.filter(n=>n.className?.split(' ').incl
 render();assert.equal(rows()[0].children[1].children[1].textContent,'b');assert.match(rows()[0].className,/selected/);assert.equal(state.provider,'b');assert.equal(state.model,'same');assert.equal(rows().some(n=>n.children[1].children[0].textContent==='chat-only'),false);
 assert(!block('function renderModelCatalog(){','// MODEL_TEST_START').includes('model-catalog-heading'));assert(!$('modelCatalog').children.some(n=>n.className==='model-catalog-heading'));
 assert.deepEqual(rows().map(n=>n.children[1].children[1].textContent),['b','a','a']);
-state.modelKind='team';render();
-assert(classes.has('teams-only'));assert.match($('modelSearch').placeholder,/项目组/);assert.equal(rows().length,0);
-state.modelKind='all';render();assert(!classes.has('teams-only'));assert.doesNotMatch($('modelSearch').placeholder,/项目组/);assert.deepEqual(rows().map(n=>n.children[1].children[1].textContent),['b','a','cli','a']);state.modelKind='api';
+state.modelKind='all';render();
+assert.doesNotMatch(block('function renderModelKindTabs(){','const cliCatalogLoads'),/托管项目组|项目托管|pickerCount/);
+assert(!classes.has('teams-only'));assert.deepEqual(rows().map(n=>n.children[1].children[1].textContent),['b','a','cli','a']);state.modelKind='api';
 const before=l.modelFrequency(b);render();await rows()[0].action();assert.deepEqual(choices,[['b','same']]);assert.equal(l.modelFrequency(b),before);
 $('modelSourceFilter').value='a';render();assert(rows().every(n=>n.children[1].children[1].textContent==='a'));$('modelSearch').value='rec';render();assert.equal(rows().length,1);
 $('modelSearch').value='';$('modelSourceFilter').value='';state.modelFamily='Claude';render();assert.equal(rows().length,0);state.modelFamily='全部';state.modelKind='cli';render();assert.equal(rows().length,1);assert.equal(rows()[0].children[1].children[0].textContent,'cli-model');assert($('modelCatalog').children.some(n=>n.className==='model-cli-source'));

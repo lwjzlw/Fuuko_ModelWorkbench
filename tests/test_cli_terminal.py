@@ -36,6 +36,49 @@ def _has_winpty():
 
 @unittest.skipUnless(os.name == 'nt', 'Windows ConPTY')
 class ConsoleTests(unittest.TestCase):
+    def test_qoder_native_terminal_maps_catalog_permission_and_effort(self):
+        from unittest.mock import patch
+        import cli_qoder
+        item = {'id': 'qoder_cli', 'protocol': 'cli_qoder', 'auth': {'mode': 'cli'},
+                'models': [{'id': 'qmodel_latest', 'label': 'Qwen4-Max', 'supported_reasoning_efforts': ['high']}]}
+        with tempfile.TemporaryDirectory() as data, ExitStack() as stack, \
+                patch.object(cli_qoder, 'find_qoder', return_value=[sys.executable]), \
+                patch.dict(os.environ, {'OPENAI_API_KEY': 'fixture-only', 'MW_SESSION_BRIDGE_TOKEN': 'fixture-only'}):
+            for mode, policy, expected in [('acceptEdits', 'ask', 'accept_edits'), ('auto', 'deny', 'dont_ask'),
+                                           ('dontAsk', 'allow', 'dont_ask'), ('default', 'allow', 'default')]:
+                cli_qoder.save_options(data, {'full_mode': mode, 'approval': policy})
+                argv, env = terminal.launch_spec(stack, item, 'qmodel_latest', data, data, 'term', 'high')
+                self.assertEqual(argv[1:], ['--model', 'Qwen4-Max', '--permission-mode', expected,
+                                            '--reasoning-effort', 'high'])
+                self.assertNotIn('fixture-only', env.values())
+                self.assertNotIn('NO_COLOR', env)
+            with self.assertRaises(ValueError):
+                terminal.launch_spec(stack, item, 'qmodel_latest', data, data, 'term', 'low')
+            with self.assertRaises(ValueError):
+                terminal.launch_spec(stack, dict(item, base_url='https://invalid.example'), 'auto', data, data, 'term')
+
+    def test_qoder_start_resolves_a_cold_catalog_after_effort_check(self):
+        from unittest.mock import Mock, patch
+        import cli_qoder
+        import reasoning_effort
+        item = {'id': 'qoder_cli', 'protocol': 'cli_qoder', 'auth': {'mode': 'cli'},
+                'models': [], 'models_loaded': False}
+        models = [{'id': 'qmodel_latest', 'label': 'Qwen4-Max (default)', 'supported_reasoning_efforts': ['high']}]
+        host = terminal.Terminals()
+        self.addCleanup(host.shutdown)
+        with tempfile.TemporaryDirectory() as data, patch('providers.get_provider', return_value=item), \
+                patch.object(cli_qoder, 'find_qoder', return_value=[sys.executable]), \
+                patch.object(cli_qoder, 'list_models', return_value=models), patch.object(terminal.Terminal, 'start') as start:
+            app = Mock(data_dir=data)
+            app.store.projects.return_value = [{'id': 'p', 'path': data}]
+            app.effort_capability.return_value = reasoning_effort.capability(item, 'qmodel_latest', models=models)
+            result = host.start(app, {'provider': 'qoder_cli', 'project_id': 'p', 'model': 'qmodel_latest',
+                                      'effort': 'high', 'cols': 92, 'rows': 25})
+            self.assertIn('Qoder', result['note'])
+            self.assertEqual(start.call_args.args[0][1:], ['--model', 'Qwen4-Max', '--permission-mode', 'accept_edits',
+                                                           '--reasoning-effort', 'high'])
+            self.assertEqual(start.call_args.args[2:], (data, {'cols': 92, 'rows': 25}))
+
     def test_agy_terminal_resolves_base_and_effort(self):
         import cli_agy
         from unittest.mock import patch

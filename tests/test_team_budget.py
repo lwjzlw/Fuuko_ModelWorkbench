@@ -95,6 +95,42 @@ class TeamBudgetTests(unittest.TestCase):
         self.assertIsNone(cash['amount'])
         self.assertEqual(cash['unknown_requests'], 1)
 
+    def test_unknown_cost_holds_only_dispatch_and_can_be_cleared(self):
+        settings = {'pause_on_unknown_cost': True}
+        self.budget.start('t', 'r', route(), role='coordinator')
+        self.assertFalse(self.budget.check('t', settings)['dispatch_paused'])
+        partial = event(raw={'input_tokens': 1000, 'output_tokens': 100})
+        self.budget.observe('t', 'r', partial)
+        self.assertFalse(self.budget.check('t', {})['dispatch_paused'])
+        hold = self.budget.check('t', settings)
+        self.assertTrue(hold['dispatch_paused'])
+        self.assertFalse(hold['stop'], 'the watcher must not cancel running work')
+        self.assertEqual(hold['cost']['metered_unknown_requests'], 1)
+        self.assertEqual(hold['cost']['metered_runs_without_usage'], 0)
+        self.assertIn(hold['dispatch_pause_reason'], hold['warnings'])
+        self.assertTrue(self.budget.check('t', {**settings, 'max_cash': 0})['stop'])
+        self.budget.observe('t', 'r', event(confirmed_cost={'currency': 'CNY', 'amount': 0}))
+        self.assertFalse(self.budget.check('t', settings)['dispatch_paused'])
+
+    def test_missing_metered_usage_counts_only_after_settlement(self):
+        settings = {'pause_on_unknown_cost': True}
+        self.budget.start('t', 'sub', route(subscription=True))
+        self.budget.observe('t', 'sub', status='complete')
+        self.budget.start('t', 'local', {**route(), 'price': None, 'billing_kind': 'unknown'})
+        self.budget.observe('t', 'local', event(), status='complete')
+        self.budget.start('t', 'new', route())
+        self.budget.start('t', 'missing', route())
+        self.assertFalse(self.budget.check('t', settings)['dispatch_paused'])
+        self.budget.observe('t', 'missing', status='complete')
+        hold = TeamBudget(self.temp.name).snapshot('t', settings)
+        self.assertTrue(hold['dispatch_paused'])
+        self.assertEqual(hold['metered_runs_without_usage'], 1)
+        self.assertEqual(hold['metered_unknown_requests'], 0)
+        self.assertEqual(hold['runs_without_usage'], 3)
+        self.assertEqual(hold['active_runs'], 1)
+        self.budget.observe('t', 'missing', event())
+        self.assertFalse(self.budget.check('t', settings)['dispatch_paused'])
+
     def test_subscription_is_separate_and_cli_steps_unknown(self):
         self.budget.start('t', 'r', route(subscription=True))
         self.budget.observe('t', 'r', event(), status='completed')

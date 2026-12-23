@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#121214" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#F6F7F5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141B1A" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>MW 遥控</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -50,12 +50,20 @@
   </nav>
 </header>
 <div id="notice" class="notice-banner" role="alert" hidden></div>
+<section id="connectionAlert" class="connection-alert" aria-label="连接提示" hidden>
+  <details id="connectionDetails">
+    <summary><span id="connectionBrief" role="status"></span><span>详情</span></summary>
+    <p id="connectionHelp"></p>
+  </details>
+  <button id="connectionRetry" type="button">重试</button>
+</section>
 <main id="workspace" class="workspace" hidden>
   <section id="sessions" class="sessions" aria-label="会话列表">
     <div id="pullHint" class="pull-hint" aria-hidden="true">下拉同步</div>
     <div class="section-heading">
       <h1>会话</h1>
       <button id="newChat" class="primary compact-button" type="button"><svg class="icon"><use href="#i-plus"/></svg>新会话</button>
+      <button id="listMore" class="icon-button" type="button" aria-label="同步和电脑设置" aria-haspopup="dialog" hidden><svg class="icon"><use href="#i-more"/></svg></button>
     </div>
     <div class="search-box">
       <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
@@ -65,7 +73,7 @@
     <div class="list-filters">
       <label class="sr-only" for="projectFilter">筛选项目</label>
       <select id="projectFilter"><option value="">全部项目</option></select>
-      <label class="sr-only" for="archiveFilter">归档筛选</label>
+      <label class="sr-only" for="archiveFilter">筛选会话来源和归档状态</label>
       <select id="archiveFilter"><option value="false">当前</option><option value="true">已归档</option></select>
     </div>
     <p id="syncTime" class="hint">打开手机端时同步</p>
@@ -79,8 +87,10 @@
         <h2 id="chatTitle">选择一个会话</h2>
         <button id="chatMeta" class="hint chat-model-link" type="button" aria-label="选择当前会话模型" disabled>由电脑上的 MW 执行</button>
       </div>
+      <button id="directorOpen" type="button" aria-haspopup="dialog" hidden>总监</button>
       <button id="openFiles" class="icon-button" type="button" aria-label="查看电脑上的文件" title="查看文件"><svg class="icon"><use href="#i-file"/></svg></button>
       <button id="chatOptions" class="icon-button" type="button" aria-label="会话设置" title="会话设置"><svg class="icon"><use href="#i-more"/></svg></button>
+      <button id="chatMore" class="icon-button" type="button" aria-label="更多会话操作" aria-haspopup="dialog" hidden><svg class="icon"><use href="#i-more"/></svg></button>
     </div>
     <div class="messages-wrap">
       <div id="messages" class="messages" aria-live="off"><div class="empty empty-state"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><strong>选择一个会话</strong><p>从左侧或列表选择一个已有会话，或发起新会话。</p></div></div>
@@ -136,7 +146,7 @@
     </ul>
     <div class="welcome-actions">
       <button id="connect" class="primary" type="button">连接</button>
-      <p class="hint">电脑端连接口令在工作台数据目录旁的 <code>ModelWorkbenchRemote\access-token.txt</code>（电脑上运行 <code>python mobile_remote\remote_paths.py state-dir</code> 可查完整路径）</p>
+      <details class="hint"><summary>在哪里找连接口令？</summary>在电脑工作台数据目录旁查找 <code>ModelWorkbenchRemote\access-token.txt</code>。在电脑上运行 <code>python mobile_remote\remote_paths.py state-dir</code> 可查目录。</details>
     </div>
   </div>
 </section>
@@ -161,7 +171,7 @@
         <div><dt>APP 版本</dt><dd id="installedAppVersion">旧版或无法识别</dd></div>
         <div><dt>界面版本</dt><dd id="installedWebVersion">1.11.0</dd></div>
       </dl>
-      <button id="reconnect" type="button">重新连接并同步</button>
+      <button id="reconnect" type="button">重新连接</button>
       <section class="surface-group notify-card" aria-labelledby="notifyTitle">
         <h2 id="notifyTitle"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>通知</h2>
         <p id="notifyStatus" class="hint">会话结束、模型提问时用系统通知提醒。</p>
@@ -175,9 +185,9 @@
         </div>
       </section>
       <form id="settingsForm" class="surface-group">
-        <label for="token">更换连接口令</label>
+        <label for="token">连接口令</label>
         <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-        <p class="hint">口令保存在此设备，只发送到上面的服务地址。电脑需要开机并联网。</p>
+        <p class="hint">口令保存在此设备，仅发送至此页列出的服务地址。</p>
         <div class="dialog-actions"><button type="submit" class="primary">连接</button></div>
       </form>
       <div class="settings-footer">
@@ -270,6 +280,12 @@
   <div id="viewerBody" class="viewer-body"></div>
 </section>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="remoteActions" aria-labelledby="remoteActionsTitle">
+  <div class="section-heading"><h2 id="remoteActionsTitle">电脑设置</h2><button type="button" data-close="remoteActions">关闭</button></div>
+  <p id="remoteActionsInfo" class="hint"></p>
+  <div id="conversationActions"></div>
+  <div id="computerActions"></div>
+</dialog>
 <dialog id="filesDialog">
   <form id="filesForm">
     <div class="section-heading"><h2>查看电脑上的文件</h2><button type="button" data-close="filesDialog">关闭</button></div>
@@ -296,7 +312,7 @@
     <label for="newProject">项目</label><select id="newProject" required></select>
     <div id="newPickerSlot">
       <fieldset id="modelPicker">
-        <legend>模型或项目组</legend>
+        <legend>模型或托管项目组</legend>
         <button id="pickerToggle" type="button" aria-expanded="false" aria-controls="pickerPanel">选择模型</button>
         <div id="pickerPanel" hidden>
           <input id="pickerSearch" type="search" aria-label="搜索模型或项目组" placeholder="搜索模型、来源或项目组" autocomplete="off">
@@ -309,12 +325,35 @@
           <div id="pickerList" class="picker-list" aria-label="可选模型和项目组"></div>
           <p id="pickerStatus" class="hint" role="status" hidden></p>
         </div>
+        <label id="pickerAssistRow" class="switch-row" hidden>
+          <span>项目组 · 总监协作<small>当前模型统筹，可在会话顶部调整模板</small></span>
+          <input id="pickerAssist" type="checkbox" role="switch">
+        </label>
       </fieldset>
     </div>
     <label for="newTitle">会话标题（可选）</label><input id="newTitle" maxlength="200" placeholder="新对话">
     <p id="newHint" class="hint"></p>
     <div class="dialog-actions"><button id="create" type="submit" class="primary">创建会话</button></div>
   </form>
+</dialog>
+<dialog id="directorDialog" aria-labelledby="directorTitle">
+  <div class="section-heading">
+    <h2 id="directorTitle">总监设置</h2>
+    <button id="directorClose" type="button">关闭</button>
+  </div>
+  <div id="directorBody">
+    <label class="switch-row">
+      <span>项目组 · 总监协作<small id="directorOwner"></small></span>
+      <input id="directorToggle" type="checkbox" role="switch">
+    </label>
+    <p class="hint" id="directorState"></p>
+    <div id="directorFields"></div>
+  </div>
+  <div id="directorFooter">
+    <p id="directorStatus" role="status" class="hint"></p>
+    <button id="directorReload" type="button" hidden>重新读取</button>
+    <button id="directorSave" type="button" class="primary" hidden>保存到本会话</button>
+  </div>
 </dialog>
 </body>
 </html>

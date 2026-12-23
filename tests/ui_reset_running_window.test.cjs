@@ -21,7 +21,7 @@ async function main(){
   await page.waitForFunction(id=>state.project?.id===id,project.id);
 
   // Icon-only toolbars stay compact; rarely used actions sit in "⋯" menus and keep their names (role menuitem).
-  for(const name of ['项目文件夹','额度','全部收起','已归档','管理','工作插件'])assert.equal(await page.getByRole('menuitem',{name,exact:true,includeHidden:true}).count(),1,name+' (menu)');
+  for(const name of ['项目文件夹','额度','全部收起','已归档','管理'])assert.equal(await page.getByRole('menuitem',{name,exact:true,includeHidden:true}).count(),1,name+' (menu)');
   for(const name of ['新建项目','设置'])assert.equal(await page.getByRole('button',{name,exact:true}).count(),1,name);
   const headerMenu=page.locator('.topbar .mw-menu-trigger');
   assert.equal(await headerMenu.count(),1);
@@ -30,7 +30,20 @@ async function main(){
   assert(!/工作项|章节|证据|接续|记忆/.test(await header.innerText()));
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.mw-menu:visible').count(),0);
+  assert(await headerMenu.evaluate(el=>el===document.activeElement));
+  await headerMenu.press('Enter');
+  assert(await header.evaluate(el=>el.contains(document.activeElement)));
+  await page.keyboard.press('Tab');
+  assert.equal(await page.locator('.mw-menu:visible').count(),0);
+  assert.equal(await headerMenu.getAttribute('aria-expanded'),'false');
   await page.click('#configure');
+  for(const id of ['openPlugins','cliSettingsButton']){
+    assert.equal(await page.locator('#'+id).count(),1);
+    assert.equal(await page.locator('#settingsGeneralPage #'+id).count(),1);
+  }
+  for(const name of ['CLI 设置','工作插件']){
+    assert.equal(await page.getByRole('menuitem',{name,exact:true,includeHidden:true}).count(),0);
+  }
   const maintenance=page.locator('#conversationMaintenance');
   assert.equal(await maintenance.getByRole('button').count(),0);
   await maintenance.locator('summary').click();
@@ -61,6 +74,19 @@ async function main(){
   await page.screenshot({path:path.join(output,'running-menu.png')});
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.mw-menu:visible').count(),0);
+  // Short windows should scroll the list itself and never clip the last item.
+  await page.setViewportSize({width:1024,height:192});
+  await headerMenu.press('ArrowUp');
+  const focusVisible=()=>header.evaluate(el=>{
+    const box=el.getBoundingClientRect(),item=document.activeElement.getBoundingClientRect();
+    return el.contains(document.activeElement)&&box.y>=0&&box.bottom<=innerHeight&&item.top>=box.top&&item.bottom<=box.bottom;
+  });
+  await page.keyboard.press('Home');
+  assert(await focusVisible());
+  await page.keyboard.press('End');
+  assert(await focusVisible());
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:1280,height:800});
 
   // Chat menu offers "open in new window"; the new window opens exactly that chat.
   const savedChat=await page.evaluate(()=>localStorage.getItem('model-workbench-chat'));
@@ -97,7 +123,7 @@ async function main(){
   for(const id of ['stopRun','sendMessage','steerRun'])assert(await page.locator('#'+id).evaluate(e=>e.hidden||e.scrollWidth<=e.clientWidth+1),id+' not squeezed');
   await page.click('#toggleSidebar');
   await page.click('.project-tree-toolbar .mw-menu-trigger');
-  assert.equal(await page.locator('#openCliSessions').textContent().then(t=>t.split('打开 CLI 旧会话').length),2);
+  assert.equal(await page.locator('#openCliSessions').textContent().then(t=>t.split('导入 agy 会话').length),2);
   await page.keyboard.press('Escape');
   assert(await page.locator('body.sidebar-open').count());
   assert.equal(await page.locator('.mw-menu:visible').count(),0);

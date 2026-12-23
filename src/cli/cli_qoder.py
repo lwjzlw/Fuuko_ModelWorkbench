@@ -155,6 +155,27 @@ def mode_for(request_mode, options=None):
     return value if value in MODES else 'acceptEdits'
 
 
+def terminal_flags(item, model, options, effort):
+    # The interactive China build accepts display names for catalog models,
+    # while ACP selects the opaque modelId. Never translate approval=allow to bypass.
+    # A saved chat may be opened before the first catalog refresh. The provider
+    # snapshot then predates the effort check that populated the adapter cache.
+    rows = list_models() if item.get('models_loaded') is False else item.get('models', [])
+    row = next((r for r in rows if r.get('id') == model), {})
+    name = (row.get('label') or model).split(' (', 1)[0].strip()
+    if not _MODEL_ID.fullmatch(name):
+        raise ValueError('Qoder 终端无法识别此模型名称，请刷新模型目录。')
+    modes = {'default': 'default', 'acceptEdits': 'accept_edits', 'dontAsk': 'dont_ask', 'auto': 'auto'}
+    mode = 'dont_ask' if options['approval'] == 'deny' else modes[options['full_mode']]
+    flags = ['--model', name, '--permission-mode', mode]
+    level = options.get('effort')
+    if level and level in row.get('supported_reasoning_efforts', []):
+        flags += ['--reasoning-effort', level]
+    elif level and effort == level:
+        raise ValueError('Qoder 当前模型没有公布所选推理档位，请刷新模型目录。')
+    return flags
+
+
 def describe(data_dir, chat_id=''):
     path = find_qoder()
     return {'cli': 'qoder', 'label': LABEL, 'available': path is not None,
@@ -679,7 +700,10 @@ def external_conversations(data_dir, limit=100, include_bound=False):
 # ---------------------------------------------------------------- request
 
 def _blocks(request):
-    content = request.get('messages', [{}])[-1].get('content', '')
+    return _content_blocks(request.get('messages', [{}])[-1].get('content', ''))
+
+
+def _content_blocks(content):
     if isinstance(content, str):
         return [{'type': 'text', 'text': content}] if content.strip() else []
     result = []
@@ -691,6 +715,17 @@ def _blocks(request):
         else:
             raise QoderError('Qoder ACP 不支持本次附件格式；未发送模型请求。')
     return result
+
+
+def _followup_blocks(notes):
+    header = '[执行中收到的用户补充]\n'
+    if not any(note.get('blocks') for note in notes):
+        return [{'type': 'text', 'text': header + '\n\n'.join(n['text'] for n in notes if n.get('text'))}]
+    blocks = [{'type': 'text', 'text': header}]
+    for note in notes:
+        blocks.extend(_content_blocks(note.get('text', '')))
+        blocks.extend(_content_blocks(note.get('blocks', [])))
+    return blocks
 
 
 def _select_model(state, model):
@@ -799,7 +834,7 @@ def _run(request, emit, item, inbox=None, rules='', awake=None, linked=None, pro
                 break
             client.segment()
             notes = client._take_followup()
-            blocks = [{'type': 'text', 'text': '[执行中收到的用户补充]\n' + '\n\n'.join(r['text'] for r in notes if r.get('text'))}]
+            blocks = _followup_blocks(notes)
             ack_ids = [r['id'] for r in notes]
         if client.process.poll() not in (None, 0):
             raise QoderError('Qoder 进程非零退出。', 'cli_qoder_exit')
@@ -843,8 +878,9 @@ def probe(item, model, data_dir, timeout=PROBE_TIMEOUT, effort=''):
     started = time.monotonic()
     try:
         code = _run(request, emit, item, None, '', None, None, probe_timeout=timeout)
-    except QoderError as error:
-        return {'ok': False, 'error_type': 'QoderProbe', 'error': error.message}
+    except (QoderError, OSError, ValueError, subprocess.SubprocessError) as error:
+        return {'ok': False, 'error_type': 'QoderProbe', 'error': cli_agy.redact(str(error)),
+                'latency_ms': int((time.monotonic() - started) * 1000)}
     latency = int((time.monotonic() - started) * 1000)
     result = next((event for event in events if event['type'] == 'result'), None)
     if code != 0 or not result:

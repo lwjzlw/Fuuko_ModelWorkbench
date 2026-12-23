@@ -254,7 +254,7 @@ class TeamBudget:
         return {'duration_ms': duration, 'cash_amount': sum(a for _, a in amounts) if comparable else None,
                 'currency': currency if comparable else None}
 
-    def snapshot(self, team_id):
+    def snapshot(self, team_id, settings=None):
         _text(team_id, '项目组标识')
         with self.connection() as db:
             # One read transaction keeps run state and usage rows coherent.
@@ -267,6 +267,7 @@ class TeamBudget:
             by_run.setdefault(record['run_id'], []).append(record)
         cash, pools, details = {}, {}, []
         unknown_requests, unknown_steps, known_steps, unknown_runs = 0, 0, 0, 0
+        metered_unknown_requests, metered_runs_without_usage = 0, 0
 
         def cash_row(currency):
             return cash.setdefault(currency, {'currency': currency, 'confirmed': None, 'estimated': None,
@@ -287,6 +288,10 @@ class TeamBudget:
                 known_steps += row['steps'] + compaction_steps
             if not usage_rows:
                 unknown_runs += 1
+                # The first usage record normally arrives after launch. It is
+                # missing only once this metered run has actually settled.
+                if route['billing_kind'] == 'metered' and row['status'] in TERMINAL:
+                    metered_runs_without_usage += 1
             if route['billing_kind'] == 'subscription':
                 pool = pools.setdefault(route['account_pool'], {'account_pool': route['account_pool'], 'run_ids': [], 'records': []})
                 pool['run_ids'].append(row['run_id'])
@@ -312,6 +317,8 @@ class TeamBudget:
                             box['unknown_requests'] += 1
                     if not complete:
                         unknown_requests += 1
+                        if route['billing_kind'] == 'metered':
+                            metered_unknown_requests += 1
             details.append({'run_id': row['run_id'], 'role': row['role'], 'route_id': route['route_id'],
                             'status': row['status'], 'steps': row['steps'], 'compaction_steps': compaction_steps, 'usage': usage_summary,
                             'billing_kind': route['billing_kind']})
@@ -327,10 +334,20 @@ class TeamBudget:
                                   'cash_attribution': None, 'note': '订阅用量单列；不能从本账本推算剩余额度或按项目折现。'})
         active = any(row['status'] not in TERMINAL for row in runs)
         end = time.time() if active else max((row['settled_at'] or row['started_at'] for row in runs), default=0)
+        gaps = []
+        if metered_unknown_requests:
+            gaps.append(f'{metered_unknown_requests} 次按量计费请求的费用不完整')
+        if metered_runs_without_usage:
+            gaps.append(f'{metered_runs_without_usage} 次已结束的按量计费运行未回报用量')
+        pause = bool(gaps) and (settings or {}).get('pause_on_unknown_cost') is True
+        reason = ('、'.join(gaps) + '。已暂停新派发，在途任务继续。请等待费用补齐，或关闭“费用未知时暂停派发”后重新派发。') if pause else ''
         return {'team_id': team_id, 'started_at': team['started_at'] if team else None,
                 'wall_seconds': max(0, end - team['started_at']) if team else 0, 'wall_includes_pauses': True,
                 'cash': sorted(cash.values(), key=lambda x: x['currency']), 'subscriptions': subscriptions,
                 'unknown_requests': unknown_requests, 'runs_without_usage': unknown_runs,
+                'metered_unknown_requests': metered_unknown_requests,
+                'metered_runs_without_usage': metered_runs_without_usage,
+                'dispatch_paused': pause, 'dispatch_pause_reason': reason,
                 'steps': known_steps if not unknown_steps else None, 'known_steps': known_steps,
                 'runs_with_unknown_steps': unknown_steps, 'active_runs': sum(row['status'] not in TERMINAL for row in runs),
                 'run_count': len(runs), 'runs': details, 'cash_is_estimate_threshold': True,
@@ -339,7 +356,7 @@ class TeamBudget:
     def check(self, team_id, settings):
         if not isinstance(settings, dict):
             raise TeamBudgetError('team_budget', '预算设置须为对象。')
-        snapshot = self.snapshot(team_id)
+        snapshot = self.snapshot(team_id, settings)
         reasons, warnings = [], []
         runtime = _number(settings.get('max_runtime'))
         steps = _count(settings.get('max_steps'))
@@ -359,5 +376,10 @@ class TeamBudget:
                 reasons.append('已确认及估算现金达到用户设置的停止阈值；在途支出可能尚未回报。')
             if snapshot['unknown_requests'] or snapshot['runs_without_usage'] or any(box['currency'] != currency for box in snapshot['cash']):
                 warnings.append('存在未知费用、未回报用量或其他币种；未按零费用或默认汇率换算，现金预算不是硬限额。')
+        # A dispatch hold is distinct from the watcher stop signal, which
+        # cancels active workers, and must never block a coordinator's return.
+        if snapshot['dispatch_paused']:
+            warnings.append(snapshot['dispatch_pause_reason'])
         return {'stop': bool(reasons), 'reason': ' '.join(reasons), 'reasons': reasons,
+                'dispatch_paused': snapshot['dispatch_paused'], 'dispatch_pause_reason': snapshot['dispatch_pause_reason'],
                 'warnings': warnings, 'cost': snapshot, 'strict_cash_limit': False}

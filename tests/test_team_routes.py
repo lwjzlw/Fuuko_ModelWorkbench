@@ -46,10 +46,133 @@ class TeamRoutesTests(unittest.TestCase):
     def save(self, **changes):
         return self.routes.save_settings({'revision': self.routes.settings()['revision'], **changes})
 
+    def subscription(self, cli, rows):
+        """Model the real login cache and the much smaller ordinary picker."""
+        import providers
+        adapter = 'cli_' + cli
+        cache = patch(adapter + '.cached_models', side_effect=lambda: copy.deepcopy(rows))
+        cache.start()
+        self.addCleanup(cache.stop)
+        discovery = patch(adapter + '.list_models', side_effect=AssertionError('no live discovery'))
+        discovery.start()
+        self.addCleanup(discovery.stop)
+        source = {'id': cli + '_cli', 'protocol': adapter, 'label': cli, 'configured': True,
+                  'builtin': True, 'base_url': '', 'auth': {'mode': 'none' if cli == 'agy' else 'cli'},
+                  'model': next((r['id'] for r in rows if r.get('default')), ''),
+                  'models_loaded': bool(rows), 'picker_filtered': True}
+        source['models'] = providers.picker_catalog(source, [providers.model_metadata(row) for row in rows])
+        self.sources.append(source)
+        return source
+
+    def test_login_catalog_switches_owner_and_member_without_leaking_into_api_cli(self):
+        from unittest.mock import Mock
+        from team_runtime import TeamRuntimeMixin
+        self.sources = [self.sources[1]]  # Same CLI, but linked to an API provider.
+        rows = [{'id': 'gpt-6.2-astra', 'default': True},
+                {'id': 'gpt-6.2-sol'}, {'id': 'gpt-extra', 'label': 'Alternate',
+                 'supported_reasoning_efforts': ['low', 'high'], 'default_reasoning_effort': 'low'}]
+        source = self.subscription('codex', rows)
+        self.assertNotIn('gpt-extra', [m['id'] for m in source['models']])
+        default, second, extra = [route_id('codex_cli', r['id']) for r in rows]
+        with patch('cli_codex.load_options', return_value={'effort': ''}):
+            catalog = {r['route_id']: r for r in self.routes.catalog()}
+        self.assertEqual(set(catalog), {default, second, extra, 'cli-relay::model-x'})
+        self.assertIn('Alternate', catalog[extra]['label'])
+        self.assertEqual(catalog[extra]['billing_kind'], 'subscription')
+        self.assertEqual(catalog['cli-relay::model-x']['source_kind'], 'cli_api')
+        self.assertFalse(catalog[extra]['allowed'])
+        self.assertEqual(catalog[extra]['effort_capability']['default'], 'low')
+        self.assertEqual([o['value'] for o in catalog[extra]['effort_capability']['options']], ['low', 'high'])
+        runtime = TeamRuntimeMixin()
+        runtime.store = Mock()
+        runtime.store.chat_header.return_value = {'id': 'c', 'project_id': 'p'}
+        runtime.team_routes = self.routes
+        runtime.team_presets = TeamPresets(self.temp.name, self.routes)
+        for owner, member in [(default, second), (second, extra), (extra, default)]:
+            self.save(coordinator={'route_id': owner}, allowed_routes=[member],
+                      role_bindings={'reviewer': {'route_id': member}})
+            resolved, settings = runtime.prepare_team_request({'chat_id': 'c', 'provider': 'codex_cli',
+                'model': source['model'], 'team_config': {'mode': 'auto'}})
+            self.assertEqual(route_id(resolved['provider'], resolved['model']), owner)
+            self.assertEqual(self.routes.resolve(settings['role_bindings']['reviewer'])['route_id'], member)
+            self.assertEqual(self.routes.catalog(only_route_id=owner)[0]['label'], catalog[owner]['label'])
+
+    def test_login_refresh_and_cold_cache_keep_saved_exact_models(self):
+        self.sources = []
+        rows = [{'id': 'auto', 'default': True}, {'id': 'route-a', 'label': 'qwen4-max'},
+                {'id': 'route-b', 'label': 'qwen3.8-max'}, {'id': 'voice', 'selectable': False}]
+        source = self.subscription('qoder', rows)
+        self.assertEqual([m['id'] for m in source['models']], ['route-a'])
+        owner, custom = 'qoder_cli::route-b', route_id('qoder_cli', 'org/foo:v2')
+        self.save(coordinator={'route_id': owner}, allowed_routes=[custom])
+        before = self.routes.path.read_bytes()
+        rows.append({'id': 'fresh', 'label': 'Newly discovered'})
+        catalog = {r['model']: r for r in self.routes.catalog()}
+        self.assertEqual(set(catalog), {'auto', 'route-a', 'route-b', 'fresh', 'org/foo:v2'})
+        self.assertIn('qwen3.8-max', catalog['route-b']['label'])
+        rows.clear()
+        source.update(models_loaded=False, models=[], model='')
+        self.assertEqual({r['route_id'] for r in self.routes.catalog()}, {owner, custom})
+        self.assertEqual(self.routes.resolve(custom)['model'], 'org/foo:v2')
+        self.assertEqual(self.routes.settings()['coordinator']['route_id'], owner)
+        self.assertEqual(self.routes.path.read_bytes(), before)
+
+    def test_pasted_owner_keeps_canonical_id_on_reload_and_rejects_real_conflicts(self):
+        model = 'org/MyModel:V2'
+        saved = self.save(coordinator={'provider': 'native', 'model': '  ' + model + '  '})
+        owner = saved['coordinator']
+        self.assertEqual(owner['model'], model)
+        self.assertEqual(self.routes.settings()['coordinator'], owner)
+        self.assertEqual(self.routes.resolve(owner)['model'], model)
+        legacy = json.loads(self.routes.path.read_bytes())
+        legacy['global']['coordinator']['model'] = model + ' '
+        self.routes.path.write_text(json.dumps(legacy), encoding='utf-8')
+        before = self.routes.path.read_bytes()
+        self.assertEqual(self.routes.settings()['coordinator'], owner)
+        with self.assertRaisesRegex(TeamRouteError, '不一致'):
+            self.save(coordinator={**owner, 'model': 'other'})
+        self.assertEqual(self.routes.path.read_bytes(), before)
+
+    def test_login_cache_only_models_include_kimi_aliases_and_folded_agy_variants(self):
+        self.sources = []
+        self.subscription('kimi', [{'id': 'kimi-code/own-profile'}])
+        self.subscription('claude', [{'id': 'claude-custom'}, {'id': 'claude-other'}])
+        self.subscription('agy', [{'id': 'gemini-4-neon'}, {'id': 'gemini-extra-low'},
+                                  {'id': 'gemini-extra-high'}])
+        catalog = {r['model']: r for r in self.routes.catalog()}
+        self.assertEqual(set(catalog), {'kimi-code/own-profile', 'claude-custom', 'claude-other',
+                                        'gemini-4-neon', 'gemini-extra'})
+        agy = catalog['gemini-extra']
+        self.assertEqual(agy['access_channel'], 'native_login')
+        self.assertEqual([o['value'] for o in agy['effort_capability']['options']], ['low', 'high'])
+
+    def test_cli_brand_is_not_proof_of_a_different_upstream(self):
+        from team_routes import upstream_key
+        cli = {'service_origin':'official','operator':'Codex CLI','source_evidence':'native_cli_registration'}
+        self.assertEqual(upstream_key(cli), '')
+        self.assertEqual(upstream_key(dict(cli,upstream=' OpenAI ')), 'openai')
+        self.assertEqual(upstream_key(dict(cli,source_evidence='configured_endpoint',operator='OpenAI')), 'openai')
+        self.assertEqual(upstream_key({'upstream':'Kimi'}),upstream_key({'upstream':'Moonshot'}))
+
+    def test_optional_review_budget_and_ranking(self):
+        self.save(review_policy='upstream', use_role_scores=False, pause_on_unknown_cost=True)
+        cfg = self.routes.settings('project')
+        self.assertEqual(cfg['review_policy'], 'upstream')
+        self.assertTrue(cfg['pause_on_unknown_cost'])
+        self.assertFalse(cfg['use_role_scores'])
+        for key in ('use_role_scores','pause_on_unknown_cost'):
+            with self.assertRaises(TeamRouteError):
+                self.save(**{key: 'false'})
+        route = {'route_id': 'p::m','allowed': True,'available': True, 'use_role_scores':False,
+                 'role_scores': {'backend': {'samples': 5, 'first_pass_rate': 1, 'score': .9, 'low_sample': False}}}
+        score = TeamRoutes.recommend({'role': 'backend'}, [route])[0]
+        self.assertEqual(score['recommendation_score'], 0)
+        self.assertIn('已关闭', ''.join(score['recommendation_reasons']))
+
     def test_defaults_have_no_member_concurrency_or_implicit_budget(self):
         values = self.routes.settings()
         self.assertEqual(values['delivery_policy'], 'classic')
-        legacy = {k: v for k, v in DEFAULTS.items() if k != 'delivery_policy'}
+        legacy = {k: v for k, v in DEFAULTS.items() if k not in ('delivery_policy','pause_on_unknown_cost','use_role_scores')}
         body = json.dumps(legacy, sort_keys=True, separators=(',', ':')).encode()
         self.assertEqual(configuration_fingerprint(values), hashlib.sha256(body).hexdigest())
         self.assertNotEqual(configuration_fingerprint(values), configuration_fingerprint({'delivery_policy': 'wish'}))

@@ -321,6 +321,8 @@ def _selection(provider, model):
 def _chat_row(row):
     result = dict(row)
     result["archived"] = bool(result["archived"])
+    # Read-only toolbox sessions can open an older database before the first migration.
+    result["title_locked"] = bool(result.get("title_locked", False))
     return result
 
 
@@ -328,6 +330,13 @@ def _message_row(row):
     result = dict(row)
     result.pop("sequence", None)
     return result
+
+
+def _process_origin(value):
+    """Only public ownership metadata may supplement a process segment."""
+    if not isinstance(value, dict) or set(value) - {'agent_id', 'agent_label', 'parent_call_id'}:
+        raise ValueError('过程段代理归属无效。')
+    return {key: _text(item, key, 1024, strip=True) for key, item in value.items()}
 
 
 # Mid-run user notes are real user turns; this prefix marks them in native traces.
@@ -405,6 +414,13 @@ class Store:
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, sequence);
+                CREATE TABLE IF NOT EXISTS auxiliary_invocations (
+                    parent_message_id TEXT NOT NULL REFERENCES messages(id),
+                    child_chat_id TEXT NOT NULL REFERENCES chats(id),
+                    child_message_id TEXT REFERENCES messages(id),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(parent_message_id, child_chat_id)
+                );
                 CREATE TABLE IF NOT EXISTS message_tools (
                     message_id TEXT PRIMARY KEY REFERENCES messages(id),
                     payload TEXT NOT NULL
@@ -454,7 +470,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS message_process (
                     message_id TEXT NOT NULL REFERENCES messages(id),
                     seq INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL,
-                    text TEXT NOT NULL, created_at TEXT NOT NULL,
+                    text TEXT NOT NULL, created_at TEXT NOT NULL, elapsed_ms INTEGER, agent_origin TEXT,
                     PRIMARY KEY(message_id,seq));
                 CREATE TABLE IF NOT EXISTS message_context (
                     message_id TEXT NOT NULL REFERENCES messages(id),
@@ -487,9 +503,15 @@ class Store:
             # Per-chat reasoning level ('' follows the source/CLI setting).
             if 'effort' not in {row['name'] for row in db.execute('PRAGMA table_info(chats)')}:
                 db.execute("ALTER TABLE chats ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
-            # Duration of a 'thought' process segment (the CLI's own "Thought for N s"); NULL otherwise.
-            if 'elapsed_ms' not in {row['name'] for row in db.execute('PRAGMA table_info(message_process)')}:
+            # Workers may concurrently open an older database. Serialize the migration
+            # with the writes below, then inspect columns after acquiring the lock.
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
+            process_columns = {row['name'] for row in db.execute('PRAGMA table_info(message_process)')}
+            if 'elapsed_ms' not in process_columns:
                 db.execute('ALTER TABLE message_process ADD COLUMN elapsed_ms INTEGER NULL')
+            if 'agent_origin' not in process_columns:
+                db.execute('ALTER TABLE message_process ADD COLUMN agent_origin TEXT NULL')
             # Existing user rows were created only by the desktop user API.
             db.execute("UPDATE messages SET origin=CASE WHEN role='user' THEN 'human' ELSE 'assistant' END WHERE origin='legacy'")
             # User-created cross-chat links: the link itself is the read-only authorization.
@@ -756,7 +778,7 @@ class Store:
                               "WHERE c.origin='human' AND c.id IN (" + ','.join('?' * len(ids)) + ')', ids).fetchall()
             return [_chat_row(row) for row in rows]
 
-    def create_chat(self, project_id, provider, model, title="新对话", *, origin='human'):
+    def create_chat(self, project_id, provider, model, title="新对话", *, origin='human', auxiliary_parent=None):
         if origin not in ('human', 'delegation'):
             raise ValueError('对话来源无效。')
         provider, model = _selection(provider, model)
@@ -766,6 +788,9 @@ class Store:
             identity, now = uuid.uuid4().hex, _now()
             source = 'placeholder' if title == '新对话' else 'manual'
             db.execute("INSERT INTO chats (id,project_id,title,provider,model,created_at,updated_at,origin,title_source,title_revision) VALUES (?,?,?,?,?,?,?,?,?,?)", (identity, project_id, title, provider, model, now, now, origin, source, 1))
+            if auxiliary_parent:
+                import auxiliary_chats
+                auxiliary_chats.link(db, auxiliary_parent, identity, None, now)
             return _chat_row(self._chat(db, identity))
 
     def chat_header(self, chat_id):
@@ -797,8 +822,10 @@ class Store:
             for row in attachment_rows:
                 saved_attachments.setdefault(row['message_id'],[]).append(self._attachment_metadata(row))
             # Read-only stores skip migrations, so an older database may lack the column.
-            elapsed = 'p.elapsed_ms' if 'elapsed_ms' in {r['name'] for r in db.execute('PRAGMA table_info(message_process)')} else 'NULL AS elapsed_ms'
-            process_rows = db.execute('''SELECT p.message_id,p.seq,p.step,p.kind,p.text,p.created_at,''' + elapsed + '''
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(message_process)')}
+            optional = ','.join('p.' + field if field in columns else 'NULL AS ' + field
+                                for field in ('elapsed_ms', 'agent_origin'))
+            process_rows = db.execute('''SELECT p.message_id,p.seq,p.step,p.kind,p.text,p.created_at,''' + optional + '''
                 FROM message_process p JOIN messages m ON m.id=p.message_id WHERE m.chat_id=?
                 ORDER BY p.message_id,p.seq''',(chat_id,)).fetchall()
             context_rows = db.execute('''SELECT c.message_id,c.payload FROM message_context c
@@ -830,6 +857,11 @@ class Store:
                 item = {'seq':row['seq'],'step':row['step'],'kind':row['kind'],'text':row['text'],'created_at':row['created_at']}
                 if row['elapsed_ms'] is not None:
                     item['elapsed_ms'] = row['elapsed_ms']
+                if row['agent_origin']:
+                    try:
+                        item.update(_process_origin(json.loads(row['agent_origin'])))
+                    except (TypeError, ValueError, RecursionError):
+                        pass  # Optional metadata cannot replace or hide the original segment.
                 saved_process.setdefault(row['message_id'],[]).append(item)
             for message in result["messages"]:
                 message['attachments'] = saved_attachments.get(message['id'],[])
@@ -1355,7 +1387,7 @@ class Store:
         normalized, total_chars = [], 2
         for item in tools:
             agent_fields = ('parent_call_id', 'agent_id', 'agent_label', 'related_call_id', 'target_agent_id', 'target_agent_label')
-            if not isinstance(item, dict) or not {'name','arguments'} <= set(item) or set(item)-{'name','arguments','result','status','call_id', *agent_fields}:
+            if not isinstance(item, dict) or not {'name','arguments'} <= set(item) or set(item)-{'name','arguments','result','status','call_id','after_segment', *agent_fields}:
                 raise ValueError("工具记录必须包含 name/arguments，可附带结果、状态、调用 ID 和代理归属。")
             name = _text(item["name"], "工具名称", 200, strip=True)
             argument = item["arguments"]
@@ -1367,6 +1399,11 @@ class Store:
                 marker = "\n[工具参数超过 50000 字符，已截断；此记录不表示执行成功。]"
                 argument = rendered[:MAX_TOOL_ARGUMENT_CHARS - len(marker)] + marker
             entry = {"name": name, "arguments": argument}
+            if 'after_segment' in item:
+                anchor = item['after_segment']
+                if type(anchor) is not int or not 0 <= anchor <= 2**53 - 1:
+                    raise ValueError('无效的工作过程序号。')
+                entry['after_segment'] = anchor
             for field in agent_fields:
                 if field in item:
                     entry[field] = _text(item[field], field, 1024, strip=True)
@@ -1412,6 +1449,8 @@ class Store:
                         if index is None:
                             normalized.append(entry)
                         else:
+                            if 'after_segment' in normalized[index]:
+                                entry['after_segment'] = normalized[index]['after_segment']
                             normalized[index] = entry
                 payload = json.dumps(normalized, ensure_ascii=False, allow_nan=False)
                 if len(payload.encode('utf-8')) > MAX_TOOLS_CHARS:
@@ -1445,7 +1484,7 @@ class Store:
         except (TypeError, RecursionError):
             raise ValueError('外置命令输出必须是有效 JSON 数据。') from None
 
-    def save_process_segment(self, message_id, seq, step, text, kind='text', elapsed_ms=None):
+    def save_process_segment(self, message_id, seq, step, text, kind='text', elapsed_ms=None, *, origin=None):
         """Persist one public process segment the model already showed the UI.
 
         kind 'thought' is the CLI's own displayed reasoning summary: shown in the
@@ -1467,14 +1506,16 @@ class Store:
             raise ValueError('过程段耗时无效。')
         if not isinstance(text, str) or (not text.strip() and not (kind == 'thought' and elapsed_ms is not None)):
             raise ValueError('过程段文字不能为空。')  # a thought may be a bare duration
+        ownership = json.dumps(_process_origin(origin), ensure_ascii=False) if origin is not None else None
         with self._connection() as db:
             message = db.execute('SELECT role,status FROM messages WHERE id=?', (identity,)).fetchone()
             if message is None or message['role'] != 'assistant':
                 raise ValueError('过程记录必须关联已有助手消息。')
             if message['status'] not in ('pending', 'streaming'):
                 raise ValueError('已结束的回复不再接受过程记录。')
-            saved = db.execute('''INSERT OR IGNORE INTO message_process(message_id,seq,step,kind,text,created_at,elapsed_ms)
-                VALUES(?,?,?,?,?,?,?)''', (identity, seq, step, kind, text, _now(), elapsed_ms)).rowcount == 1
+            saved = db.execute('''INSERT OR IGNORE INTO message_process
+                (message_id,seq,step,kind,text,created_at,elapsed_ms,agent_origin)
+                VALUES(?,?,?,?,?,?,?,?)''', (identity, seq, step, kind, text, _now(), elapsed_ms, ownership)).rowcount == 1
         return {'saved': saved, 'truncated': False}
 
     def save_native_state(self, message_id, state):
@@ -1569,7 +1610,7 @@ class Store:
             'notice': 'installed 仅表示持久化安装；缺少请求采用证据时为 unknown。不返回摘要正文。'}
 
     def update_chat(self, chat_id, *, select_ordinary=False, **allowed):
-        if any(key not in {"title", "provider", "model", "archived", "effort"} for key in allowed):
+        if any(key not in {"title", "title_locked", "title_revision", "provider", "model", "archived", "effort"} for key in allowed):
             raise ValueError("只能修改标题、模型选择、推理强度或归档状态。")
         if "effort" in allowed:
             import reasoning_effort
@@ -1577,6 +1618,13 @@ class Store:
                 raise ValueError("推理强度无效。")
         if "title" in allowed:
             allowed["title"] = _text(allowed["title"], "对话标题", 200, strip=True)
+        if "title_locked" in allowed and type(allowed["title_locked"]) is not bool:
+            raise ValueError("title_locked 必须是布尔值。")
+        if "title_revision" in allowed and (type(allowed["title_revision"]) is not int or "title" not in allowed):
+            raise ValueError("请同时提交标题和整数 title_revision。")
+        revision = allowed.pop("title_revision", None)
+        if "title_locked" in allowed and revision is None:
+            raise ValueError("固定或取消固定时，请提供标题和 title_revision。")
         if "archived" in allowed and not isinstance(allowed["archived"], bool):
             raise ValueError("archived 必须是布尔值。")
         with self._connection() as db:
@@ -1591,6 +1639,10 @@ class Store:
                 db.execute('ATTACH DATABASE ? AS team_state', (str(team_db),))
             db.execute('BEGIN IMMEDIATE')
             old = self._chat(db, chat_id)
+            # Legacy title-only clients may still rename unlocked chats. A stale client
+            # cannot silently overwrite a title the user has since pinned in another window.
+            if 'title' in allowed and (revision is not None or old['title_locked']) and revision != old['title_revision']:
+                raise ValueError('标题或固定状态已改变，请重新打开重命名窗口后再保存。')
             if select_ordinary:
                 db.execute("INSERT OR REPLACE INTO team_state.team_chat_selection(chat_id,selection) VALUES(?, 'null')", (chat_id,))
             _selection(allowed.get("provider", old["provider"]), allowed.get("model", old["model"]))
@@ -1616,7 +1668,8 @@ class Store:
                 GROUP BY m.provider,m.model ORDER BY m.provider,m.model""").fetchall()
             return [[row['provider'], row['model'], row['count']] for row in rows]
 
-    def add_message(self, chat_id, role, content, provider="", model="", status="complete", *, origin=None, accept_lifecycle=False):
+    def add_message(self, chat_id, role, content, provider="", model="", status="complete", *, origin=None,
+                    accept_lifecycle=False, auxiliary_parent=None):
         if role not in ("user", "assistant"):
             raise ValueError("消息角色只能是 user 或 assistant。")
         if not isinstance(status, str) or status not in MESSAGE_STATUSES:
@@ -1636,6 +1689,9 @@ class Store:
                 raise ValueError('消息来源无效；委派内容不能标记为真人授权。')
             identity, now = uuid.uuid4().hex, _now()
             db.execute("INSERT INTO messages (id,chat_id,role,content,provider,model,status,created_at,updated_at,origin) VALUES (?,?,?,?,?,?,?,?,?,?)", (identity, chat_id, role, content, provider, model, status, now, now, origin))
+            if auxiliary_parent and role == 'assistant':
+                import auxiliary_chats
+                auxiliary_chats.link(db, auxiliary_parent, chat_id, identity, now)
             db.execute("UPDATE chats SET updated_at=? WHERE id=?", (now, chat_id))
             if accept_lifecycle and role == 'user' and origin == 'human':
                 from session_lifecycle import accept_first

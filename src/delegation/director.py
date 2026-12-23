@@ -75,6 +75,10 @@ class Client:
         request = urllib.request.Request(url, data=payload, method='GET' if body is None else 'POST',
                                          headers={'X-Workbench-Token': self._token,
                                                   'Content-Type': 'application/json; charset=utf-8'})
+        if body is not None and path in ('/api/chats', '/api/send'):
+            import auxiliary_chats
+            for name, value in auxiliary_chats.client_headers(path).items():
+                request.add_header(name, value)
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
                 if response.status != 200:

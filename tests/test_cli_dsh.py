@@ -129,6 +129,24 @@ class DSHTests(unittest.TestCase):
             path.write_text('{"version":"other"}')
             self.assertFalse(cli.interactive_available())
 
+    def test_text_attachments_reach_the_headless_input_text_field(self):
+        child = MagicMock()
+        child.receive.side_effect = [{'type': 'session', 'sessionId': 's1'}, {'type': 'final', 'text': 'ok'}, None]
+        child.process.wait.return_value = 0
+        inbox = MagicMock(enabled=True)
+        inbox.take.return_value = [{'kind': 'note', 'id': 'n', 'text': 'see', 'send_now': True,
+                                    'blocks': [{'type': 'text', 'text': 'first'}, {'type': 'text', 'text': 'second'}]},
+                                   {'kind': 'note', 'id': 'file', 'text': '', 'blocks': [{'type': 'text', 'text': 'only'}]}]
+        with patch.object(cli, 'interactive_available', return_value=True), patch.object(cli.common, 'JsonProcess', return_value=child):
+            self.assertEqual(cli.run(self.request, self.emit, self.item, inbox=inbox), 0, self.events)
+        self.assertEqual([call.args[0] for call in child.send.call_args_list[1:]], [
+            {'kind': 'note', 'id': 'n', 'text': 'see\n\nfirst\n\nsecond', 'send_now': True},
+            {'kind': 'note', 'id': 'file', 'text': 'only'}])
+
+    def test_headless_input_rejects_an_unsupported_attachment_before_sending(self):
+        with self.assertRaisesRegex(ValueError, '仅支持文本附件'):
+            cli._headless_input({'kind': 'note', 'id': 'n', 'blocks': [{'type': 'image'}]})
+
     def test_interactive_answer_history_and_final_stdout_after_closed_input(self):
         child=MagicMock()
         child.receive.side_effect=[

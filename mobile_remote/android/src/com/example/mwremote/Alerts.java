@@ -47,7 +47,7 @@ final class Alerts {
 
     static PendingIntent open(Context context, String chatId) {
         Intent intent = new Intent(context, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         if (safeId(chatId)) intent.putExtra(EXTRA_CHAT, chatId);
         return PendingIntent.getActivity(context, chatId == null ? 0 : chatId.hashCode(), intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);

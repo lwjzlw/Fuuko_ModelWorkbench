@@ -365,9 +365,9 @@ def run(request, emit, inbox, rules='', linked=None, awake=None):
         model = cli_agy.resolve_model(model, request.get('effort', ''), models=native_models)
         if model not in native_models:
             raise ValueError('所选模型不在 agy ACP 目录中；请刷新模型列表。')
+        # ACP has confirmed an exact model ID, including fixed choices such as
+        # Orchestrator. A worker's empty CLI cache must not add a global effort.
         client.request('session/set_model', {'sessionId': session, 'modelId': model})
-        if options['effort'] and not cli_agy.model_selects_effort(model):
-            client.request('session/set_config_option', {'sessionId': session, 'configId': 'thought_level', 'value': options['effort']})
         native_mode = cli_agy.agy_mode(mode, options)
         client.request('session/set_mode', {'sessionId': session, 'modeId': native_mode})
         cli_agy.save_conversation(request['data_dir'], request.get('chat_id', ''), session, model)

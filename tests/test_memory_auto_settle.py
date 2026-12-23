@@ -50,6 +50,69 @@ class AutoSettleTests(unittest.TestCase):
         with self.store._connection() as db:
             db.execute('UPDATE recall_documents SET updated_at=? WHERE id=?', (stamp, item['id']))
 
+    def shared(self, scope, **other):
+        return self.tools.call('memory_note_write', {
+            'title':'提交要求', 'content':'提交前先跑测试。', 'reason':'用户要求',
+            'scope':scope, 'shared_basis':'explicit_user_request',
+            'evidence': self.user['content'], **other})
+
+    def test_confirm_shared_notes_guards_both_scopes_and_old_active_version(self):
+        self.assertFalse(memory_settings.read(self.store.data_dir)['confirm_shared_notes'])
+        original=self.shared('project')
+        self.assertEqual(original['status'],'active')
+        memory_settings.update(self.store.data_dir,{'confirm_shared_notes':True})
+        new=self.shared('project',note_id=original['id'],content='提交前再跑一次测试。')
+        global_note=self.shared('global')
+        for item in (new,global_note):
+            self.assertEqual(item['status'],'candidate')
+            self.assertTrue(item['requires_confirmation'])
+            self.assertIn('等待用户',item['pending_note'])
+            self.assertNotIn('72',item['pending_note'])
+            self.age(item,100)
+        private=self.tools.call('memory_note_write',{'title':'私有','content':'此模型专用。','reason':'测试'})
+        self.assertEqual(private['status'],'active')
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory),{'adopted':0,'withdrawn':0,'pending':2})
+        self.assertFalse(memory_lifecycle._withdraw(self.memory,new['id'],'过时的复核结果'))
+        active={item['id'] for item in self.memory.search(*self.context,kind='note')['items']}
+        self.assertEqual(active,{original['id'],private['id']})
+        self.assertEqual(self.memory.transition_note(*self.context,new['id'],'accept',new['revision'])['status'],'active')
+        self.assertEqual(self.memory.get(*self.context,original['id'])['status'],'superseded')
+        self.assertEqual(self.memory.transition_note(*self.context,global_note['id'],'retract',global_note['revision'])['status'],'retracted')
+        self.assertEqual(self.history(new)[0]['actor'],'user')
+        self.assertEqual(self.history(global_note)[0]['actor'],'user')
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory),{'adopted':0,'withdrawn':0,'pending':0})
+
+    def test_hold_existing_shared_candidates_preserves_private_batch_capacity(self):
+        private=self.note('私有','自动复核仍在运行。')
+        shared=self.memory.save_note(*self.context,'global','共享','候选内容。','合成依据',actor='auto',
+                                     chat_id=self.chat,message_id=self.user['id'])
+        memory_settings.update(self.store.data_dir,{'confirm_shared_notes':True,'auto_enabled':False})
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory,limit=1),{'adopted':1,'withdrawn':0,'pending':1})
+        self.assertEqual(self.memory.get(*self.context,private['id'])['status'],'active')
+        held=self.memory.get(*self.context,shared['id'])
+        self.assertTrue(held['requires_confirmation'])
+        self.assertFalse(held['effective_active'])
+        memory_settings.update(self.store.data_dir,{'confirm_shared_notes':False})
+        saved=json.loads((self.store.data_dir/'memory_settings.json').read_text(encoding='utf8'))
+        self.assertNotIn('confirm_shared_notes',saved)
+        self.assertFalse(saved['auto_enabled'])
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory,limit=1),{'adopted':1,'withdrawn':0,'pending':0})
+        self.assertTrue(self.memory.get(*self.context,shared['id'])['effective_active'])
+
+    def test_aged_shared_conflict_waits_without_bypassing_checks_or_withdrawing(self):
+        memory_settings.update(self.store.data_dir,{'confirm_shared_notes':True})
+        self.memory.save_note(*self.context,'project','部署端口','端口 8080。','用户填写',
+                              metadata={'subject':'部署端口'})
+        proposed=self.memory.save_note(*self.context,'project','拟调整端口','端口 9090。','合成依据',
+                                       actor='model',metadata={'subject':'部署端口'})
+        self.age(proposed,100)
+        with self.assertRaisesRegex(ValueError,'同主题'):
+            self.memory.transition_note(*self.context,proposed['id'],'accept',proposed['revision'])
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory),{'adopted':0,'withdrawn':0,'pending':1})
+        self.assertEqual(self.memory.get(*self.context,proposed['id'])['revision'],proposed['revision'])
+        memory_settings.update(self.store.data_dir,{'confirm_shared_notes':False})
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory),{'adopted':0,'withdrawn':1,'pending':0})
+
     def test_tool_note_is_active_at_once_and_audited(self):
         item = self.tools.call('memory_note_write', {'title': '提交前测试', 'content': '提交前先跑单元测试。', 'reason': '用户要求'})
         self.assertEqual(item['status'], 'active')
@@ -79,6 +142,17 @@ class AutoSettleTests(unittest.TestCase):
         self.assertEqual((restored['status'], restored['superseded_by']), ('active', ''))
         found = {row['id'] for row in self.memory.search(*self.context, '测试', kind='note')['items']}
         self.assertEqual(found, {first['id']})
+
+    def test_pending_note_message_and_early_adoption(self):
+        from unittest.mock import patch
+        with patch.object(self.memory, 'settle_note', side_effect=lambda identity, actor: {
+                'status': 'candidate', 'id': identity, 'pending_reason': '等待复核。'}):
+            saved = self.tools.call('memory_note_write', {
+                'title': '暂缓的测试要求', 'content': '提交前先跑测试。', 'reason': '用户要求'})
+        self.assertIn('复核通过即采用', saved['pending_note'])
+        self.assertIn(f'{memory_lifecycle.AUTO_SETTLE_HOURS} 小时', saved['pending_note'])
+        self.assertEqual(memory_lifecycle.settle_backlog(self.memory)['adopted'], 1)
+        self.assertEqual(self.memory.get(*self.context, saved['id'])['status'], 'active')
 
     def test_subject_conflict_waits_then_is_withdrawn_and_restorable(self):
         user_note = self.memory.save_note(*self.context, 'model', '部署端口', '服务用 8080 端口。', '用户填写',

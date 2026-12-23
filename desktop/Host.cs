@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -210,6 +212,7 @@ internal sealed class WorkbenchForm : Form
     private readonly WebView2 view;
     private readonly AttentionNotifier attention;
     private readonly bool secondary;
+    private CaptionTheme caption;
     private bool ready;
     internal static Action WindowOpened;
     internal static Action WindowClosed;
@@ -243,6 +246,16 @@ internal sealed class WorkbenchForm : Form
         base.OnHandleCreated(args);
         // Pinning and relaunch use the persistent launcher, never startUrl.
         ShellIdentity.SetWindow(Handle);
+        if (caption != null) caption.Apply(Handle);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        base.WndProc(ref message);
+        // High contrast, system theme, or DWM composition changed.
+        if ((message.Msg == 0x001A || message.Msg == 0x031A || message.Msg == 0x031E)
+            && caption != null && IsHandleCreated && !Disposing)
+            caption.Apply(Handle);
     }
 
     protected override void OnHandleDestroyed(EventArgs args)
@@ -321,14 +334,23 @@ internal sealed class WorkbenchForm : Form
         catch { MessageBox.Show(this, "无法使用系统默认浏览器打开链接。", Program.Title); }
     }
 
-    // Page -> host: {type:"attention", kind, title, body, chat_id}. Only the local workbench page may send it.
+    // Both caption colours and attention notifications are restricted to this window's local origin.
     private void WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         Uri source;
         if (!Uri.TryCreate(args.Source, UriKind.Absolute, out source) || !IsLocal(source)) return;
         try
         {
-            Dictionary<string, object> message = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(args.WebMessageAsJson);
+            string json = args.WebMessageAsJson;
+            if (json.StartsWith("\"", StringComparison.Ordinal))
+            {
+                CaptionTheme next = CaptionTheme.Parse(args.TryGetWebMessageAsString());
+                if (next == null || next.Matches(caption)) return;
+                caption = next;
+                if (IsHandleCreated) caption.Apply(Handle);
+                return;
+            }
+            Dictionary<string, object> message = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
             if (message == null || Field(message, "type") != "attention") return;
             if (!attention.Signal(Field(message, "kind"), Field(message, "title"), Field(message, "body"), Field(message, "chat_id")))
                 PostToPage("activated", "");
@@ -360,6 +382,79 @@ internal sealed class WorkbenchForm : Form
         if (disposing && attention != null) attention.Dispose();
         if (disposing && view != null) view.Dispose();
         base.Dispose(disposing);
+    }
+}
+
+// Keep Windows in charge of the non-client area, including resize, snap and caption buttons.
+internal sealed class CaptionTheme
+{
+    private const int DarkMode = 20, BorderColor = 34, CaptionColor = 35, TextColor = 36;
+    private const int SystemDefault = -1;
+    private int background, foreground, dark;
+    private bool applying;
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int bytes);
+
+    private static double Channel(byte c)
+    {
+        return c <= 10 ? c / 3294.6 : Math.Pow((c / 255.0 + 0.055) / 1.055, 2.4);
+    }
+
+    private static double Luminance(Color color)
+    {
+        return 0.2126 * Channel(color.R) + 0.7152 * Channel(color.G) + 0.0722 * Channel(color.B);
+    }
+
+    internal static CaptionTheme Parse(string value)
+    {
+        if (value == null || value.Length != 26 ||
+            !Regex.IsMatch(value, @"\Amw-caption:#[a-fA-F0-9]{6}:#[a-fA-F0-9]{6}\z")) return null;
+        Color bg = ColorTranslator.FromHtml(value.Substring(11, 7));
+        Color fg = ColorTranslator.FromHtml(value.Substring(19, 7));
+        double a = Luminance(bg) + 0.05, b = Luminance(fg) + 0.05;
+        bool isDark = a < 0.229;
+        if (Math.Max(a, b) / Math.Min(a, b) < 4.5) fg = isDark ? Color.White : Color.Black;
+        return new CaptionTheme { background = ColorTranslator.ToWin32(bg),
+            foreground = ColorTranslator.ToWin32(fg), dark = isDark ? 1 : 0 };
+    }
+
+    internal bool Matches(CaptionTheme other)
+    {
+        return other != null && other.background == background && other.foreground == foreground;
+    }
+
+    private static bool Set(IntPtr hwnd, int attribute, int value)
+    {
+        return DwmSetWindowAttribute(hwnd, attribute, ref value, sizeof(int)) >= 0;
+    }
+
+    internal void Apply(IntPtr hwnd)
+    {
+        // DWMWA_CAPTION_COLOR and DWMWA_TEXT_COLOR require Windows 11 build 22000.
+        if (applying || Environment.OSVersion.Version.Build < 22000) return;
+        applying = true;
+        try
+        {
+            if (!SystemInformation.HighContrast)
+            {
+                Set(hwnd, DarkMode, dark);
+                if (Set(hwnd, CaptionColor, background) && Set(hwnd, TextColor, foreground))
+                {
+                    Set(hwnd, BorderColor, background);
+                    return;
+                }
+            }
+            // Never leave a custom fill with an unreadable system foreground.
+            Set(hwnd, DarkMode, 0);
+            Set(hwnd, CaptionColor, SystemDefault);
+            Set(hwnd, TextColor, SystemDefault);
+            Set(hwnd, BorderColor, SystemDefault);
+        }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
+        finally { applying = false; }
     }
 }
 

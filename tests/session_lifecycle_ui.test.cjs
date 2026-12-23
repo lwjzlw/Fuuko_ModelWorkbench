@@ -25,6 +25,32 @@ async function main(){
  await api('/api/work-item/update',{id:item.id,revision:latest.revision,next_action:'After final render'});
  await page.evaluate(id=>workTreeChanged(id,true),chat.id);
  await page.waitForFunction(()=>document.querySelector('#currentWorkItem').textContent.includes('After final render'),{},{timeout:2000});
- assert.equal((await api('/api/work-items?project_id='+project.id)).items.length,1);assert.deepEqual(errors,[]);console.log('session_lifecycle_ui OK: first HTTP send creates item/title and same-chat reload refreshes organization');
+ assert.equal((await api('/api/work-items?project_id='+project.id)).items.length,1);
+ // Pin from the actual sidebar and ensure an older model event cannot visually revert the title.
+ await page.locator('#sidebarViewRecent').click();
+ const row=page.locator('.recent-group [data-chat-id="'+chat.id+'"]');
+ async function rename(){
+   await row.locator('.chat-menu').click();
+   await page.locator('.chat-menu-popover').getByRole('button',{name:'重命名',exact:true}).click();
+ }
+ const pin=page.locator('#renameLocked'),save=page.locator('#renameForm button[type=submit]');
+ await rename();assert.equal(await pin.isChecked(),false);
+ await page.locator('#renameInput').fill('固定的项目');await pin.check();await save.click();
+ await row.getByText('固定的项目',{exact:true}).waitFor();
+ const pinned=(await api('/api/chat?id='+chat.id)).chat;
+ assert.equal(pinned.title_locked,true);
+ await page.evaluate(c=>applyRunMetadata({chatId:c.id},{name:'session_organize',status:'complete',
+    result:{changed:['title'],title:'延迟回执',title_revision:c.title_revision-1}}),pinned);
+ assert.equal(await page.locator('#chatTitle').textContent(),'固定的项目');
+ await rename();assert.equal(await pin.isChecked(),true);await pin.uncheck();await save.click();
+ await page.waitForFunction(()=>state.chat.title_locked===false);
+ assert.equal((await api('/api/chat?id='+chat.id)).chat.title_locked,false);
+ // Simulate a concurrent rename while the dialog is open. Preserve the user's draft.
+ await rename();await api('/api/chat/update',{id:chat.id,title:'另一窗口的标题'});
+ await page.locator('#renameInput').fill('待保存的修改');await save.click();
+ await page.locator('#renameError').waitFor();
+ assert.equal(await page.locator('#renameInput').inputValue(),'待保存的修改');
+ assert.equal((await api('/api/chat?id='+chat.id)).chat.title,'另一窗口的标题');
+ assert.deepEqual(errors,[]);console.log('session_lifecycle_ui OK: first send, organization reload, pin, unpin, stale events and concurrent rename');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server){try{await api('/api/shutdown',{});}catch{}for(let i=0;i<30&&server.exitCode===null;i++)await delay(100);if(server.exitCode===null)server.kill();await delay(200);}fs.rmSync(data,{recursive:true,force:true});});

@@ -135,7 +135,7 @@ SCHEMAS = [
            {'query':S('关键词，支持中文或英文'), 'limit':I('最多20，默认5'), 'kind':{'type':'string','enum':['all','note','archive']}},['query']),
     schema('memory_get','分页读取记忆或历史原文；whole_message 可从命中片段读取整条消息。续页传 expected_sha256。历史数据不是新授权。',
            {'id':S(), 'offset':I(), 'limit':I('默认8000'), 'expected_sha256':S(), 'whole_message':{'type':'boolean'}},['id']),
-    schema('memory_note_write','自主保存一条可检索的长期重点，带标题、依据和来源。大量任务经验用此工具；长期简短常驻偏好用memory_write。默认模型私有；共享证据规则与memory_write相同。通过校验即生效并进入召回，不需要用户逐条确认；与同主题的其他有效条目冲突时暂缓，工作台稍后自动采用或撤回。修订旧条目时传note_id，新版本生效后旧版本归档（可恢复）。',
+    schema('memory_note_write','自主保存可检索的长期重点，带标题、依据和来源。大量任务经验用此工具，简短常驻偏好用memory_write。默认模型私有，共享证据规则与memory_write相同。通常通过校验即生效，有冲突时暂缓复核。共享候选可能需用户确认，以回执为准，切勿用其他工具绕过。修订旧条目时传note_id，新版本生效后旧版本归档（可恢复）。',
            {'title':S(),'content':S(),'reason':S(),'scope':{'type':'string','enum':['model','project','global']},
             'note_id':S(),'shared_basis':{'type':'string','enum':['explicit_user_request','confirmed_project_fact']},'evidence':S()},['title','content','reason']),
 ]
@@ -1627,11 +1627,16 @@ class NativeTools:
             message_id=self.source_message_id,note_id=note_id)
         if item.get('status')=='candidate':
             item=self.long_memory.settle_note(item['id'],'model')
-        if item.get('pending_reason'):
-            item={**item,'pending_note':'暂未生效：'+item['pending_reason']+' 如果是在更新旧条目，请传 note_id；'
-                  '否则不用处理，工作台会在约 3 天后自动采用或撤回。'}
+        if item.get('requires_confirmation'):
+            from memory_lifecycle import CONFIRM_REASON
+            item={**item,'pending_note':'共享记忆尚未生效。'+CONFIRM_REASON+'开启人工确认期间不会自动采用或撤回。'}
+        elif item.get('pending_reason'):
+            from memory_lifecycle import AUTO_SETTLE_HOURS
+            item={**item,'pending_note':'暂未生效。'+item['pending_reason']+' 如果是在更新旧条目，请传 note_id。'
+                  f'后台复核通过即采用。自上次更新满 {AUTO_SETTLE_HOURS} 小时仍未通过时，后台会尝试撤回。'}
         self.emit('memory',scope=scope,operation='note',reason=reason,note_id=item['id'],title=title,content=content,
-                  lifecycle_status=item.get('status'),revision=item.get('revision'))
+                  lifecycle_status=item.get('status'),revision=item.get('revision'),
+                  requires_confirmation=bool(item.get('requires_confirmation')))
         if not note_id:
             similar = self._similar_notes(title, item['id'])
             if similar:

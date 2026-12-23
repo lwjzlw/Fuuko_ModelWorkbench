@@ -17,7 +17,7 @@ class RunSlotsDeadlineTests(unittest.TestCase):
         self.polls = []
         self.queued = []
         self.after_poll = lambda: None
-        self.slots = RunSlots(threading.RLock(), lambda: self.executing, lambda: self.executing,
+        self.slots = RunSlots(threading.RLock(), lambda: self.executing, exec_limit=3,
                               clock=lambda: self.now, sleep=self.sleep)
 
     def sleep(self, seconds):
@@ -32,6 +32,14 @@ class RunSlotsDeadlineTests(unittest.TestCase):
     def release_at(self, instant):
         self.now = instant
         self.executing = 0
+
+    def test_no_implicit_limit_and_may_release_a_waiting_ticket(self):
+        slots = RunSlots(threading.RLock(), lambda: 50)
+        self.assertTrue(slots.can_send())
+        self.assertEqual(slots.acquire(self.commit, deadline=0), 'acquired')
+        self.after_poll = lambda: setattr(self.slots, 'exec_limit', None)
+        self.assertEqual(self.slots.acquire(self.commit, on_queue=self.queued.append), 'acquired')
+        self.assertEqual(self.queued, [1])
 
     def test_immediate_free_slot_succeeds_even_after_deadline(self):
         self.release_at(5)

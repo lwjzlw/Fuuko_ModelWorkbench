@@ -591,6 +591,7 @@ class _Mapper:
         self.events_seen = 0
         self.tools = {}
         self.agents = {}  # Agent/Task call id -> readable label for its subagent's tools.
+        self.task_origins = {}  # Follow-up notifications can omit the initiating tool id.
         self.block_started = False
         self.stream_message_id = ''
         self.streamed_message = False
@@ -620,6 +621,10 @@ class _Mapper:
             return None
         self.events_seen += 1
         kind = event.get('type')
+        if (kind == 'result' or kind == 'system' and event.get('subtype') == 'init') and _call_origin(event):
+            # The public child answer is already carried by its assistant block.
+            # A child result/init must never settle the outer turn or replace its session.
+            return None
         if kind == 'system' and event.get('subtype') == 'init':
             self._init(event)
         elif kind == 'system':
@@ -677,6 +682,27 @@ class _Mapper:
                 text += ' · ' + label
         elif subtype == 'session_state_changed':
             text = {'running': 'Claude Code 正在处理…', 'requires_action': 'Claude Code 正在等待操作或回答。'}.get(event.get('state'), '')
+        if text and subtype in ('task_started', 'task_progress', 'task_notification'):
+            origin = _call_origin(event)
+            native = event.get('tool_use_id')
+            parent = 'cc-' + native[:64] if isinstance(native, str) else None
+            if parent in self.agents:
+                origin['parent_call_id'] = parent
+            task = event.get('task_id')
+            if isinstance(task, str) and task:
+                if subtype == 'task_started':
+                    self.task_origins.pop(task, None)
+                if not parent:
+                    origin = {**self.task_origins.get(task, {}), **origin}
+                if subtype == 'task_notification':
+                    self.task_origins.pop(task, None)
+                elif origin:
+                    self.task_origins[task] = origin
+            if origin:
+                if origin.get('parent_call_id') in self.agents:
+                    origin['agent_label'] = self.agents[origin['parent_call_id']]
+                self.emit('text', text=text, segment={'final': False}, **origin)
+                return
         if text and text != self.system_status:
             self.system_status = text
             self.emit('status', text=text)
@@ -804,7 +830,7 @@ class _Mapper:
                     label = message_origin.get('agent_label') or message_origin.get('agent_id') or parent or '未命名'
                     self.emit('text', text='子代理 ' + _redact_lines(label, 150) + '\n\n' + _redact_lines(text, 16000),
                               segment={'final': False}, **message_origin)
-                elif text:
+                elif text and not message_origin:
                     self._settle_thought()
                     prefix = self._streamed_prefix(text) if streamed else ''
                     remaining = text[len(prefix):]
@@ -829,10 +855,10 @@ class _Mapper:
                 self.agents[call_id] = label
                 origin['target_agent_label'] = label
             self.tools[call_id] = name, arguments, origin
-            if not origin:
+            if not message_origin:
                 self._settle_thought()
             self.emit('tool', name=name, status='running', call_id=call_id, arguments=arguments, **origin)
-            if not origin:
+            if not message_origin:
                 self.quiet_since = self.thought.clock()
         # Stream state lives until the next message_start: Claude Code delivers one
         # assistant event per content block of the same streamed message.
@@ -1192,7 +1218,7 @@ class _RunLifecycle:
                 self.deadline = None
             elif self.result_received:
                 self.arm()
-        elif kind in ('assistant', 'stream_event') and not event.get('parent_tool_use_id'):
+        elif kind in ('assistant', 'stream_event') and not _call_origin(event):
             self.deadline = None
         return False
 

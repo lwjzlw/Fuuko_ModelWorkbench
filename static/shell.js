@@ -22,6 +22,7 @@ list.addEventListener('toggle',e=>{const user=performance.now()-follow.touched<1
 
 // ---------------------------------------------------------------- one right dock at a time
 const docks=[['memory',$('memoryPanel'),()=>$('closeMemories')?.click()],['delegation',$('delegationPanel'),()=>$('closeDelegations')?.click()],
+  ['agent',$('agentInspector'),()=>closeAgentInspector(false)],
   ['work',document.getElementById('workPanel'),()=>globalThis.MWWorkMap?.close()]].filter(([,node])=>node);
 let current='';
 function syncDock(){
@@ -39,10 +40,11 @@ const cssVar=name=>name==='sidebar'?'--sidebar-width':'--dock-width';
 const readVar=name=>parseInt(getComputedStyle(root).getPropertyValue(cssVar(name)),10)||DEFAULTS[name];
 const pref={sidebar:readVar('sidebar'),dock:readVar('dock')};
 const width=name=>readVar(name);
-const docked=()=>innerWidth>1100;  // wider windows push the conversation; narrower ones overlay it
+const splitAgent=()=>current==='agent'&&innerWidth>760&&innerWidth<=1100;
+const docked=()=>innerWidth>1100||splitAgent();
 function maxFor(name){
   if(name==='dock'&&!docked())return Math.max(LIMITS.dock[0],Math.min(LIMITS.dock[1],innerWidth-24));
-  const other=name==='sidebar'?(current&&docked()?Math.min(pref.dock,maxFor('dock')):0):(body.classList.contains('sidebar-collapsed')?0:width('sidebar'));
+  const other=name==='sidebar'?(current&&docked()?Math.min(pref.dock,maxFor('dock')):0):(splitAgent()||body.classList.contains('sidebar-collapsed')?0:width('sidebar'));
   return Math.max(LIMITS[name][0],Math.min(LIMITS[name][1],innerWidth-other-MIN_MAIN));
 }
 function apply(name){const [low]=LIMITS[name];root.style.setProperty(cssVar(name),Math.round(Math.max(low,Math.min(pref[name],maxFor(name))))+'px');}
@@ -65,12 +67,15 @@ const sidebarHandle=handle('sidebar','调整左侧栏宽度'),dockHandle=handle(
 function placeHandle(h,name){h.hidden=!name;}
 const syncSidebar=()=>{sidebarHandle.hidden=body.classList.contains('sidebar-collapsed');};
 new MutationObserver(()=>{const collapsed=body.classList.contains('sidebar-collapsed');if(collapsed!==body._collapsed){body._collapsed=collapsed;syncSidebar();clampWidths();if(body._layoutReady)save();}}).observe(body,{attributes:true,attributeFilter:['class']});
-addEventListener('resize',()=>{clearTimeout(clampWidths.t);clampWidths.t=setTimeout(clampWidths,120);});
+addEventListener('resize',()=>{
+  clearTimeout(clampWidths.t);
+  if(current==='agent')clampWidths();
+  else clampWidths.t=setTimeout(clampWidths,120);
+});
 
 // Restore the saved collapsed state without animating the sidebar in or out (two frames: after the first style pass).
 api('/api/ui-layout').then(data=>{const layout=data.layout||{};if(innerWidth>760&&layout.sidebar_collapsed&&!body.classList.contains('sidebar-collapsed')){body.classList.add('resizing');body.classList.add('sidebar-collapsed');requestAnimationFrame(()=>requestAnimationFrame(()=>body.classList.remove('resizing')));}}).catch(()=>{}).finally(()=>{body._collapsed=body.classList.contains('sidebar-collapsed');body._layoutReady=true;syncSidebar();});
-// The error notice floats over the conversation (absolute inside .messages-wrap) instead of pushing it down.
-const banner=$('errorBanner'),wrap=document.querySelector('.messages-wrap');if(banner&&wrap)wrap.prepend(banner);
+// Keep the alert in its own row above messages, including the timeline and its scroll controls.
 syncDock();
 // ---------------------------------------------------------------- overflow menus
 // Rarely used buttons move into small "⋯" menus. The original elements are moved (same id, same handlers),
@@ -90,24 +95,42 @@ function overflowMenu(host,{label,items,before=null,glyph='⋯',cls=''}){
   panel.id='actions-'+nodes[0].id;
   trigger.setAttribute('aria-controls',panel.id);
   const menu={trigger,panel,nodes,open(){closeMenus(menu);panel.hidden=false;panel.scrollTop=0;trigger.setAttribute('aria-expanded','true');place();},close(){panel.hidden=true;trigger.setAttribute('aria-expanded','false');}};
-  const place=()=>{const r=trigger.getBoundingClientRect(),w=panel.offsetWidth,h=panel.offsetHeight;let left=Math.min(r.right-w,innerWidth-w-8);left=Math.max(8,left);let top=r.bottom+4;if(top+h>innerHeight-8)top=Math.max(8,r.top-h-4);panel.style.left=left+'px';panel.style.top=top+'px';};
-  trigger.addEventListener('click',e=>{e.stopPropagation();panel.hidden?menu.open():menu.close();});
+  const place=()=>{
+    const r=trigger.getBoundingClientRect(),above=r.top-12,below=innerHeight-r.bottom-12;
+    panel.style.maxHeight=Math.max(0,above,below)+'px';
+    panel.style.left=Math.max(8,Math.min(r.right-panel.offsetWidth,innerWidth-panel.offsetWidth-8))+'px';
+    panel.style.top=(panel.offsetHeight>below&&above>below?r.top-panel.offsetHeight-4:r.bottom+4)+'px';
+  };
+  const enabled=()=>nodes.filter(n=>!n.hidden&&!n.disabled&&n.getClientRects().length);
+  trigger.addEventListener('click',e=>{
+    e.stopPropagation();
+    if(!panel.hidden)return menu.close();
+    menu.open();
+    if(!e.detail)enabled()[0]?.focus();
+  });
   // Close after the item's own handler ran; keep open for disabled items.
   // Capture phase: decide before the item's own handler runs (it may disable itself, e.g. 收起 after collapsing).
   panel.addEventListener('click',e=>{const item=e.target.closest('.mw-menu-item');if(item&&!item.disabled)setTimeout(()=>menu.close(),0);},true);
-  panel.addEventListener('keydown',e=>{const items=[...panel.querySelectorAll('.mw-menu-item:not([hidden]):not(:disabled)')];const i=items.indexOf(document.activeElement);
-    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();menu.close();trigger.focus();}
-    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const next=items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length];next?.focus();}});
+  panel.addEventListener('keydown',e=>{
+    if(e.key==='Escape'||e.key==='Tab'){
+      // Restore the trigger before the browser continues tabbing in the toolbar.
+      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();}
+      menu.close();trigger.focus();return;
+    }
+    const items=enabled(),i=items.indexOf(document.activeElement);
+    if(e.key==='Home'||e.key==='End'){e.preventDefault();items[e.key==='Home'?0:items.length-1]?.focus();}
+    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const next=items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length];next?.focus();}
+  });
   trigger.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&!panel.hidden){e.preventDefault();e.stopPropagation();menu.close();}
     if(e.key==='ArrowDown'||e.key==='ArrowUp'){
       e.preventDefault();menu.open();
-      const items=panel.querySelectorAll('.mw-menu-item:not([hidden]):not(:disabled)');
+      const items=enabled();
       items[e.key==='ArrowDown'?0:items.length-1]?.focus();
     }
   });
   // The trigger disappears when nothing inside is currently available.
-  const sync=()=>{trigger.hidden=nodes.every(n=>n.hidden);if(trigger.hidden)menu.close();};new MutationObserver(sync).observe(panel,{attributes:true,subtree:true,attributeFilter:['hidden']});sync();
+  const sync=()=>{trigger.hidden=nodes.every(n=>n.hidden);if(trigger.hidden)menu.close();else if(!panel.hidden)place();};new MutationObserver(sync).observe(panel,{attributes:true,subtree:true,attributeFilter:['hidden']});sync();
   menus.push(menu);return menu;
 }
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('.mw-menu,.mw-menu-trigger'))closeMenus();},true);
@@ -120,11 +143,11 @@ function buildMenus(){
   if(bar&&tools)tools.before(bar);
   overflowMenu(tools,{label:'更多对话操作',items:[
     'continueChat','linkOldChat','openChatWindow',
-    'openProject','openQuota','cliSettingsButton'
+    'openProject','openQuota'
   ]});
   const actions=document.querySelector('.project-tree-toolbar .section-actions');
   overflowMenu(actions,{label:'更多项目操作',items:['openOrganization','organizeProjects','collapseProjects','toggleArchived','openCliSessions'],before:document.getElementById('newProject')});
-  overflowMenu(document.querySelector('.sidebar-footer .local-status'),{label:'更多工作台操作',items:['openPlugins','refreshApp','shutdownApp']});
+  overflowMenu(document.querySelector('.sidebar-footer .local-status'),{label:'更多工作台操作',items:['refreshApp','shutdownApp']});
   // Composer "+": add a file (most common) or reference a local path, in one place.
   const left=document.querySelector('.composer-left');
   overflowMenu(left,{label:'添加附件或打开命令',items:['addFile','addPath','cliCommandsButton'],before:document.getElementById('effortWrap'),glyph:'+',cls:'composer-add'});

@@ -98,6 +98,29 @@ class MemoryAPITests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/memory/run', {}, headers={'Origin': 'https://outside.invalid'})[0], 403)
         self.assertIsNone(self.app.auto_memory.thread); self.assertEqual(self.calls, [])
 
+    def test_shared_confirmation_requires_current_revision_over_http(self):
+        for invalid in (1,'true',None):
+            self.assertEqual(self.request('POST','/api/memory/settings',{'confirm_shared_notes':invalid})[0],400)
+        status, data=self.request('POST','/api/memory/settings',{'confirm_shared_notes':True})
+        self.assertEqual(status,200,data)
+        self.assertTrue(data['settings']['confirm_shared_notes'])
+        memory=self.app.long_memory
+        held=memory.save_note(self.project,'fixture','exact-model','project','待确认','合成项目。','测试',
+                              actor='model',chat_id=self.chat,message_id=self.user['id'])
+        self.assertTrue(memory.settle_note(held['id'],'model')['requires_confirmation'])
+        self.app.auto_memory._settle_tick()
+        state=self.request('GET','/api/memory/status')[1]
+        self.assertEqual((state['pending_notes'],state['awaiting_confirmation']),(1,1))
+        visible=self.request('GET','/api/long-memory?'+urlencode(self.binding(status='candidate')))[1]
+        self.assertTrue(visible['items'][0]['requires_confirmation'])
+        target=self.binding(id=held['id'],action='accept',expected_revision=held['revision'])
+        self.assertEqual(self.request('POST','/api/long-memory/transition',{**target,'expected_revision':555})[0],400)
+        status, data=self.request('POST','/api/long-memory/transition',target)
+        self.assertEqual(status,200,data)
+        self.assertTrue(data['item']['effective_active'])
+        self.assertEqual(self.request('GET','/api/memory/status')[1]['awaiting_confirmation'],0)
+        self.assertEqual(self.calls,[])
+
     def test_manual_run_is_asynchronous_when_auto_off_and_persists_scoped_note(self):
         self.release.clear()
         started = time.monotonic()

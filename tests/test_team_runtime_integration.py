@@ -60,6 +60,17 @@ def fake_worker():
     context = request['team_context']
     if context.get('task_id'):
         identity = context['task_id']
+        if identity == 'story-advice':
+            call('message', {'kind':'proposal', 'text':'Use a single anecdote, not a list.'})
+            emit('result', text='Proposed story opening.', steps=1)
+            return
+        if identity == 'story-rewrite':
+            assert len(request['messages']) >= 3 and 'Proposed story opening.' in str(request['messages'][:-1])
+            assert 'Preserve the punchline' in text
+            (workspace / 'scene.txt').write_text('An anecdote.', encoding='utf-8')
+            command('scene-check', "from pathlib import Path; assert Path('scene.txt').read_text() == 'An anecdote.'")
+            emit('result', text='Scene revised.', steps=2)
+            return
         if identity.startswith('hold-'):
             (workspace / (identity + '.started')).write_text('started', encoding='utf-8')
             emit('status', text='holding synthetic member')
@@ -84,6 +95,39 @@ def fake_worker():
         call('publish', {'summary': identity + ' checked', 'artifacts': [{'path': identity + '.json'}],
                          'evidence': [evidence]})
         emit('result', text=identity + ' returned', steps=3, usage={'output_tokens': 10})
+        return
+    if text == 'TEAM_CREATIVE':
+        def wait_for_return(team, name):
+            for _ in range(25):
+                target = next(t for t in team['tasks'] if t['id'] == name)
+                if target['status'] == 'returned':
+                    assert target['publication']['collected_by_host'], target
+                    return team, target['publication']['version']
+                assert target['status'] in ('running', 'starting'), target
+                team = call('wait', {'after_event': team['last_event'], 'timeout_seconds': 2})
+            raise AssertionError('No member result')
+
+        first = call('assign', {'tasks': [{'id':'story-advice', 'goal':'Find a better opening', 'consult':True,
+                                           'route_id':'team_b::fixture-model'}]})
+        team, version = wait_for_return(first['team'], 'story-advice')
+        item = team['briefing']['proposals'][0]
+        team = call('decide', {'proposal_id':item['id'], 'status':'accepted', 'reason':'Preserve the punchline',
+                               'expected_revision':team['revision']})
+        call('review', {'task_id':'story-advice', 'version':version, 'verdict':'accepted',
+                        'note':'This suits the audience.', 'expected_revision':team['revision']})
+        second = call('assign', {'tasks':[{'id':'story-rewrite', 'goal':'Rewrite the opening',
+            'continue_from':'story-advice', 'required_artifacts':['scene.txt'], 'write_scope':['scene.txt'],
+            'criteria':[{'id':'scene','description':'Check written scene'}]}]})
+        assert second['started'][0]['handle']['chat_id'] == first['started'][0]['handle']['chat_id']
+        team, version = wait_for_return(second['team'], 'story-rewrite')
+        assert team['briefing']['deliveries'][0]['evidence'][0]['name'] == 'run_command'
+        call('review', {'task_id':'story-rewrite', 'version':version, 'verdict':'accepted', 'note':'Scene checked',
+            'expected_revision':team['revision'], 'criteria':[{'id':'scene','status':'passed','evidence_indices':[0]}]})
+        (workspace / 'film.txt').write_text('An anecdote. End.', encoding='utf-8')
+        pub = call('publish', {'summary':'Final story', 'artifacts':[{'path':'film.txt'}]})
+        assert pub['published']
+        call('complete', {'expected_revision':pub['revision'], 'integration_note':'The assembled opening matches the chosen scene.'})
+        emit('result', text='STORY_COMPLETE', steps=6)
         return
     if text == 'TEAM_IDLE':
         emit('status', text='synthetic coordinator ready')
@@ -175,6 +219,14 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {'MW_TEAM_RUNTIME_FIXTURE': '1', 'PYTHONIOENCODING': 'utf-8'})
         self.env.start()
         self.app = server.Workbench(self.data, worker=Path(__file__))
+        # Status can settle before a worker writes its observation. Wait for
+        # this fixture's own execution threads before releasing the database.
+        execute = self.app.execute
+        self._fixture_threads = threads = set()
+        def tracked_execute(*args, **kwargs):
+            threads.add(threading.current_thread())
+            return execute(*args, **kwargs)
+        self.app.execute = tracked_execute
         self.project = self.app.store.add_project('Synthetic team', self.workspace)
         self.chat = self.app.store.create_chat(self.project['id'], 'team_a', 'fixture-model')
         settings = self.app.team_routes.settings(self.project['id'])
@@ -188,6 +240,8 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self):
+        with self.app.lock:
+            self.app._team_shutting_down = True
         for run in list(self.app.runs.values()):
             if run['status'] == 'running':
                 self.app.cancel(run['id'])
@@ -202,6 +256,9 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=3)
+        for thread in list(self._fixture_threads):
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive(), 'synthetic worker still settling')
         self.env.stop()
         with self.app.lock:
             pass
@@ -232,7 +289,7 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
     def test_cross_route_workers_communicate_publish_review_and_complete(self):
         run = self.send('TEAM_FULL')
         self.wait(lambda: run['status'] != 'running')
-        self.assertEqual(run['status'], 'complete', run.get('final_content', run['events']))
+        self.assertEqual(run['status'], 'complete', (run.get('final_content'),run['events'][-4:]))
         self.assertIn('TEAM_VERIFIED_COMPLETE', run.get('final_content', run['text']))
         code, response = self.request('GET', '/api/team?chat_id=' + self.chat['id'])
         self.assertEqual(code, 200, response)
@@ -247,8 +304,27 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(team['review']['verdict'], 'accepted')
         self.assertFalse(team.get('user_confirmed', False))
         self.assertEqual(self.app._executing_count(), 0)
-        self.assertEqual(self.app.slots.exec_limit, server.EXEC_SLOTS)
+        self.assertIsNone(self.app.slots.exec_limit)
         self.assertEqual(self.request('GET', '/api/chat?id=' + self.chat['id'])[1]['chat']['team']['id'], team['id'])
+
+    def test_story_consult_decide_resume_collect_and_check_final(self):
+        run = self.send('TEAM_CREATIVE')
+        self.wait(lambda: run['status'] != 'running', timeout=65)
+        self.assertEqual(run['status'], 'complete', str(run.get('final_content', ''))[:500])
+        self.assertIn('STORY_COMPLETE', run.get('final_content', run['text']))
+        code, result = self.request('GET', '/api/team?chat_id=' + self.chat['id'])
+        self.assertEqual(code, 200)
+        team = result['team']
+        self.assertEqual(team['status'], 'completed')
+        self.assertTrue(team['integration']['reviewed'])
+        self.assertEqual(team['proposals'][0]['status'], 'accepted')
+        self.assertEqual({x['kind'] for x in team['integration']['changes']}, {'omitted','added'})
+        self.assertEqual(len(team['tasks']), 2)
+        self.assertEqual(team['tasks'][1]['attempts'][0]['continuity']['status'], 'reused')
+        for task in team['tasks']:
+            self.assertTrue(task['publication']['collected_by_host'])
+            self.assertEqual(task['status'], 'accepted')
+            self.assertEqual(task['publication']['version'], 1)
 
     def test_pause_resume_cancel_and_ordinary_capacity(self):
         coordinator = self.send('TEAM_IDLE')
@@ -267,9 +343,15 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
         self.wait(lambda: len(list(self.workspace.glob('hold-*.started'))) == 4)
         self.assertEqual(self.app._executing_count(), 0, 'team workers bypass fixed ordinary slots')
         ordinary = []
-        for i in range(server.EXEC_SLOTS):
+        for i in range(7):
             chat = self.app.store.create_chat(self.project['id'], 'team_a', 'fixture-model')
             ordinary.append(self.send('ORDINARY_HOLD', mode='chat', chat=chat))
+        self.assertEqual(self.app._executing_count(), 7)
+        previous = {'parallel_limit': None, 'exclude_auto_sources': []}
+        prefs = {'previous': previous, 'parallel_limit': 4, 'exclude_auto_sources': []}
+        self.assertEqual(self.request('POST', '/api/run-preferences', prefs)[0], 200)
+        self.assertEqual(self.app.slots.exec_limit, 4)
+        self.assertEqual(self.app._executing_count(), 7)
         extra = self.app.store.create_chat(self.project['id'], 'team_a', 'fixture-model')
         code, result = self.request('POST', '/api/send', {'chat_id': extra['id'], 'provider': 'team_a',
             'model': 'fixture-model', 'mode': 'chat', 'text': 'extra'})

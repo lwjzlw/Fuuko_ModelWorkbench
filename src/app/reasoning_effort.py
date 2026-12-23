@@ -29,6 +29,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LEVELS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 LABELS = {'': '默认', 'none': '关闭', 'minimal': '最低', 'low': '低', 'medium': '中',
@@ -248,6 +249,15 @@ def supports_reasoning(model):
     return isinstance(model, str) and bool(model) and not _NO_REASONING.search(model)
 
 
+def official_api_levels(item, model):
+    # The same model in a Codex subscription can advertise an additional Ultra level.
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    if (model == 'gpt-6.3-astra' and executor(item) in ('responses', 'chat_completions', 'codex', 'kimi', 'dsh')
+            and urlsplit(item.get('base_url') or '').hostname == 'api.openai.com'):
+        return ['low', 'medium', 'high', 'xhigh', 'max']
+    return None
+
+
 def native_declared_levels(item, model, models):
     ex = executor(item)
     cli_login = (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')
@@ -280,7 +290,8 @@ def capability(item, model, *, catalog=None, default='', models=None):
     if ex not in CANDIDATES:
         return {**base, 'mode': 'none', 'options': [], 'current': '', 'note': '此来源不支持调整推理强度。'}
     probed = entry(catalog or {}, provider, model)
-    declared = native_declared_levels(item, model, models)
+    official = official_api_levels(item, model)
+    declared = official or native_declared_levels(item, model, models)
     if declared is not None:
         if ex == 'qoder' and default not in declared:
             row = next((r for r in models or [] if isinstance(r, dict) and r.get('id') == model), {})
@@ -291,9 +302,9 @@ def capability(item, model, *, catalog=None, default='', models=None):
         for level in declared:
             result = (probed.get(level) or {}).get('ok')
             if result is not False:
-                options.append({'value': level, 'label': label(level), 'status': 'verified' if result is True else 'declared'})
+                options.append({'value': level, 'label': label(level), 'status': 'verified' if result is True else ('unverified' if official else 'declared')})
         return {**base, 'mode': 'level' if options else 'none', 'current': '', 'options': options,
-                'note': '档位来自所选模型的本机 CLI 目录。标有「CLI 声明」的档位尚无该来源的成功实测或使用记录。'}
+                'note': '可选档位来自 OpenAI API 官方文档。' if official else '档位来自所选模型的本机 CLI 目录。标有「CLI 声明」的档位尚无该来源的成功实测或使用记录。'}
     accepted = [level for level in CANDIDATES[ex] if (probed.get(level) or {}).get('ok') is True]
     rejected = {level for level, row in probed.items() if isinstance(row, dict) and row.get('ok') is False}
     if not accepted and not supports_reasoning(model):
@@ -338,7 +349,7 @@ def probe_levels(item, model, models=None):
     ex = executor(item)
     if ex == 'agy' or ex not in CANDIDATES:
         return []
-    declared = native_declared_levels(item, model, models)
+    declared = official_api_levels(item, model) or native_declared_levels(item, model, models)
     return declared if declared is not None else list(CANDIDATES[ex])
 
 

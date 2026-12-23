@@ -11,12 +11,12 @@ by 风子 (Fuuko)
 - **长期记忆**　记住你的偏好和项目经验，在新对话里按需调取。
 - **对话接续**　保留原对话，换个模型也能接着之前的要求做下去。
 - **跨模型协作**　让不同模型分头执行、互相复核，省去来回复制和转述。
-- **项目组**　你说目标，AI 负责人拆分任务、安排分工、跟进变更并验收成果。
+- **项目托管**　负责人拆分任务、分配成员，工作台记录进度、用量和交付结果。
 
 ## 怎么用
 
-1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.6.63/ModelWorkbench-0.6.63.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
-2. 新建项目，选一个文件夹，再选模型或「项目组」。
+1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.6.79/ModelWorkbench-0.6.79.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
+2. 新建项目，选一个文件夹和模型。点模型旁的「直接对话」，可切换到「总监建议」或「项目托管」。
 3. 说出你想要的结果，过程中可以随时补充要求。
 
 **首次配置**　请先准备 Python（推荐 3.14 x64）和可用的模型。也可以让本机 AI 助手打开解压目录，把下面这句话发给它。

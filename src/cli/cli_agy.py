@@ -48,6 +48,7 @@ _SECRET = re.compile(r'(?i)(bearer\s+)\S+|\b(sk|key|token|ya29)[-_.][A-Za-z0-9_\
 
 # Tests inject a fake executable here (argv prefix list, e.g. [python, fake.py]).
 AGY_COMMAND = None
+_MODELS_FETCH_LOCK = threading.Lock()
 _MODELS_LOCK = threading.Lock()
 _MODELS_CACHE = {'at': 0.0, 'ttl': 0, 'models': None}
 
@@ -107,28 +108,35 @@ def parse_models(text):
     return rows
 
 
+def _models_fresh():
+    cached = _MODELS_CACHE
+    return cached['models'] is not None and time.monotonic() - cached['at'] < cached['ttl']
+
+
 def list_models(refresh=False, timeout=MODELS_TIMEOUT):
     """Exact model ids from ``agy models``; cached briefly, failures cached shorter."""
-    command = find_agy()
-    with _MODELS_LOCK:
-        cached = _MODELS_CACHE
-        if not refresh and cached['models'] is not None and time.monotonic() - cached['at'] < cached['ttl']:
-            return [dict(row) for row in cached['models']]
+    # Serialize discovery without blocking ordinary source listings on a slow CLI.
+    with _MODELS_FETCH_LOCK:
+        with _MODELS_LOCK:
+            if not refresh and _models_fresh():
+                return [dict(row) for row in _MODELS_CACHE['models']]
         try:
+            command = find_agy()
             if command is None:
                 raise FileNotFoundError()
             done = subprocess.run(command + ['models'], timeout=timeout, **_popen_kwargs())
             rows = parse_models(done.stdout.decode('utf-8', 'replace')) if done.returncode == 0 else []
         except (OSError, subprocess.SubprocessError):
             rows = []
-        if not rows:
-            rows = cached['models'] or []
-            cached.update(at=time.monotonic(), ttl=MODELS_FAILURE_TTL, models=rows)
-            if refresh:
-                raise ValueError('agy models 未返回有效目录，请检查本机 CLI 登录。')
-        else:
-            cached.update(at=time.monotonic(), ttl=MODELS_TTL, models=rows)
-        return [dict(row) for row in rows]
+        with _MODELS_LOCK:
+            if not rows:
+                rows = _MODELS_CACHE['models'] or []
+                _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_FAILURE_TTL, models=rows)
+                if refresh:
+                    raise ValueError('agy models 未返回有效目录，请检查本机 CLI 登录。')
+            else:
+                _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_TTL, models=rows)
+            return [dict(row) for row in rows]
 
 
 def cached_models():
@@ -139,12 +147,13 @@ def cached_models():
 
 
 def models_cached():
+    """Expired rows remain available for display but should trigger picker discovery."""
     with _MODELS_LOCK:
-        return bool(_MODELS_CACHE['models'])
+        return bool(_MODELS_CACHE['models']) and _models_fresh()
 
 
 def clear_models_cache():
-    with _MODELS_LOCK:
+    with _MODELS_FETCH_LOCK, _MODELS_LOCK:
         _MODELS_CACHE.update(at=0.0, ttl=0, models=None)
 
 
@@ -397,7 +406,7 @@ def info(what, timeout=30):
     if what == 'models' and done.returncode == 0:
         rows = parse_models(out)
         if rows:
-            with _MODELS_LOCK:
+            with _MODELS_FETCH_LOCK, _MODELS_LOCK:
                 _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_TTL, models=rows)
     return {'ok': done.returncode == 0, 'text': text or '（无输出）'}
 

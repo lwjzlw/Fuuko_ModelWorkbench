@@ -32,6 +32,8 @@ class ProcessRecorder:
         self.seq += 1
         segment = {'seq': self.seq, 'step': step if type(step) is int and step >= 1 else self.seq,
                    'final': False, 'saved': False}
+        if origin:
+            segment.update(origin)
         if kind == 'thought':
             segment['kind'] = 'thought'
             if type(elapsed_ms) is int and elapsed_ms >= 0:
@@ -41,7 +43,7 @@ class ProcessRecorder:
                 if self.store is None:
                     self.store = Store(self.data_dir)
                 self.store.save_process_segment(self.message_id, self.seq, segment['step'], text,
-                                                kind=kind, elapsed_ms=segment.get('elapsed_ms'))
+                                                kind=kind, elapsed_ms=segment.get('elapsed_ms'), origin=origin or None)
                 segment['saved'] = True
         except Exception:
             pass  # A history failure must not replay a CLI task or hide its output.
@@ -76,7 +78,7 @@ class ProcessRecorder:
                 started = identity and identity in self.started_tools
                 if identity:
                     self.started_tools.add(identity)
-                if not started and not values.get('parent_call_id') and not values.get('agent_id') and self.pending.strip():
+                if not started and not any(values.get(k) for k in ('parent_call_id', 'agent_id', 'agent_label')) and self.pending.strip():
                     self._save(self.pending)
                     self.pending = ''
             elif kind == 'error':

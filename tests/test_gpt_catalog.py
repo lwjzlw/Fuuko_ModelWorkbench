@@ -31,6 +31,55 @@ class GptCatalogTests(unittest.TestCase):
             self.assertIn('non_chat', caps, name)
             self.assertNotIn('tools', caps, name)
 
+    def test_gpt63_subscription_and_official_model_have_separate_effort_levels(self):
+        import reasoning_effort as effort
+        import quota
+        name = 'gpt-6.3-astra'
+        fixed = ['low', 'medium', 'high', 'xhigh', 'max']
+        raw = [providers.model_metadata({'id': name, 'supported_reasoning_efforts': [*fixed, 'ultra']})]
+        cli = {'id': 'codex_cli', 'protocol': 'cli_codex', 'auth': {'mode': 'cli'}}
+        api = {'id': 'owner', 'protocol': 'responses', 'base_url': 'https://api.openai.com/v1'}
+        for src in (cli, api):
+            rows = providers.picker_catalog(src, [self.meta('gpt-6.2-sol'), *raw])
+            self.assertEqual(rows[0]['id'], name)
+            self.assertIn('image_input', rows[0]['capabilities'])
+        self.assertEqual(providers.context_window_for(api, name), 922000)
+        self.assertEqual(quota.price_for(name), (8.0, 0.4, 40.0))
+        self.assertEqual(quota.price_for('gpt-6.2-sol'), (2.0, 0.1, 10.0))
+        self.assertEqual(quota.price_for('gpt-6.2-astra'), (8.0, 0.4, 40.0))
+        for src, expected in ((cli, fixed + ['ultra']), (api, fixed),
+                              (dict(api, protocol='cli_codex', api_source_id='owner'), fixed)):
+            cap = effort.capability(src, name, models=raw)
+            self.assertEqual([o['value'] for o in cap['options']], expected)
+            self.assertEqual(effort.probe_levels(src, name, raw), expected)
+        relay = dict(api, base_url='https://api.openai.com.example.invalid/v1')
+        self.assertIn('ultra', effort.probe_levels(relay, name))
+        self.assertEqual(providers.picker_catalog(cli, []), [])
+        self.assertEqual(providers.picker_catalog(api, [self.meta('gpt-6.3-astra-healthcare')]), [])
+
+    def test_subscription_directory_ids_require_real_rows(self):
+        for mid in ['gpt-6-luna', 'gpt-5.6-luna', 'gemini-pro-orchestrator-argon']:
+            source = {'protocol': 'cli_agy' if mid.startswith('gemini') else 'cli_codex'}
+            self.assertEqual([m['id'] for m in providers.picker_catalog(source, [self.meta(mid)])], [mid])
+        import cli_codex
+        from unittest.mock import patch
+        rows = [{'id': 'gpt-6.3-astra'}]
+        with patch.object(cli_codex, '_MODELS_CACHE', {'at': 10, 'models': rows, 'ttl': 1800}):
+            with patch.object(cli_codex.time, 'monotonic', return_value=20):
+                self.assertTrue(cli_codex.models_cached())
+            with patch.object(cli_codex.time, 'monotonic', return_value=1810):
+                self.assertFalse(cli_codex.models_cached())
+                self.assertEqual(cli_codex.cached_models(), rows)
+        with patch.object(cli_codex, '_MODELS_CACHE', {'at': 10, 'models': [], 'ttl': 60}), \
+                patch.object(cli_codex.time, 'monotonic', return_value=20), \
+                patch.object(cli_codex, 'find_codex', return_value=None) as find:
+            self.assertFalse(cli_codex.models_cached())
+            self.assertEqual(cli_codex.list_models(), [])
+            find.assert_not_called()
+            with self.assertRaises(ValueError):
+                cli_codex.list_models(refresh=True)
+            find.assert_called_once()
+
     def test_unrelated_names_unchanged(self):
         self.assertEqual(self.meta('omni-moderation-latest')['family'], 'unknown')
         self.assertEqual(self.meta('claude-opus-5-5')['family'], 'claude')

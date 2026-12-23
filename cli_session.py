@@ -161,7 +161,7 @@ def instructions():
     script = str(Path(__file__).resolve())
     return (f'\n本轮已有受宿主绑定的会话元数据入口：`python "{script}" organize` 查询标题来源、title_revision 与正式工作项。'
             '有实质任务先查询；把参数写到项目 work 下的 UTF-8 JSON 文件，再用同一命令加 `--input <文件>` 修改。'
-            '精炼标题传 title 和刚查到的 title_revision；所有来源的标题都可修改，版本冲突先重查。'
+            '精炼标题传 title 和刚查到的 title_revision；title_editable 为 false 时保留用户固定的标题，版本冲突先重查。'
             '正式归属已初建，不重复创建；更新参数为 formal_action=update、item_id（查询结果 formal_item.id）、'
             'revision（查询结果 formal_item.revision）及 fields；title_revision 只用于标题，不是工作项版本。'
             'organize 查 work_node 的已有步骤、进度与待办。按新要求接续，沿用同一节点。新主题参考 work_paths 并指定 work_path（如“工作台/界面/工作地图”）。'

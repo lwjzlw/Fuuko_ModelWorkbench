@@ -150,8 +150,9 @@ class HandoffManager:
                 raise ValueError('自动接续父任务绑定无效。')
             if any(row.get('chat_id') == chat_id and row is not owner_run for row in running) or self.busy(chat_id):
                 raise ValueError('当前聊天仍有任务运行，请完成或取消后再整理。')
-            if len(running) + self.active_count() >= (4 if automatic else 3):
-                raise ValueError('同时运行任务已达到上限。')
+            # Automatic handoffs reuse their parent's slot. Manual ones join ordinary sends.
+            if not automatic and not self.app.slots.can_send():
+                raise ValueError('普通任务执行名额已满或已有任务排队，请稍后再整理。')
             auto = getattr(self.app, 'auto_memory', None)
             if auto is not None and auto.active.is_set():
                 raise ValueError('长期记忆正在整理，请稍后再生成接续包。')

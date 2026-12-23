@@ -34,6 +34,8 @@ def launch_spec(stack, item, model, data, workspace, identity, effort=''):
         raise ValueError('原生终端需要可直接启动的 CLI 程序。')
     options = reasoning_effort.cli_options(adapter.load_options(data), effort, kind)
     native = (item.get('auth') or {}).get('mode') == 'cli' and not item.get('base_url')
+    if kind == 'qoder' and not native:
+        raise ValueError('Qoder 终端仅支持本机登录。')
     gateway = None
     if kind != 'agy' and not native:
         if not item.get('base_url'):
@@ -51,6 +53,9 @@ def launch_spec(stack, item, model, data, workspace, identity, effort=''):
         env = os.environ.copy()
         command += ['--model', model, '--mode', adapter.agy_mode('full', options)]
         command += adapter.option_flags({**options, 'print_timeout': 0}, 'full', model)
+    elif kind == 'qoder':
+        env = adapter.child_env()
+        command = command + adapter.terminal_flags(item, model, options, effort)
     elif kind == 'codex':
         env = adapter.child_env(data, item, gateway)
         command = adapter.build_command(command, item, options, 'full', gateway, interactive=True, model=model) + ['-m', model]
@@ -98,6 +103,8 @@ def launch_spec(stack, item, model, data, workspace, identity, effort=''):
         env.update(DSH_HOME=str(home), DSH_PERMISSION_MODE=options['sandbox'], DSH_TELEMETRY_DISABLED='1',
                    MW_DSH_API_KEY=gateway.token)
         command += ['--profile', 'web', '--patch', str(patch), '--no-open', '--host', '127.0.0.1', '--port', '0']
+    else:
+        raise ValueError('此 CLI 尚未接入原生终端。')
     env.pop('NO_COLOR', None)
     import mw_toolbox
     import cli_session
@@ -274,6 +281,8 @@ class Terminals:
         note = '终端运行中 · 使用 CLI 自己的交互和历史'
         if cli_registry.kind(item) == 'kimi':
             note += ' · 思考强度由 Kimi 终端控制，可在模型设置中查看'
+        if cli_registry.kind(item) == 'qoder':
+            note += ' · 审批由 Qoder 终端处理，聊天中的自动允许不会跳过终端审批'
         return {'id': identity, 'note': note}
 
     def action(self, body):

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+from pathlib import Path
 import re
 import sys
 import time
 import unicodedata
 
 import mw as core
+import ui_theme
 
 EXIT = object()
 HELP = [
@@ -30,6 +32,7 @@ HELP = [
     ('/title 新标题', '修改当前对话标题'),
     ('/cli 命令', '在 CLI 来源的对话里执行它自己的 / 命令（如 /cli /compact）'),
     ('/status', '后台、项目和当前对话'),
+    ('/theme [编号|名称|default]', '列出或切换终端主题，/theme import 路径 导入到 MW 主题库'),
     ('/clear', '清屏'),
     ('/exit', '退出（也可以 Ctrl+D 或连按两次 Ctrl+C）'),
 ]
@@ -40,27 +43,34 @@ class Style:
 
     def __init__(self, stream):
         self.enabled = _enable_vt(stream) and not os.environ.get('NO_COLOR')
+        self.profile = {}
 
-    def _wrap(self, code, text):
-        return f'\x1b[{code}m{text}\x1b[0m' if self.enabled else text
+    def _wrap(self, code, text, role):
+        if not self.enabled:
+            return text
+        color = self.profile.get('colors', {}).get(role)
+        if color:
+            rgb = ';'.join(map(str, bytes.fromhex(color[1:])))
+            code = ('1;' if code == '1' else '') + '38;2;' + rgb
+        return f'\x1b[{code}m{text}\x1b[0m'
 
     def dim(self, text):
-        return self._wrap('2', text)
+        return self._wrap('2', text, 'muted')
 
     def bold(self, text):
-        return self._wrap('1', text)
+        return self._wrap('1', text, 'foreground')
 
     def accent(self, text):
-        return self._wrap('36', text)
+        return self._wrap('36', text, 'accent')
 
     def good(self, text):
-        return self._wrap('32', text)
+        return self._wrap('32', text, 'success')
 
     def bad(self, text):
-        return self._wrap('31', text)
+        return self._wrap('31', text, 'error')
 
     def warn(self, text):
-        return self._wrap('33', text)
+        return self._wrap('33', text, 'warning')
 
 
 def _enable_vt(stream):
@@ -216,6 +226,7 @@ class Session:
     def __init__(self, client, out, args):
         self.client, self.out = client, out
         self.style = Style(sys.stdout)
+        self.style.profile = ui_theme.terminal(client.data_dir)
         self.listed = []
         self.chat = None
         self.title = None
@@ -370,7 +381,7 @@ class Session:
             '/new': self.c_new, '/chats': self.c_chats, '/resume': self.c_resume, '/show': self.c_show,
             '/project': self.c_project, '/projects': lambda _: self.c_project(''), '/model': self.c_model,
             '/models': self.c_models, '/mode': self.c_mode, '/effort': self.c_effort, '/title': self.c_title,
-            '/cli': self.c_cli, '/status': self.c_status, '/clear': self.c_clear,
+            '/cli': self.c_cli, '/status': self.c_status, '/clear': self.c_clear, '/theme': self.c_theme,
         }.get(name)
         if handler is not None:
             return handler(rest)
@@ -547,6 +558,45 @@ class Session:
         self.say(f'项目：{self.project["name"]}  {self.project.get("path") or ""}')
         self.say(f'模型：{self._source_name()} · {self.model}   模式：{self.mode}')
         self.say('对话：' + (f'{self.chat.get("title") or ""}（{self.chat["id"]}）' if self.chat else '新对话'))
+
+    def c_theme(self, arg):
+        import theme_import
+        root = self.client.data_dir
+        try:
+            if arg == 'default':
+                key = ''
+            elif arg == 'import' or arg.startswith('import '):
+                rest = arg[6:].strip()
+                choice = re.match(r'^(\d{1,2})\s+(.+)$', rest)
+                path = Path((choice[2] if choice else rest).strip('"').strip("'")).expanduser()
+                if not path.is_file() or path.stat().st_size > theme_import.MAX_DOCUMENT:
+                    raise ValueError('请用 /theme import 文件路径 指定不超过 3 MiB 的本地文件。')
+                items = theme_import.preview(path.read_text(encoding='utf-8-sig'), path.name)
+                if len(items) > 1 and not choice:
+                    for i, p in enumerate(items, 1):
+                        self.say(f'{i:>3}. {p["name"]} · {p["source"]}')
+                    self.note('请选择其中一套，输入 /theme import 编号 文件路径')
+                    return
+                index = int(choice[1]) if choice else 1
+                if not 1 <= index <= len(items):
+                    raise ValueError('文件中的主题编号无效。')
+                key = ui_theme.remember(root, items[index-1])['id']
+            else:
+                items = ui_theme.catalog(root)
+                if not arg:
+                    for i, p in enumerate(items, 1):
+                        mark = '*' if self.style.profile.get('id') == p['id'] else ' '
+                        self.say(f'{mark}{i:>3}. {p["name"]} · {p["source"]}')
+                    self.note('用 /theme 编号 切换，/theme import 路径 导入，/theme default 恢复终端默认色。')
+                    return
+                matches = [p for i, p in enumerate(items, 1) if arg == str(i) or arg == p['name']]
+                if len(matches) != 1:
+                    raise ValueError('未找到唯一的主题，请输入 /theme 查看编号。')
+                key = matches[0]['id']
+            self.style.profile = ui_theme.terminal(root, key)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise core.CliError(f'终端主题未变。{exc}') from None
+        self.say(self.style.accent('终端配色 · ') + self.style.profile.get('name', '默认'))
 
     def c_clear(self, _):
         if self.style.enabled:

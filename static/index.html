@@ -18,28 +18,40 @@
   <link rel="stylesheet" href="/shell.css">
   <link rel="stylesheet" href="/project_team.css">
   <link rel="stylesheet" href="/settings.css">
+  <link rel="stylesheet" href="/themes.css">
   <link rel="stylesheet" href="/layout.css">
   <script src="/vendor/katex/katex.min.js" defer></script><script src="/attachments.js" defer></script><script src="/cli-receipts.js" defer></script><script src="/app.js" defer></script><script src="/organization.js" defer></script><script src="/work_map.js" defer></script><script src="/shell.js" defer></script><script src="/handoff.js" defer></script><script src="/memory_lifecycle.js" defer></script><script src="/project_team.js" defer></script>
+  <script src="/codex_desktop.js" defer></script>
+  <script src="/themes.js" defer></script>
+  <script src="/pet_renderer.js" defer></script>
+  <script src="/pet_expressions.js" defer></script>
+  <script src="/theme_pets.js" defer></script>
 </head>
 <body>
   <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
   <aside class="sidebar" id="sidebar" aria-label="项目与历史对话">
     <div class="brand" title="Model Workbench · by Fuuko"><span class="brand-mark brand-letter" id="brandMark" aria-hidden="true">m</span><div><strong>Workbench</strong><span>模型工作台 · by Fuuko</span></div><button class="icon-button mobile-only" id="closeSidebar" aria-label="收起侧栏" data-icon="close"></button></div>
     <button id="newChat" class="new-chat"><span data-icon="plus"></span>新对话<span class="shortcut">Ctrl N</span></button>
-    <button id="openCliSessions" class="subtle-button cli-sessions-trigger" type="button" title="打开 CLI 旧会话" hidden><span data-icon="terminal"></span>打开 CLI 旧会话</button>
+    <button id="openCodexDesktop" class="subtle-button cli-sessions-trigger" type="button" title="查看并继续 Codex 桌面会话" aria-haspopup="dialog" hidden><span data-icon="terminal"></span>Codex 桌面会话</button>
+    <button id="openCliSessions" class="subtle-button cli-sessions-trigger" type="button" title="导入 agy 的外部终端会话" hidden><span data-icon="terminal"></span>导入 agy 会话</button>
     
     <label class="history-search"><span data-icon="search"></span><input id="historySearch" type="search" placeholder="搜索项目和对话" autocomplete="off" aria-label="搜索项目和对话"></label>
     <div class="section-label project-section-label project-tree-toolbar" aria-label="项目列表操作"><div class="sidebar-views" role="tablist" aria-label="列表视图"><button type="button" id="sidebarViewProjects" role="tab" aria-selected="true">项目</button><button type="button" id="sidebarViewRecent" role="tab" aria-selected="false">最近</button></div><div class="section-actions"><button id="collapseProjects" class="icon-button small" type="button" title="收起所有展开的项目和辅助工作" aria-label="全部收起" data-icon="collapse"></button><button id="toggleArchived" class="icon-button small" type="button" title="显示已归档对话" aria-label="已归档" aria-pressed="false" data-icon="archive"></button><button id="organizeProjects" class="icon-button small" type="button" title="项目管理：调整辅助工作归属、查看和恢复归档项目" aria-label="管理" data-icon="settings"></button><button id="newProject" class="icon-button small" title="新建项目" aria-label="新建项目" data-icon="plus"></button></div></div>
     <select id="projectSelect" hidden aria-label="选择项目"></select><p id="projectPath" hidden></p>
     <nav id="chatList" class="chat-list project-tree" aria-label="项目与对话"><p class="sidebar-empty">还没有项目。</p></nav>
-    <div class="sidebar-footer"><button id="openPlugins" class="footer-button" title="工作插件"><span data-icon="plugins"></span><span>工作插件</span></button><button id="configure" class="footer-button" title="设置"><span data-icon="settings"></span><span>设置</span></button><div class="local-status"><span class="status-dot"></span><span id="connectionState">正在连接本机服务</span><button id="refreshApp" class="icon-button small" title="刷新工作台" aria-label="刷新工作台" data-icon="refresh"></button><button id="shutdownApp" class="icon-button small" title="退出工作台并停止本机服务" aria-label="退出工作台" data-icon="power"></button></div></div>
+    <div class="sidebar-footer"><button id="configure" class="footer-button" title="设置"><span data-icon="settings"></span><span>设置</span></button><div class="local-status"><span class="status-dot"></span><span id="connectionState">正在连接本机服务</span><button id="refreshApp" class="icon-button small" title="刷新工作台" aria-label="刷新工作台" data-icon="refresh"></button><button id="shutdownApp" class="icon-button small" title="退出工作台并停止本机服务" aria-label="退出工作台" data-icon="power"></button></div></div>
   </aside>
 
   <main class="main-shell">
     <header class="topbar">
       <button class="icon-button" id="toggleSidebar" title="展开或收起侧栏" aria-label="展开或收起侧栏" data-icon="sidebar"></button>
       <button id="modelPickerTrigger" class="model-picker-trigger" title="选择模型" aria-label="选择模型"><span id="providerDot" class="model-dot"></span><span class="model-trigger-text"><strong id="selectedModelName">选择模型</strong><span id="selectedSourceName">多模型工作台</span></span><span data-icon="chevron"></span></button>
-      <button id="cliSettingsButton" class="toolbar-button cli-settings-trigger" type="button" hidden><span data-icon="terminal"></span><span class="button-label">CLI 设置</span></button>
+      <div id="teamAssistGroup" class="team-assist" hidden>
+        <button id="teamModeButton" type="button" aria-controls="teamModeMenu" aria-haspopup="dialog" popovertarget="teamModeMenu">
+          <span data-icon="share" aria-hidden="true"></span><span id="teamModeLabel">直接对话</span><span data-icon="chevron" aria-hidden="true"></span>
+        </button>
+      </div>
+
       <div hidden><select id="providerSelect"></select><input id="modelInput" list="modelOptions"><datalist id="modelOptions"></datalist><button id="refreshModels"></button></div>
       <div class="topbar-actions"><button id="openDelegations" class="toolbar-button delegation-trigger" title="在右侧查看本对话的子任务记录" aria-controls="delegationPanel" hidden><span data-icon="open"></span><span class="button-label">子任务</span><span id="delegationCount" class="delegation-count"></span></button><button id="openHandoff" class="toolbar-button" title="整理对话上下文"><span data-icon="refresh"></span><span class="button-label">接续设置</span></button><button id="openProject" class="toolbar-button" title="在资源管理器中打开项目文件夹"><span data-icon="folder"></span><span class="button-label">项目文件夹</span></button><button id="openMemories" class="toolbar-button" title="查看和编辑记忆"><span data-icon="memory"></span><span class="button-label">记忆</span><span id="memoryDot" class="memory-dot" hidden></span></button><button id="openQuota" class="toolbar-button" title="查看各来源的余额与额度"><span data-icon="wallet"></span><span class="button-label">额度</span></button></div>
     </header>
@@ -47,6 +59,7 @@
     <div id="chatLinks" class="chat-links" aria-label="已关联的对话" hidden></div>
     <div id="errorBanner" class="error-banner" role="alert" hidden><span id="errorText"></span><button id="dismissError" class="icon-button small" aria-label="关闭提示" data-icon="close"></button></div>
     <div class="messages-wrap">
+    <button type="button" id="petActor" hidden aria-label="与角色打招呼"></button>
     <section id="messagesScroll" class="messages-scroll" aria-label="对话内容">
       <div id="welcome" class="welcome">
         <h2 id="welcomeHint">今天需要做什么？</h2>
@@ -61,11 +74,26 @@
       <form id="composer" class="composer">
         <textarea id="promptInput" rows="2" placeholder="输入消息…" aria-label="输入消息" spellcheck="false"></textarea>
         <div id="cliCommandSuggestions" class="cli-command-suggestions" hidden aria-label="CLI 命令建议"></div>
-        <div class="composer-toolbar"><div class="composer-left"><button type="button" id="cliCommandsButton" class="icon-button" title="CLI /命令" aria-label="CLI 命令" hidden>/</button><button type="button" id="addFile" class="icon-button" title="添加图片或文件" aria-label="添加图片或文件" data-icon="plus"></button><button type="button" id="addPath" class="icon-button path-reference-button" title="引用本机路径" aria-label="引用本机路径" data-icon="file"></button><div class="mode-wrap" hidden><span id="modeIcon" data-icon="chat"></span><select id="modeSelect" tabindex="-1" aria-label="本次调用模式"><option value="full">完全访问</option><option value="team">项目组</option><option value="elevated">完全访问 + 扩展权限</option><option value="read">只读项目</option><option value="chat">纯聊天</option></select><span class="select-arrow" data-icon="chevron"></span></div><div id="effortWrap" class="mode-wrap effort-wrap" hidden><span data-icon="gauge"></span><select id="effortSelect" aria-label="推理强度"></select><span class="select-arrow" data-icon="chevron"></span></div></div><div class="composer-right"><span class="enter-hint">Enter 发送</span><button type="button" id="steerRun" class="steer-button" hidden disabled>补充</button><details id="runDeliveryMenu" class="run-delivery" hidden><summary aria-label="补充发送方式" title="补充发送方式">▾</summary><button id="alternateDelivery" type="button" class="secondary-button"></button></details><button type="button" id="stopRun" class="stop-button" hidden><span data-icon="stop"></span>停止</button><button type="submit" id="sendMessage" class="send-button" title="发送消息" aria-label="发送消息" disabled data-icon="send"></button></div></div>
+        <div class="composer-toolbar"><div class="composer-left"><button type="button" id="cliCommandsButton" class="icon-button" title="CLI /命令" aria-label="CLI 命令" hidden>/</button><button type="button" id="addFile" class="icon-button" title="添加图片或文件" aria-label="添加图片或文件" data-icon="plus"></button><button type="button" id="addPath" class="icon-button path-reference-button" title="引用本机路径" aria-label="引用本机路径" data-icon="file"></button><div class="mode-wrap" hidden><span id="modeIcon" data-icon="chat"></span><select id="modeSelect" tabindex="-1" aria-label="本次调用模式"><option value="full">完全访问</option><option value="team">项目托管</option><option value="elevated">完全访问 + 扩展权限</option><option value="read">只读项目</option><option value="chat">纯聊天</option></select><span class="select-arrow" data-icon="chevron"></span></div><div id="effortWrap" class="mode-wrap effort-wrap" hidden><span data-icon="gauge"></span><select id="effortSelect" aria-label="推理强度"></select><span class="select-arrow" data-icon="chevron"></span></div></div><div class="composer-right"><span class="enter-hint">Enter 发送</span><button type="button" id="steerRun" class="steer-button" hidden disabled>补充</button><details id="runDeliveryMenu" class="run-delivery" hidden><summary aria-label="补充发送方式" title="补充发送方式">▾</summary><button id="alternateDelivery" type="button" class="secondary-button"></button></details><button type="button" id="stopRun" class="stop-button" hidden><span data-icon="stop"></span>停止</button><button type="submit" id="sendMessage" class="send-button" title="发送消息" aria-label="发送消息" disabled data-icon="send"></button></div></div>
       </form>
       <div class="composer-caption"><span id="modeHint"></span><span id="draftStatus" class="draft-status" aria-live="polite" title="草稿自动保存到本机" hidden></span><button id="contextHint" class="caption-button" title="查看将带入对话的记忆">自动记忆</button></div>
     </div>
   </main>
+
+  <aside id="agentInspector" class="agent-inspector" aria-label="子代理详情" hidden>
+    <header class="agent-toolbar">
+      <span data-icon="share"></span><h2>子代理</h2>
+      <button id="closeAgentInspector" type="button" class="icon-button" aria-label="关闭子代理详情" title="关闭（Esc）" data-icon="close"></button>
+    </header>
+    <div class="agent-choose">
+      <select id="agentPicker" aria-label="切换子代理"></select><span data-icon="chevron"></span>
+    </div>
+    <div id="agentOverview" class="agent-overview">
+      <span class="agent-status"></span><span class="agent-metrics"></span>
+      <button id="agentReturn" type="button" hidden>回到对话处理</button>
+    </div>
+    <div id="agentScroll" class="agent-scroll" tabindex="0" aria-label="子代理工作记录"></div>
+  </aside>
 
   <aside id="delegationPanel" class="delegation-panel" aria-label="子任务记录" hidden>
     <div class="panel-heading"><div><h2>子任务</h2><span id="delegationPanelSummary" class="delegation-panel-summary"></span></div><button id="closeDelegations" class="icon-button" aria-label="关闭子任务面板" data-icon="close"></button></div>
@@ -75,7 +103,7 @@
 
   <aside id="memoryPanel" class="memory-panel" aria-label="记忆管理" hidden>
     <div class="panel-heading"><div><h2>记忆</h2></div><button id="closeMemories" class="icon-button" aria-label="关闭记忆面板" data-icon="close"></button></div>
-    <details id="autoMemorySection" class="auto-memory-section"><summary>自动维护 <span id="autoMemorySummary">读取状态…</span></summary><div class="auto-memory-controls"><label><input id="autoMemoryEnabled" class="setting-toggle" role="switch" type="checkbox">空闲时整理记忆</label><label><input id="semanticMemoryEnabled" class="setting-toggle" role="switch" type="checkbox">本机语义检索</label></div><p class="auto-memory-note">整理会消耗当前模型的 API 额度。</p><div class="auto-memory-run"><span id="autoMemoryUsage" class="auto-memory-status"></span><button id="runAutoMemory" class="secondary-button" type="button">整理一次</button></div><p id="semanticMemoryStatus" class="auto-memory-status"></p><p id="autoMemoryError" class="long-memory-error" role="alert" hidden></p><details id="autoMemoryJobs"><summary>最近整理记录</summary><div id="autoMemoryJobList"></div></details></details>
+    <details id="autoMemorySection" class="auto-memory-section"><summary>自动维护 <span id="autoMemorySummary">读取状态…</span></summary><div class="auto-memory-controls"><label><input id="autoMemoryEnabled" class="setting-toggle" role="switch" type="checkbox">空闲时整理记忆</label><label><input id="semanticMemoryEnabled" class="setting-toggle" role="switch" type="checkbox">本机语义检索</label><label><input id="confirmSharedNotes" class="setting-toggle" role="switch" type="checkbox" aria-describedby="confirmSharedHint">共享记忆需我确认</label></div><p id="confirmSharedHint" class="auto-memory-note">只影响模型提出的项目和全局跨会话条目。开启后请在「跨会话记忆 → 暂缓生效」中采用或撤回。关闭后，待确认条目也会恢复自动复核。</p><p class="auto-memory-note">整理会消耗当前模型的 API 额度。</p><div class="auto-memory-run"><span id="autoMemoryUsage" class="auto-memory-status"></span><button id="runAutoMemory" class="secondary-button" type="button">整理一次</button></div><p id="semanticMemoryStatus" class="auto-memory-status"></p><p id="autoMemoryError" class="long-memory-error" role="alert" hidden></p><details id="autoMemoryJobs"><summary>最近整理记录</summary><div id="autoMemoryJobList"></div></details></details>
     <div class="memory-tabs" role="tablist" aria-label="记忆范围"><button class="active" role="tab" aria-selected="true" data-memory-tab="model">模型私有</button><button role="tab" aria-selected="false" data-memory-tab="project">项目共用</button><button role="tab" aria-selected="false" data-memory-tab="global">全局共用</button></div>
     <div class="memory-scope"><span data-icon="lock" id="memoryScopeIcon"></span><div><strong id="memoryScopeTitle">当前模型</strong><span id="memoryScopeDescription">只在当前项目的这个模型中使用</span></div></div>
     <label class="sr-only" for="memoryEditor">记忆内容</label><textarea id="memoryEditor" placeholder="输入需要保留的偏好或背景…" spellcheck="false"></textarea>
@@ -134,9 +162,36 @@
   </dialog>
   <dialog id="quotaDialog" class="app-dialog quota-dialog" aria-labelledby="quotaTitle"><div class="dialog-heading"><div><h2 id="quotaTitle">余额与额度</h2><span id="quotaUpdated" class="quota-updated"></span></div><button type="button" class="icon-button" data-close-dialog="quotaDialog" aria-label="关闭余额面板" data-icon="close"></button></div><div class="quota-toolbar"><button type="button" id="refreshQuota" class="secondary-button"><span data-icon="refresh"></span><span id="refreshQuotaLabel">全部刷新</span></button><span id="quotaStatus" class="quota-status" role="status">打开显示上次结果，刷新才查询。</span></div><div id="quotaAttention" class="quota-attention" hidden></div><div id="quotaList" class="quota-list"></div><p class="quota-footnote">同站点同读数合并，不相加；估算仅含本工作台请求。</p></dialog>
   <dialog id="projectDialog" class="app-dialog"><form id="projectForm"><div class="dialog-heading"><div><h2>新建项目</h2></div><button type="button" class="icon-button" data-close-dialog="projectDialog" aria-label="关闭" data-icon="close"></button></div><label class="field-label" for="projectName">项目名称</label><input id="projectName" class="text-input" placeholder="例如：论文阅读、日常写作" required maxlength="120"><label class="field-label" for="projectDirectory">本机文件夹</label><div class="input-with-button"><input id="projectDirectory" class="text-input" placeholder="D:\Projects\MyProject" required autocomplete="off"><button type="button" id="pickProjectDirectory" class="secondary-button">浏览…</button></div><div class="dialog-footer"><button type="button" class="secondary-button" data-close-dialog="projectDialog">取消</button><button type="submit" class="primary-button" id="createProject">创建项目</button></div></form></dialog>
-  <dialog id="renameDialog" class="app-dialog compact"><form id="renameForm"><div class="dialog-heading"><h2>重命名对话</h2><button type="button" class="icon-button" data-close-dialog="renameDialog" aria-label="关闭" data-icon="close"></button></div><label class="field-label" for="renameInput">对话标题</label><input id="renameInput" class="text-input" required maxlength="160"><div class="dialog-footer"><button type="button" class="secondary-button" data-close-dialog="renameDialog">取消</button><button type="submit" class="primary-button">保存</button></div></form></dialog>
+  <dialog id="renameDialog" class="app-dialog compact"><form id="renameForm"><div class="dialog-heading"><h2>重命名对话</h2><button type="button" class="icon-button" data-close-dialog="renameDialog" aria-label="关闭" data-icon="close"></button></div><label class="field-label" for="renameInput">对话标题</label><input id="renameInput" class="text-input" required maxlength="200">
+    <label class="field-label"><input id="renameLocked" type="checkbox" aria-describedby="renameHint"> 固定标题</label>
+    <p class="field-hint" id="renameHint"></p><p class="field-hint" id="renameError" role="alert" hidden></p><div class="dialog-footer"><button type="button" class="secondary-button" data-close-dialog="renameDialog">取消</button><button type="submit" class="primary-button">保存</button></div></form></dialog>
   <dialog id="fileDialog" class="app-dialog"><form id="fileForm"><div class="dialog-heading"><h2>引用本机文件</h2><button type="button" class="icon-button" data-close-dialog="fileDialog" aria-label="关闭" data-icon="close"></button></div><label class="field-label" for="filePathInput">本机路径（仅引用）</label><div class="input-with-button"><input id="filePathInput" class="text-input" placeholder="D:\Projects\MyProject\notes.md" required autocomplete="off"></div><div class="dialog-footer"><button type="button" class="secondary-button" data-close-dialog="fileDialog">取消</button><button type="submit" class="primary-button">添加路径</button></div></form></dialog>
   <dialog id="rememberDialog" class="app-dialog"><form id="rememberForm"><div class="dialog-heading"><div><h2>保存记忆</h2></div><button type="button" class="icon-button" data-close-dialog="rememberDialog" aria-label="关闭" data-icon="close"></button></div><label class="field-label" for="rememberScope">谁可以使用</label><select id="rememberScope" class="text-input"><option value="model">当前项目 · 当前模型私有</option><option value="project">当前项目 · 所有模型共用</option><option value="global">所有项目 · 所有模型共用</option></select><label class="field-label" for="rememberText">记忆内容</label><textarea id="rememberText" class="remember-text" required spellcheck="false"></textarea><p class="field-hint">将追加到所选范围。</p><div class="dialog-footer"><button type="button" class="secondary-button" data-close-dialog="rememberDialog">取消</button><button type="submit" class="primary-button">保存记忆</button></div></form></dialog>
+  <div id="teamModeMenu" class="team-mode-menu" role="dialog" aria-label="协作方式" popover>
+    <div class="team-mode-item">
+      <button id="teamDirect" class="team-mode-option" type="button" aria-pressed="false">
+        <span data-icon="chat"></span><span><strong>直接对话</strong><small>按你的要求工作，沿用当前模型</small></span><span data-icon="check"></span>
+      </button>
+    </div>
+    <div class="team-mode-item">
+      <button id="teamAssistToggle" class="team-mode-option" type="button" aria-pressed="false">
+        <span data-icon="share"></span><span><strong>总监建议</strong><small>给出建议，由模型决定是否派工</small></span><span data-icon="check"></span>
+      </button>
+      <button id="teamDirectorPreview" type="button" class="icon-button" aria-haspopup="dialog" aria-controls="teamDirectorDialog" aria-label="编辑总监模板" title="编辑总监模板">模板</button>
+    </div>
+    <div class="team-mode-item">
+      <button id="teamManaged" class="team-mode-option" type="button" aria-haspopup="dialog" aria-controls="teamPickerDialog" aria-pressed="false">
+        <span data-icon="folder"></span><span><strong>项目托管…</strong><small>按配置跟踪派工、预算和交付</small></span><span data-icon="check"></span>
+      </button>
+      <button id="teamManage" type="button" class="icon-button" aria-haspopup="dialog" aria-controls="settingsDialog" aria-label="项目托管设置" title="项目托管设置">设置</button>
+    </div>
+  </div>
+  <dialog id="teamPickerDialog" class="app-dialog" aria-labelledby="teamPickerTitle">
+    <div class="dialog-heading"><h2 id="teamPickerTitle">选择托管配置</h2><button type="button" class="icon-button" data-close-dialog="teamPickerDialog" aria-label="关闭" data-icon="close"></button></div>
+    <div class="model-search-row"><label class="model-search"><span data-icon="search"></span><input id="teamSearch" type="search" placeholder="搜索配置、模型或岗位" aria-label="搜索托管配置"></label><button id="refreshTeams" type="button" class="icon-button" aria-label="刷新托管配置" title="刷新" data-icon="refresh"></button></div>
+    <div id="teamPickerList" class="model-catalog" aria-label="托管配置"></div>
+    <div class="team-picker-footer"><span>选定后，下一轮按该配置托管</span><button id="editTeams" type="button" class="caption-button">管理配置</button></div>
+  </dialog>
   <dialog id="modelDialog" class="app-dialog model-dialog"><div class="dialog-heading"><div><h2>选择模型</h2></div><button type="button" class="icon-button" data-close-dialog="modelDialog" aria-label="关闭" data-icon="close"></button></div>
     <div class="model-search-row"><label class="model-search"><span data-icon="search"></span><input id="modelSearch" type="search" placeholder="搜索模型名称、系列或来源" aria-label="搜索模型"></label><button id="refreshModelCatalog" class="secondary-button" title="从所选来源获取当前模型列表"><span data-icon="refresh"></span>刷新</button></div>
     <div id="modelKindTabs" class="model-kind-tabs" aria-label="按来源类别选择"></div><p id="modelKindNote" class="model-kind-note"></p>
@@ -147,8 +202,45 @@
     <div class="model-default-row"><span id="modelDefaultInfo" aria-live="polite"></span><button id="setDefaultModel" type="button" class="secondary-button">设为默认</button><button id="clearDefaultModel" type="button" class="caption-button" hidden>取消默认</button></div>
 
   </dialog>
-  <dialog id="cliSessionsDialog" class="app-dialog cli-dialog"><div class="dialog-heading"><div><h2>CLI 旧会话</h2></div><button type="button" class="icon-button" data-close-dialog="cliSessionsDialog" aria-label="关闭" data-icon="close"></button></div>
+  <dialog id="cliSessionsDialog" class="app-dialog cli-dialog"><div class="dialog-heading"><div><h2>导入 agy 会话</h2></div><button type="button" class="icon-button" data-close-dialog="cliSessionsDialog" aria-label="关闭" data-icon="close"></button></div>
     <div id="cliSessionsList" class="cli-sessions-list"></div>
+  </dialog>
+  <dialog id="codexDesktopDialog" class="app-dialog" aria-labelledby="codexDesktopLabel">
+    <div class="dialog-heading">
+      <h2 id="codexDesktopLabel">Codex 桌面会话</h2>
+      <button type="button" id="cdRefresh" class="icon-button" data-icon="refresh" aria-label="刷新 Codex 会话" title="刷新"></button>
+      <button type="button" class="icon-button" data-close-dialog="codexDesktopDialog" aria-label="关闭" data-icon="close"></button>
+    </div>
+    <div class="cd-body">
+      <section class="cd-browser" aria-label="桌面会话">
+        <input id="cdSearch" type="search" class="text-input" placeholder="搜索 Codex 会话" aria-label="搜索 Codex 会话" autocomplete="off" autofocus>
+        <select id="cdProject" class="text-input" aria-label="按项目筛选"><option value="">全部项目</option></select>
+        <nav id="cdList" aria-label="Codex 会话列表"></nav>
+        <div id="cdListStatus" role="status"></div>
+        <button id="cdNext" class="caption-button" type="button" hidden>更多会话</button>
+      </section>
+      <div id="cdEmpty">选择会话，查看记录或发送消息</div>
+      <section id="cdThread" hidden aria-labelledby="cdTitle">
+        <div class="cd-thread-heading">
+          <button type="button" id="cdBack" class="caption-button">返回列表</button>
+          <div><h3 id="cdTitle"></h3><div id="cdMetadata"></div></div>
+          <button type="button" id="cdOpen" class="caption-button" hidden>在 Codex 打开</button>
+        </div>
+        <div id="cdTimeline" tabindex="0" aria-label="已保存的对话记录">
+          <button id="cdOlder" type="button" class="caption-button" hidden>查看更早记录</button>
+          <div id="cdMessages"></div>
+        </div>
+        <div id="cdReadError" role="alert" hidden></div>
+        <form id="cdComposer">
+          <textarea id="cdText" rows="2" placeholder="发到原会话，Shift + Enter 换行" aria-label="发送给本机 Codex" maxlength="64000" disabled></textarea>
+          <div class="cd-actions">
+            <div id="cdReceipt" role="status"></div>
+            <button id="cdRelease" type="button" class="caption-button" hidden>已核对，解除锁定</button>
+            <button id="cdQueue" type="submit" class="primary-button" disabled>排队发送</button>
+          </div>
+        </form>
+      </section>
+    </div>
   </dialog>
   <dialog id="cliDialog" class="app-dialog cli-dialog"><div class="dialog-heading"><div><h2 id="cliDialogTitle">CLI 设置</h2><p id="cliDialogSub" class="field-hint"></p></div><button type="button" class="icon-button" data-close-dialog="cliDialog" aria-label="关闭" data-icon="close"></button></div>
     <div class="cli-source-row"><label for="cliSourceSelect">来源</label><select id="cliSourceSelect" class="text-input"></select><button id="cliTerminalOpen" type="button" class="caption-button">打开终端</button></div>
@@ -215,6 +307,12 @@
     <button type="button" role="radio" class="palette-mode" data-palette-mode="mono"><span class="palette-chip palette-chip-mono" aria-hidden="true"></span>黑白</button>
     <button type="button" role="radio" class="palette-mode" data-palette-mode="system"><span class="palette-chip" id="paletteSystemChip" aria-hidden="true"></span>跟随 Windows</button>
   </div>
+  <button type="button" class="palette-mode" id="themeOpen" aria-haspopup="dialog">
+    <span class="palette-preview" aria-hidden="true"></span><span id="themeCurrent">主题库与导入</span><span>选择 · 编辑 · 导出  ›</span>
+  </button>
+  <button type="button" class="palette-mode" id="petOpen" aria-haspopup="dialog">
+    <span aria-hidden="true" class="pet-symbol">ฅ</span>看板娘与宠物<span id="petSummary">按模型切换  ›</span>
+  </button>
   <label class="setting-switch">反色<input type="checkbox" role="switch" class="setting-toggle" id="paletteInvert"></label>
   <details id="paletteColors" class="extensions-section">
     <summary>自定义颜色<span class="palette-preview" aria-hidden="true"></span></summary>
@@ -247,6 +345,103 @@
     </div>
   </div>
   <p id="paletteNote" class="palette-note" role="status"></p>
+</dialog>
+<dialog id="petDialog" class="app-dialog" aria-labelledby="petTitle">
+  <div class="dialog-heading">
+    <h2 id="petTitle">看板娘与宠物</h2>
+    <button type="button" id="petCancel" class="icon-button" aria-label="关闭角色预览" data-icon="close"></button>
+  </div>
+  <div class="pet-stage">
+    <div id="petPreview" aria-hidden="true"></div>
+    <div id="petIntro"><strong>让角色陪你工作</strong><p>可导入 Codex 宠物包、状态图片组或单张立绘。</p></div>
+    <div id="petActions" aria-label="预览动作" hidden></div>
+    <button type="button" class="secondary-button" id="petExtraOpen" aria-haspopup="dialog" hidden>原包表情</button>
+  </div>
+  <label class="pet-field">适用模型<select id="petScope" class="text-input"></select></label>
+  <label class="pet-field">关联角色<select id="petChoice" class="text-input"></select></label>
+  <div class="theme-bar">
+    <button type="button" class="secondary-button" id="petImport">导入角色</button>
+    <input type="file" hidden id="petFiles" multiple accept=".zip,.json,.webp,.png,.apng,.gif,.jpg,.jpeg">
+    <input class="text-input" id="petName" aria-label="角色名称" placeholder="角色名称" maxlength="60" hidden>
+    <button type="button" class="secondary-button" id="petRemove" hidden>移出角色库</button>
+  </div>
+  <p class="field-hint">选一个 ZIP，或同时选中 pet.json 和图集。也可多选同一角色的 PNG、WebP、GIF 图片。上限 24 MiB。</p>
+  <label class="pet-field">角色大小<input type="range" id="petSize" min="56" max="240" step="4" value="120"><output id="petPixels" for="petSize"></output></label>
+  <label class="setting-switch">在对话中显示角色<input type="checkbox" role="switch" class="setting-toggle" id="petEnabled"></label>
+  <label class="setting-switch" id="petAutoRow" hidden>跟随工作状态播放表情<input type="checkbox" role="switch" class="setting-toggle" id="petAuto"></label>
+  <p class="field-hint" id="petContext"></p>
+  <p id="petFeedback" role="status"></p>
+  <div class="theme-bar theme-actions">
+    <button type="button" class="secondary-button" id="petReset">位置复原</button>
+    <button type="button" class="secondary-button" id="petBack">取消</button>
+    <button type="button" class="primary-button" id="petApply">保存并应用</button>
+  </div>
+</dialog>
+<dialog id="expressionDialog" class="app-dialog" aria-labelledby="expressionTitle">
+  <div class="dialog-heading">
+    <h2 id="expressionTitle">原包表情</h2>
+    <button type="button" id="expressionClose" class="icon-button" aria-label="关闭表情" data-icon="close"></button>
+  </div>
+  <div class="expression-stage">
+    <div id="expressionView" aria-hidden="true"></div>
+    <span id="expressionLabel" role="status"></span>
+  </div>
+  <div class="expression-filter">
+    <input type="search" id="expressionSearch" class="text-input" aria-label="搜索表情" placeholder="搜索表情">
+    <select id="expressionGroup" class="text-input" aria-label="表情分类"></select>
+  </div>
+  <div id="expressionItems" aria-label="可用表情"></div>
+  <div class="theme-bar theme-actions">
+    <button type="button" id="expressionRandom" class="secondary-button">随机一个</button>
+    <button type="button" id="expressionBack" class="secondary-button">返回</button>
+    <button type="button" id="expressionPlay" class="primary-button" disabled>在对话中播放</button>
+  </div>
+</dialog>
+<dialog id="themeDialog" class="app-dialog" aria-labelledby="themeTitle">
+  <div class="dialog-heading">
+    <h2 id="themeTitle">主题库</h2>
+    <input type="search" id="themeFind" class="text-input" aria-label="按名称或来源筛选主题" placeholder="搜索名称或来源" hidden>
+    <button type="button" id="themeCancel" class="icon-button" aria-label="取消预览" data-icon="close"></button>
+  </div>
+  <div class="theme-catalog" id="themeCatalog" aria-label="内置与已保存主题"></div>
+  <p class="field-hint" id="themeEmpty" hidden>没有匹配的主题，请换个关键词。</p>
+  <div class="theme-bar">
+    <button type="button" class="secondary-button" id="themeImport">导入文件</button>
+    <input type="file" hidden id="themeFile">
+    <button type="button" class="secondary-button" id="themePaste">粘贴主题</button>
+    <button type="button" class="secondary-button" id="themeExport">导出 MW</button>
+  </div>
+  <div id="themeClipboard" hidden>
+    <textarea id="themeText" aria-label="主题文本" rows="3" spellcheck="false" placeholder="粘贴 Codex 分享串、主题 JSON 或 DSH CSS"></textarea>
+    <button type="button" class="secondary-button" id="themeParse">读取配色</button>
+  </div>
+  <p class="field-hint">支持 agy、DSH、Codex 和 Claude 的常见格式。仅读取静态配色。</p>
+  <select class="text-input" id="themeVariants" hidden aria-label="文件中的配色"></select>
+  <div class="theme-name">
+    <input id="themeName" class="text-input" maxlength="72" aria-label="主题名称" placeholder="主题名称">
+    <span id="themeSource"></span>
+  </div>
+  <div class="theme-sample" aria-label="对话预览">
+    <div class="theme-rail"><strong>项目</strong><span>新对话</span></div>
+    <div class="theme-page"><span>下午好</span><strong>今天想研究什么？</strong><code>print("hello")</code><div><i>就绪</i><button type="button" tabindex="-1" aria-disabled="true">发送</button></div></div>
+  </div>
+  <p id="themeHint" class="field-hint"></p>
+  <details id="themeEdit">
+    <summary>调整颜色与壁纸</summary>
+    <div class="theme-fields" id="themeFields"></div>
+    <div class="theme-bar">
+      <button type="button" class="secondary-button" id="themeImage">选择壁纸</button>
+      <input type="file" hidden id="themeImageFile" accept="image/jpeg,image/png,image/webp,image/svg+xml">
+      <button type="button" class="secondary-button" id="themeClearImage" hidden>移除壁纸</button>
+      <label id="themeStrength" hidden>浓度 <input id="themeOpacity" type="range" min="0" max="35" value="12"><output id="themePercent" for="themeOpacity"></output></label>
+    </div>
+  </details>
+  <p id="themeFeedback" role="status"></p>
+  <div class="theme-bar theme-actions">
+    <button type="button" class="secondary-button" id="themeRemove" hidden>移出主题库</button>
+    <button type="button" class="secondary-button" id="themeBack">取消</button>
+    <button type="button" class="primary-button" id="themeApply">保存并应用</button>
+  </div>
 </dialog>
 <dialog id="handoffDialog" class="app-dialog handoff-dialog" aria-labelledby="handoffTitle">
 <div class="dialog-heading"><h2 id="handoffTitle">对话接续</h2><button type="button" class="icon-button" data-close-dialog="handoffDialog" aria-label="关闭接续面板" data-icon="close"></button></div>

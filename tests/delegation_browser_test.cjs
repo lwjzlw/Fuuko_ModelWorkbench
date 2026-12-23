@@ -8,11 +8,12 @@ const python=env.pythonExe(),wait=ms=>new Promise(r=>setTimeout(r,ms));
 let server,browser,modelServer,session;
 const evidence={data,checks:[],errors:[],modelRequests:0,passed:false};
 (async()=>{
-  const models=[{id:'fixture-tools',family:'Fixture',tier:'flagship',capabilities:['text','tools'],verified:true}];
+  // The offline catalog must pass the same model picker filter as a normal source.
+  const models=[{id:'gpt-6.2-astra',family:'Fixture',tier:'flagship',capabilities:['text','tools'],verified:true}];
   modelServer=http.createServer((req,res)=>{if(req.method!=='GET')evidence.modelRequests++;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:models}));});
   await new Promise(r=>modelServer.listen(0,'127.0.0.1',r));
-  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试来源',vendor:'Synthetic',base_url:'http://127.0.0.1:'+modelServer.address().port+'/v1',protocol:'chat_completions',model:'fixture-tools',auth:{mode:'none'},models}]}));
-  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'fixture',default_model:'fixture-tools'}));
+  fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'离线测试来源',vendor:'Synthetic',base_url:'http://127.0.0.1:'+modelServer.address().port+'/v1',protocol:'chat_completions',model:models[0].id,auth:{mode:'none'},models}]}));
+  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify({default_provider:'fixture',default_model:models[0].id}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false,idle_seconds:90,daily_calls:12}));
   const seed=String.raw`
 import json,pathlib,sys
@@ -21,22 +22,23 @@ import mw_paths
 from store import Store
 from delegation import DelegationService,checked_arguments
 s=Store(sys.argv[2]); p=s.add_project('子代理离线验收',sys.argv[3])
-c=s.create_chat(p['id'],'fixture','fixture-tools',title='父任务验收')
-s.add_message(c['id'],'user','检查明确材料','fixture','fixture-tools')
-m=s.add_message(c['id'],'assistant','父任务已取得子结果，仍待核验。','fixture','fixture-tools')
+model=sys.argv[4]
+c=s.create_chat(p['id'],'fixture',model,title='父任务验收')
+s.add_message(c['id'],'user','检查明确材料','fixture',model)
+m=s.add_message(c['id'],'assistant','父任务已取得子结果，仍待核验。','fixture',model)
 d=DelegationService(sys.argv[2])
 r,_=d.store.prepare({'run_id':'synthetic-parent','chat_id':c['id'],'project_id':p['id'],'message_id':m['id'],
- 'provider':'fixture','model':'fixture-tools','mode':'full','depth':0,'max_steps':40,'current_step':1,'endpoint_fingerprint':'synthetic'},
+ 'provider':'fixture','model':model,'mode':'full','depth':0,'max_steps':40,'current_step':1,'endpoint_fingerprint':'synthetic'},
  'synthetic-call',checked_arguments({'task':'核对指定测试材料','context':'EXPLICIT_CONTEXT','max_steps':3}))
-child=s.create_chat(p['id'],'fixture','fixture-tools',title='子任务验收',origin='delegation')
-s.add_message(child['id'],'user','父任务委派：核对指定测试材料','fixture','fixture-tools')
-cm=s.add_message(child['id'],'assistant','合成子结果：已读取两项材料。','fixture','fixture-tools')
+child=s.create_chat(p['id'],'fixture',model,title='子任务验收',origin='delegation')
+s.add_message(child['id'],'user','父任务委派：核对指定测试材料','fixture',model)
+cm=s.add_message(child['id'],'assistant','合成子结果：已读取两项材料。','fixture',model)
 d.store.attach(r['id'],r['generation'],{'run_id':r['child_run_id'],'chat_id':child['id'],'message_id':cm['id']})
 d.store.finish(r['id'],r['generation'],'returned','合成子结果：已读取两项材料。',{'steps':2,'usage':None},stop_reason='returned')
 d.mark_delivered(r['id'],'synthetic-parent')
 print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child['id']}))
 `;
-  const ids=JSON.parse(cp.execFileSync(python,['-X','utf8','-B','-c',seed,app,data,project],{encoding:'utf8',windowsHide:true}));
+  const ids=JSON.parse(cp.execFileSync(python,['-X','utf8','-B','-c',seed,app,data,project,models[0].id],{encoding:'utf8',windowsHide:true}));
   server=cp.spawn(python,['-X','utf8','-B',path.join(app,'server.py'),'--data-dir',data,'--worker',path.join(__dirname,'ui_fake_worker.py'),'--idle-seconds','0'],{windowsHide:true,stdio:['ignore','ignore','pipe']});
   let stderr='';server.stderr.on('data',s=>stderr+=s);
   for(let i=0;i<80;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await wait(150);}
@@ -44,31 +46,59 @@ print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child[
   browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
   const page=await browser.newPage({viewport:{width:1280,height:800},deviceScaleFactor:1});
   page.on('pageerror',e=>evidence.errors.push(e.message));
+  page.on('response',response=>{
+    const route=new URL(response.url()).pathname;
+    if(route.startsWith('/api/')&&response.status()>=400)evidence.errors.push(route+' HTTP '+response.status());
+  });
   await page.goto('http://127.0.0.1:'+session.port+'/#token='+session.token);
   const projectBranch=page.locator(`.project-branch[data-project-id="${ids.project_id}"]`);
   await projectBranch.locator('.project-tree-select').filter({hasText:'子代理离线验收'}).click();
   // Recent sessions repeats human chats; exercise the project-tree entry explicitly.
   await projectBranch.locator('.chat-select').filter({hasText:'父任务验收'}).click();
   await page.waitForFunction(id=>state.chat?.id===id,ids.parent_chat);
-  await page.locator('#messageList .delegation-chip').waitFor();
-  assert.equal(await page.locator('#messageList .delegation-chip').count(),1);
-  assert((await page.locator('#messageList .delegation-chip-status').textContent()).includes('已返回，待核验'));
-  assert.equal(await page.locator('#messageList .delegation-card').count(),0);
+  const agents=page.locator('#messageList .agent-groups');
+  const row=agents.locator('.agent-row[data-kind="delegation"]');
+  const inspector=page.locator('#agentInspector'),archive=inspector.locator('.agent-archive');
+  const manager=page.locator('#delegationPanel'),trigger=page.locator('#openDelegations');
+  async function expandReturned(){
+    await agents.locator('.agent-heading').waitFor();
+    assert.equal(await agents.count(),1);
+    assert.equal(await agents.evaluate(n=>n.open),false);
+    assert.equal(await agents.locator('.agent-total').textContent(),'1');
+    await agents.locator('.agent-heading').click();
+    await row.waitFor();
+    assert.equal(await row.count(),1);
+    assert.equal(await row.locator('.agent-name').textContent(),'核对指定测试材料');
+    assert.equal(await row.locator('.agent-status').textContent(),'已返回，待核验');
+  }
+  await expandReturned();
+  assert.equal(await page.locator('#messageList .delegation-chip,#messageList .delegation-card').count(),0);
+  assert.equal(await inspector.isHidden(),true);
   assert.equal(await page.locator('#delegationPanel').isHidden(),true);
   assert.equal(await page.locator('#openDelegations').isVisible(),true);
   assert.equal(await page.locator('#delegationCount').textContent(),'1');
   assert.equal(await page.locator('.chat-select').filter({hasText:'子任务验收'}).count(),0);
-  evidence.checks.push('parent reply shows a compact chip only; panel closed; topbar trigger counts 1; child chat not in sidebar');
-  await page.locator('#messageList .delegation-chip').click();
+  evidence.checks.push('one returned delegation in the folded agent list, no duplicate chip or sidebar chat; topbar counts 1');
+  await row.click();
+  await archive.locator('.delegation-message.reply').waitFor();
+  assert.equal(await inspector.locator('.agent-status').textContent(),'已返回，待核验');
+  assert((await archive.textContent()).includes('合成子结果：已读取两项材料。'));
+  assert.equal(await archive.locator('.delegation-open').textContent(),'单独打开');
+  assert.equal(await manager.isHidden(),true);
+  await checkDock(page,'#agentInspector');
+  await page.keyboard.press('Escape');
+  await inspector.waitFor({state:'hidden'});
+  assert.equal(await row.evaluate(n=>n===document.activeElement),true);
+  evidence.checks.push('delegation row opens its archive beside the conversation and Escape restores focus');
+  await trigger.click();
+  await manager.locator('.delegation-row').click();
   await page.locator('#delegationPanel .delegation-body .delegation-message.reply').waitFor();
   assert.equal(await page.locator('#delegationPanel .delegation-row').count(),1);
   assert((await page.locator('#delegationPanel .delegation-status').textContent()).includes('已返回，待核验'));
   assert((await page.locator('#delegationPanel .delegation-body').textContent()).includes('合成子结果：已读取两项材料。'));
   assert.equal(await page.locator('#delegationPanel .delegation-body .delegation-open').textContent(),'单独打开');
-  await page.evaluate(()=>Promise.all(document.getElementById('delegationPanel').getAnimations().map(a=>a.finished)));
-  const layout=await page.evaluate(()=>{const p=document.getElementById('delegationPanel').getBoundingClientRect(),m=document.querySelector('.main-shell').getBoundingClientRect();return {panelRight:Math.round(p.right),width:innerWidth,mainRight:Math.round(m.right),panelLeft:Math.round(p.left)};});
-  assert.equal(layout.panelRight,layout.width);assert(layout.mainRight<=layout.panelLeft+1,JSON.stringify(layout));
-  evidence.checks.push('clicking the chip opens the right panel beside the conversation with that child expanded');
+  await checkDock(page,'#delegationPanel');
+  evidence.checks.push('topbar opens the management panel beside the conversation and expands the same child');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#delegationPanel').isHidden(),true);
   await page.locator('#openDelegations').click();
@@ -76,16 +106,19 @@ print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child[
   await env.menuClick(page,'#openMemories');
   await page.locator('#memoryPanel').waitFor();
   assert.equal(await page.locator('#delegationPanel').isHidden(),true);
-  await page.locator('#messageList .delegation-chip').click();
+  await row.click();
   assert.equal(await page.locator('#memoryPanel').isHidden(),true);
-  assert.equal(await page.locator('#delegationPanel').isVisible(),true);
-  evidence.checks.push('Escape closes the panel; topbar reopens it; memory and delegation panels exclude each other from both directions');
-  for(const selector of ['#messageList .delegation-chip','#openDelegations']){
-    // The existing fixed memory panel covers the topbar on this viewport; exercise its
-    // keyboard entry without forcing a pointer through the panel. The chip uses the mouse.
-    const activate=()=>selector==='#openDelegations'?page.locator(selector).press('Enter'):page.locator(selector).click();
+  await archive.locator('.delegation-message.reply').waitFor();
+  assert.equal(await manager.isHidden(),true);
+  evidence.checks.push('Escape closes management; opening memories closes management and opening the inspector closes memories');
+  for(const [selector,panel,activate] of [
+    ['agent-row',inspector,()=>row.click()],
+    ['openDelegations',manager,()=>trigger.press('Enter')]
+  ]){
     await env.menuClick(page,'#openMemories');
     await page.locator('#memoryPanel').waitFor();
+    await inspector.waitFor({state:'hidden'});
+    await manager.waitFor({state:'hidden'});
     const draft='unsaved memory fixture '+selector;
     await page.locator('#memoryEditor').fill(draft);
     const prompts=[];
@@ -93,7 +126,8 @@ print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child[
     await activate();
     assert.equal(prompts.length,1,selector+' should ask once before discarding the draft');
     assert.equal(await page.locator('#memoryPanel').isVisible(),true);
-    assert.equal(await page.locator('#delegationPanel').isHidden(),true);
+    assert.equal(await manager.isHidden(),true);
+    assert.equal(await inspector.isHidden(),true);
     assert.equal(await page.locator('#memoryEditor').inputValue(),draft);
     assert.equal(await page.evaluate(()=>state.memoryDirty),true);
     assert.equal(await page.evaluate(()=>state.memoryDrafts.get(draftKey())),draft);
@@ -101,21 +135,23 @@ print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child[
     await activate();
     assert.equal(prompts.length,2,selector+' should allow an explicit discard');
     assert.equal(await page.locator('#memoryPanel').isHidden(),true);
-    assert.equal(await page.locator('#delegationPanel').isVisible(),true);
+    await panel.waitFor();
+    assert.equal(await (panel===manager?inspector:manager).isHidden(),true);
     assert.equal(await page.evaluate(()=>state.memoryDirty),false);
   }
-  evidence.checks.push('chip by mouse and topbar by keyboard preserve dirty memory/current panel on cancelled discard; explicit discard switches panels');
+  evidence.checks.push('row by mouse and topbar by keyboard preserve dirty memory/current panel on cancelled discard; explicit discard switches panels');
+  await manager.locator('.delegation-body .delegation-message.reply').waitFor();
   await checkDelegationRefresh(page,ids,evidence);
   await page.reload();
   await page.waitForFunction(id=>state.chat?.id===id,ids.parent_chat);
-  await page.locator('#messageList .delegation-chip').waitFor();
-  assert.equal(await page.locator('#messageList .delegation-chip').count(),1);
+  await expandReturned();
   evidence.checks.push('parent-child link and returned status survive full page reload');
-  await page.locator('#messageList .delegation-chip').click();
-  await page.locator('#delegationPanel .delegation-body .delegation-open').waitFor();
+  await row.click();
+  await archive.locator('.delegation-open').waitFor();
   await page.screenshot({path:path.join(evidenceDir,'parent.png'),animations:'disabled'});
-  await page.locator('#delegationPanel .delegation-body .delegation-open').click();
+  await archive.locator('.delegation-open').click();
   await page.waitForFunction(id=>state.chat?.id===id,ids.child_chat);
+  await inspector.waitFor({state:'hidden'});
   await page.getByRole('button',{name:'返回父对话',exact:true}).waitFor();
   assert.equal(await page.locator('#promptInput').isDisabled(),true);
   assert.equal(await page.locator('#sendMessage').isDisabled(),true);
@@ -144,6 +180,16 @@ print(json.dumps({'project_id':p['id'],'parent_chat':c['id'],'child_chat':child[
   fs.writeFileSync(path.join(evidenceDir,'delegation-receipt.json'),JSON.stringify(evidence,null,2));
   console.log(JSON.stringify(evidence,null,2));process.exit(evidence.passed?0:1);
 });
+
+async function checkDock(page,selector){
+  const layout=await page.locator(selector).evaluate(async node=>{
+    await Promise.all(node.getAnimations().map(a=>a.finished));
+    const panel=node.getBoundingClientRect(),main=document.querySelector('.main-shell').getBoundingClientRect();
+    return {panelRight:Math.round(panel.right),width:innerWidth,mainRight:Math.round(main.right),panelLeft:Math.round(panel.left)};
+  });
+  assert.equal(layout.panelRight,layout.width);
+  assert(layout.mainRight<=layout.panelLeft+1,JSON.stringify(layout));
+}
 
 // Exercise the actual page renderer against controlled asynchronous responses. All fixtures
 // remain on this synthetic page; the original API is restored before navigation/reload tests.
@@ -184,13 +230,14 @@ async function checkDelegationRefresh(page,ids,evidence){
   evidence.checks.push('unchanged returned child keeps task/tool/value expansion and DOM nodes, including parent redraw, with no duplicate archive request');
 
   await page.evaluate(async()=>{const f=delegationFixture;f.rows[0].status='running';f.rows[0].updated_at='fixture-2';f.archive.chat.messages.at(-1).content='live evidence one';await refreshDelegations(state.chat.id);});
-  await page.waitForFunction(()=>document.querySelector('.delegation-message.reply .message-content').textContent.includes('live evidence one'));
-  const live=await page.evaluate(async()=>{
+  await page.waitForFunction(()=>document.querySelector('#delegationPanel .delegation-message.reply .message-content').textContent.includes('live evidence one'));
+  assert.equal(await page.locator('#messageList .agent-row[data-kind="delegation"] .agent-status').textContent(),'执行中');
+  await page.evaluate(async()=>{
     const f=delegationFixture;f.liveTask=document.querySelector('.delegation-message.task');f.liveTool=document.querySelector('.delegation-body .tool-entry');
     f.archive.chat.messages.at(-1).content='live evidence two';f.archive.chat.messages.at(-1).tools[0].result.text='updated evidence';
     await refreshDelegations(state.chat.id);
   });
-  await page.waitForFunction(()=>document.querySelector('.delegation-message.reply .message-content').textContent.includes('live evidence two'));
+  await page.waitForFunction(()=>document.querySelector('#delegationPanel .delegation-message.reply .message-content').textContent.includes('live evidence two'));
   assert.deepEqual(await page.evaluate(()=>({sameTask:delegationFixture.liveTask===document.querySelector('.delegation-message.task'),sameTool:delegationFixture.liveTool===document.querySelector('.delegation-body .tool-entry'),taskOpen:delegationFixture.liveTask.open,toolOpen:delegationFixture.liveTool.open,resultClosed:!delegationFixture.liveTool.querySelector('[data-kind="result"]').open,text:delegationFixture.liveTool.querySelector('.tool-result').textContent})),{sameTask:true,sameTool:true,taskOpen:true,toolOpen:true,resultClosed:true,text:'{\n  "text": "updated evidence"\n}'});
   evidence.checks.push('running child archive still updates without lifecycle timestamp changes and preserves internal disclosure choices');
 
@@ -223,6 +270,7 @@ async function checkDelegationRefresh(page,ids,evidence){
     return state.chat.delegations[0].status;
   });
   assert.equal(terminal,'returned');
+  assert.equal(await page.locator('#messageList .agent-row[data-kind="delegation"] .agent-status').textContent(),'已返回，待核验');
   evidence.checks.push('out-of-order delegation responses and a response from before terminal chat replacement cannot regress final state');
 
   const versionGuard=await page.evaluate(async()=>{

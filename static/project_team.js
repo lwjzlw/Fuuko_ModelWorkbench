@@ -4,7 +4,7 @@
 const view={team:null,chatId:'',tab:'tasks',taskId:'',serial:0,poll:null,fetching:false};
 const config={scope:'',data:null,routes:[],dirty:false,busy:false,serial:0,selected:new Set(),profiles:{},roles:{},scores:null};
 const selections=new Map(),selectionWrites=new Map(),catalogues=new Map();let selectionSequence=0;
-const settingKeys=['strategy','allowed_routes','coordinator','role_bindings','route_profiles','review_policy','delivery_policy','workspace_policy','max_cash','cash_currency','max_runtime','max_steps'];
+const settingKeys=['strategy','allowed_routes','coordinator','role_bindings','route_profiles','review_policy','delivery_policy','workspace_policy','max_cash','cash_currency','max_runtime','max_steps','pause_on_unknown_cost','use_role_scores'];
 const deliveryLabels={classic:'常规',wish:'许愿式',verified:'许愿式 · 逐项验收'};
 const deliveryHelp={
   classic:'',
@@ -43,8 +43,22 @@ function selectionName(value=selection()){if(!value)return '';if(value.mode==='a
 function selectedSettings(){const value=selection();return value?.mode==='auto'?catalogue()?.settings:selectionEntry(value)?.settings;}
 function requestRoute(){const team=selection(),settings=team?selectedSettings():null,owner=settings?.coordinator;if(owner?.route_id){const parts=owner.route_id.split('::');try{if(parts.length===2)return {provider:decodeURIComponent(parts[0]),model:decodeURIComponent(parts[1])};}catch{}}if(owner?.provider&&owner?.model)return {provider:owner.provider,model:owner.model};if(team&&(!state.model||!state.providers.find(p=>p.id===state.provider)?.configured)){const allowed=settings?.allowed_routes||[],route=(catalogue()?.routes||[]).find(r=>usable(r,settings?.route_profiles)&&(!allowed.length||allowed.includes(r.route_id)));if(route)return {provider:route.provider,model:route.model};}return {provider:state.provider,model:state.model};}
 function inputProvider(){if(!selection())return selectedProvider();const settings=selectedSettings();if(!settings)return null;const owner=settings.coordinator||{};if(owner.route_id){const parts=owner.route_id.split('::');try{return state.providers.find(p=>p.id===decodeURIComponent(parts[0]))||null;}catch{return null;}}if(owner.provider)return state.providers.find(p=>p.id===owner.provider)||null;const current=encodeURIComponent(state.provider)+'::'+encodeURIComponent(state.model);return !(settings.allowed_routes||[]).length||settings.allowed_routes.includes(current)?selectedProvider():null;}
-function decorateProvider(){if(!selection())return;$('selectedModelName').textContent='项目组';$('selectedSourceName').textContent=selectionName();$('modelPickerTrigger').title='项目组 · '+selectionName();$('providerDot').style.background='var(--accent)';$('cliSettingsButton').hidden=true;$('cliCommandsButton').hidden=true;renderEffort();}
-function newDraft(){overrides.delete(overrideKey());selections.set(selectionKey(),null);$('modeSelect').value='full';}
+function decorateProvider(){
+  if(!selection())return;
+  const settings=selectedSettings(),route=teamRoute(settings);
+  const name=route?modelDisplayName(route.provider,route.model)||route.model:settings?.coordinator?.model||'自动选择负责人';
+  $('selectedModelName').textContent=name;
+  $('selectedSourceName').textContent=selectionName();
+  $('modelPickerTrigger').title='托管负责人 · '+name+' · '+selectionName()+'\n选用普通模型将退出项目托管';
+  $('providerDot').style.background=route?providerColor(route.provider):'var(--accent)';
+  $('cliCommandsButton').hidden=true;renderEffort();
+}
+function newDraft(){
+  const key=selectionKey(),draft=composerDraft();
+  if(!draft.teamSelection){overrides.delete(overrideKey());selections.delete(key);}
+  else selections.set(key,draft.teamSelection);
+  $('modeSelect').value=selection()?'team':'full';
+}
 const effortNames={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'极限',ultra:'Ultra',auto:'按任务调整'};
 const overrides=new Map(),pendingOverrides=new WeakMap();
 const configuredID=owner=>owner?.route_id||(owner?.provider&&owner.model?encodeURIComponent(owner.provider)+'::'+encodeURIComponent(owner.model):'');
@@ -87,7 +101,7 @@ function ownerLevels(settings,route){
 function effortOptions(route,kind,value){
   const cap=route?.effort_capability,options=[];
   const source='来源默认'+(cap?.default?' · '+(effortNames[cap.default]||cap.default):'');
-  if(kind==='turn')options.push(['inherit','按项目组设置']);
+  if(kind==='turn')options.push(['inherit','按托管设置']);
   if(kind==='role')options.push(['inherit','跟随模型设置']);
   options.push(['auto','按任务调整'],['',kind==='owner'&&config.editor?.mode!=='history'?'跟随模型设置':source]);
   const levels=cap?.options||Object.keys(effortNames).filter(v=>v!=='auto').map(value=>({value}));
@@ -131,7 +145,7 @@ function renderTeamEffort(wrap,select){
     if(!option.textContent.startsWith('本轮 · '))option.textContent='本轮 · '+option.textContent;
   }
   select.setAttribute('aria-label','本轮负责人思考强度');
-  wrap.title=select.title='本轮负责人思考强度 · '+(route?routeName(route):'自动选择模型')+'，发送后恢复项目组设置';
+  wrap.title=select.title='本轮负责人思考强度 · '+(route?routeName(route):'自动选择模型')+'，发送后恢复托管设置';
   wrap.hidden=levels?.effort_capability?.mode==='none'&&!configured&&!override;
   wrap.classList.toggle('is-set',Boolean(override));
 }
@@ -140,8 +154,92 @@ function changeTeamEffort(){
   if(value==='inherit')overrides.delete(key);else overrides.set(key,{value});
   renderEffort();
 }
+function assistEnabled(){
+  return !selection()&&Boolean(state.chat?state.chat.team_assist:composerDraft().teamAssist);
+}
+const modes=$('teamModeMenu'),modeButton=$('teamModeButton'),picker=$('teamPickerDialog');
+const modeOptions=[$('teamDirect'),$('teamAssistToggle'),$('teamManaged')];
+function renderAssist(busy){
+  const group=$('teamAssistGroup'),managed=Boolean(selection()),assisted=assistEnabled();
+  group.hidden=state.chat?.origin==='delegation';
+  modeButton.disabled=busy||!state.project||group.hidden;
+  const index=managed?2:assisted?1:0,label=['直接对话','总监建议','项目托管'][index];
+  $('teamModeLabel').textContent=label;
+  group.dataset.mode=['direct','assist','managed'][index];
+  modeButton.title=busy?'本轮结束后可以切换协作方式':managed?'项目托管 · '+selectionName():assisted?'当前模型自行决定如何分工':'直接对话 · 选择协作方式';
+  modeButton.setAttribute('aria-label','协作方式，'+label);
+  modeOptions.forEach((item,i)=>item.setAttribute('aria-pressed',String(i===index)));
+  if(modeButton.disabled||modes._key!==selectionKey()){
+    if(modes.matches(':popover-open'))modes.hidePopover();
+  }
+  if(picker.open&&(modeButton.disabled||picker._key!==selectionKey()))picker.close();
+}
+function placeModes(){
+  if(!modes.matches(':popover-open'))return;
+  const box=modeButton.getBoundingClientRect();
+  modes.style.left=Math.max(8,Math.min(innerWidth-modes.offsetWidth-8,box.left))+'px';
+  modes.style.top=Math.max(8,Math.min(innerHeight-modes.offsetHeight-8,box.bottom+6))+'px';
+}
+modes.addEventListener('beforetoggle',e=>{if(e.newState==='open')modes._key=selectionKey();});
+modes.addEventListener('toggle',e=>{
+  if(e.newState==='open'){
+    placeModes();
+    // The asynchronous toggle event can arrive after a keyboard user has already moved.
+    if(!modes.contains(document.activeElement))
+      modeOptions.find(b=>b.getAttribute('aria-pressed')==='true')?.focus({preventScroll:true});
+  }
+});
+window.addEventListener('resize',placeModes);
+modes.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){e.stopPropagation();return;}
+  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;
+  e.preventDefault();
+  const i=modeOptions.indexOf(e.target.closest('.team-mode-item')?.firstElementChild);
+  modeOptions[(i+(e.key==='ArrowDown'?1:2))%3].focus();
+});
+function closeModes(){
+  if(modes.matches(':popover-open'))modes.hidePopover();
+  modeButton.focus({preventScroll:true});
+}
+async function chooseOrdinaryMode(enabled){
+  closeModes();
+  if(modeButton.disabled||selectionBusy()||(!selection()&&assistEnabled()===enabled))return;
+  const key=selectionKey(),chat=state.chat,prior=overrideKey(),serial=++selectionSequence;
+  selectionWrites.set(key,serial);updateComposer();
+  try{
+    if(chat){
+      const result=await mutateChat({id:chat.id,team_assist:enabled});
+      if(result.chat?.team_assist!==enabled||result.chat.team_selection)throw new Error('协作方式未保存，请重试。');
+      chat.team_assist=enabled;chat.team_selection=null;
+      if(state.chat?.id===chat.id){state.chat.team_assist=enabled;state.chat.team_selection=null;}
+    }else{
+      const draft=composerDraft();
+      draft.teamAssist=enabled;delete draft.teamSelection;
+    }
+    overrides.delete(prior);selections.set(key,null);
+  }finally{
+    if(selectionWrites.get(key)===serial)selectionWrites.delete(key);
+    if(selectionKey()===key){$('modeSelect').value=selection()?'team':'full';renderProvider();contextChanged();}
+  }
+}
+$('teamDirect').addEventListener('click',()=>guarded(()=>chooseOrdinaryMode(false)));
+$('teamAssistToggle').addEventListener('click',()=>guarded(()=>chooseOrdinaryMode(true)));
+$('teamManaged').addEventListener('click',()=>{
+  closeModes();
+  if(modeButton.disabled)return;
+  picker._key=selectionKey();$('teamSearch').value='';historyExpanded=false;
+  picker.showModal();renderPicker();$('teamSearch').focus();loadPicker();
+});
+$('teamManage').addEventListener('click',()=>{closeModes();openSettings('team');});
+$('editTeams').addEventListener('click',()=>{picker.close();openSettings('team');});
+$('teamSearch').addEventListener('input',()=>renderPicker());
+$('refreshTeams').addEventListener('click',()=>loadPicker());
 function sendField(){
-  const value=selection();if(!value)return {};
+  const value=selection();
+  if(!value){
+    const on=assistEnabled(),draft=!state.chat&&on&&composerDraft().teamAssistSettings;
+    return {team_assist:on,...(draft?{team_assist_settings:structuredClone(draft)}:{})};
+  }
   const fields={team_config:value.mode==='chat'&&state.chat?{mode:'chat'}:selectionPayload(value)};
   const key=overrideKey(),override=overrides.get(key);
   if(override){
@@ -150,13 +248,56 @@ function sendField(){
   }
   return fields;
 }
-function sent(fields){
+function sent(fields,projectId){
+  if(projectId){
+    const draftKey='draft:'+projectId;
+    selections.delete(draftKey);
+  }
   const pending=pendingOverrides.get(fields);if(!pending)return;
   const {key,override}=pending;pendingOverrides.delete(fields);
   if(overrides.get(key)===override)overrides.delete(key);
   if(selection()&&overrideKey()===key)renderEffort();
 }
-async function chooseSelection(value,{close=true,keepVersion=false}={}){if(selectionBusy())throw new Error('正在保存本聊天的模型选择，请稍候。');const chosen=normalizeSelection(value),key=selectionKey(),chat=state.chat,projectId=state.project?.id,previous=selection(),serial=++selectionSequence;if(!keepVersion)state.chatVersion++;const priorKey=overrideKey();selections.set(key,chosen);if(chat)chat.team_selection=chosen;if(chat)selectionWrites.set(key,serial);$('modeSelect').value=chosen?'team':'full';if(close)$('modelDialog').close();renderProvider();contextChanged();try{if(chat){const result=await api('/api/team/selection',{chat_id:chat.id,selection:selectionPayload(chosen)});if(selectionWrites.get(key)!==serial)return;const confirmed=Object.hasOwn(result,'selection')?normalizeSelection(result.selection):chosen;selections.set(key,confirmed);if(state.chat?.id===chat.id&&state.project?.id===projectId)state.chat.team_selection=confirmed;}if(chosen?.mode==='chat'||priorKey!==JSON.stringify([key,chosen?.mode,chosen?.id||'']))overrides.delete(priorKey);}catch(error){if(selectionWrites.get(key)===serial){selections.set(key,previous);if(state.chat?.id===chat?.id)state.chat.team_selection=previous;}throw error;}finally{if(selectionWrites.get(key)===serial)selectionWrites.delete(key);if(selectionKey()===key&&state.project?.id===projectId){renderProvider();contextChanged();}}}
+async function chooseSelection(value,{close=true,keepVersion=false}={}){
+  if(selectionBusy())throw new Error('正在保存本聊天的模型选择，请稍候。');
+  const chosen=normalizeSelection(value),key=selectionKey(),chat=state.chat,projectId=state.project?.id;
+  const previous=selection(),serial=++selectionSequence,priorKey=overrideKey();
+  if(!keepVersion)state.chatVersion++;
+  selections.set(key,chosen);
+  if(chat){
+    chat.team_selection=chosen;
+    selectionWrites.set(key,serial);
+  }
+  $('modeSelect').value=chosen?'team':'full';
+  if(close&&picker.open)picker.close();
+  renderProvider();contextChanged();
+  try{
+    if(chat){
+      const result=await api('/api/team/selection',{chat_id:chat.id,selection:selectionPayload(chosen)});
+      if(selectionWrites.get(key)!==serial)return;
+      const confirmed=Object.hasOwn(result,'selection')?normalizeSelection(result.selection):chosen;
+      selections.set(key,confirmed);
+      // Clear advisory mode only when the managed selection has been saved.
+      if(state.chat?.id===chat.id&&state.project?.id===projectId){
+        state.chat.team_selection=confirmed;
+        if(confirmed)state.chat.team_assist=false;
+      }
+    }else{
+      composerDraft().teamSelection=chosen;
+      if(chosen)composerDraft().teamAssist=false;
+    }
+    if(chosen?.mode==='chat'||priorKey!==JSON.stringify([key,chosen?.mode,chosen?.id||'']))overrides.delete(priorKey);
+  }catch(error){
+    if(selectionWrites.get(key)===serial){
+      selections.set(key,previous);
+      if(state.chat?.id===chat?.id)state.chat.team_selection=previous;
+    }
+    throw error;
+  }finally{
+    if(selectionWrites.get(key)===serial)selectionWrites.delete(key);
+    if(selectionKey()===key&&state.project?.id===projectId){renderProvider();contextChanged();}
+  }
+}
 async function ordinary(commit){
   if(!commit)return chooseSelection(null,{close:false,keepVersion:true});
   if(selectionBusy())throw new Error('正在保存本聊天的模型选择，请稍候。');
@@ -167,6 +308,7 @@ async function ordinary(commit){
     if(selectionWrites.get(key)!==serial)return result;
     overrides.delete(prior);selections.set(key,null);
     if(chat)chat.team_selection=null;
+    else if(selectionKey()===key)delete composerDraft().teamSelection;
     if(state.chat&&state.chat.id===chat?.id)state.chat.team_selection=null;
     return result;
   }finally{
@@ -175,8 +317,14 @@ async function ordinary(commit){
   }
 }
 async function loadCatalogue(project=state.project?.id||'',force=false){let entry=catalogues.get(project);if(entry?.promise)return entry.promise;if(entry?.data&&!force)return entry.data;entry={...(entry||{}),error:null};catalogues.set(project,entry);entry.promise=Promise.all([api('/api/team/presets'+(project?'?'+new URLSearchParams({project_id:project}):'')),api('/api/team/settings'+(project?'?'+new URLSearchParams({project_id:project}):''))]).then(([listing,settings])=>{entry.data={...listing,presets:listing.presets||[],history:listing.history||[],settings:settings.settings||{},routes:settings.routes||[]};return entry.data;}).catch(error=>{entry.error=error;throw error;}).finally(()=>{entry.promise=null;});return entry.promise;}
-async function loadPicker(){const project=state.project?.id||'';try{await loadCatalogue(project,true);}catch{}if((state.project?.id||'')!==project)return;if($('modelDialog').open)renderModelCatalog();decorateProvider();}
-function pickerCount(){const data=catalogue();if(!data)return null;return 1+Number(selection()?.mode==='chat')+(data?.presets.length||0)+(data?.history.length||0);}
+async function loadPicker(){
+  const project=state.project?.id||'';
+  $('refreshTeams').disabled=true;
+  try{await loadCatalogue(project,true);}catch{}finally{$('refreshTeams').disabled=false;}
+  if((state.project?.id||'')!==project)return;
+  if(picker.open)renderPicker();
+  decorateProvider();
+}
 const timeFormatter=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 function configTime(value){const date=new Date(value||'');return Number.isNaN(date.getTime())?'时间未记录':timeFormatter.format(date);}
 function configSummary(settings){
@@ -191,14 +339,16 @@ function ownerDescription(settings,mode,rows=catalogue()?.routes||[],byId){
   return ['负责人',id?label:label?'自动 · '+label:'自动选择',effortNames[level]||(mode==='history'?'来源默认':''),route&&(!usable(route,settings?.route_profiles)?'暂不可用':route.catalog_notice)].filter(Boolean).join(' · ');
 }
 let historyExpanded=false;
-$('modelDialog').addEventListener('close',()=>{historyExpanded=false;});
-function renderPicker(list,{kind,query,source,family}){
-  if(!['all','team'].includes(kind)||source||(kind!=='team'&&family!=='全部'))return 0;
-  const data=catalogue(),current=selection(),all=kind==='all'&&!query;
-  if(query&&!data&&!catalogues.has(state.project?.id||''))loadPicker();
+function renderPicker(){
+  const list=$('teamPickerList'),query=$('teamSearch').value.trim().toLowerCase();
+  list.replaceChildren();
+  const data=catalogue(),current=selection();
+  const problem=catalogues.get(state.project?.id||'')?.error;
+  if(!data||problem)list.append(note(problem?(data?'刷新失败，显示上次配置 · ':'托管配置读取失败 · ')+problem.message:'正在读取托管配置…'));
+  if(!data)return;
   const automatic={mode:'auto',name:'自动配置',settings:data?.settings};
   const selected=item=>current?.mode===item.mode&&(current?.id||'')===(item.id||'');
-  const routes=all?null:new Map((data?.routes||[]).map(r=>[r.route_id,r]));
+  const routes=new Map((data?.routes||[]).map(r=>[r.route_id,r]));
   const terms=query?query.split(/\s+/):[];
   const history=node('details','team-picker-history'),past=node('div');
   const recent=node('summary');history.append(recent,past);
@@ -214,48 +364,37 @@ function renderPicker(list,{kind,query,source,family}){
     }
     const row=action('',()=>chooseSelection(item.mode==='chat'?item:{mode:item.mode,...(item.id?{id:item.id}:{}),name:item.name}),'model-option team-model-option'+(selected(item)?' selected':''));
     row.dataset.teamMode=item.mode;if(item.id)row.dataset.teamId=item.id;
-    const main=node('div','model-option-main'),heading=node('strong','',all?'项目组 · '+item.name:item.name);
-    const subtitle=item.mode==='history'?[configTime(item.created_at),owner]:[owner];
-    main.append(heading,node('span','model-option-source',subtitle.join(' · ')));
-    if(!all)main.append(node('span','team-picker-summary',summary));
+    const main=node('div','model-option-main'),heading=node('strong','',item.name);
+    const id=configuredID(settings?.coordinator),route=id?routes.get(id):teamRoute(settings,data.routes);
+    const lead=id?'负责人 '+(route?.model||settings?.coordinator?.model||id):'自动选负责人';
+    const details=[item.mode==='history'&&configTime(item.created_at),lead,
+      route&&!usable(route,settings?.route_profiles)&&'暂不可用',
+      ...summary.split(' · ').filter(part=>!['常规','均衡'].includes(part))];
+    main.append(heading,node('span','model-option-source',details.filter(Boolean).join(' · ')));
     row.append(node('span','model-family-icon',item.mode==='history'?'录':'组'),main);
     if(selected(item))row.append(node('span','model-tag default','当前'));
-    else if(!all&&item.mode!=='history')row.append(node('span','model-tag',category));
+    else if(item.mode!=='history')row.append(node('span','model-tag',category));
     row.title=[item.name,owner,summary].join('\n');
-    (item.mode==='history'&&!all?past:list).append(row);count++;
+    (item.mode==='history'?past:list).append(row);count++;
   }
-  if(all){
-    const active=selectionEntry(current);
-    appendItem(active?{...active,mode:current.mode}:automatic);
-  }else{
-    if(current?.mode==='chat')appendItem(current);
-    appendItem(automatic);
-    for(const item of data?.presets||[])appendItem({...item,mode:'preset'});
-    const entries=data?.history||[];
-    function expand(){
-      for(const item of entries)appendItem({...item,mode:'history'});
-    }
-    if(history.open)expand();
-    if(entries.length&&(!query||past.childElementCount)){
-      recent.textContent='历史配置 · '+(query?past.childElementCount:entries.length);
-      history.addEventListener('toggle',()=>{
-        if(!history.isConnected||query)return;
-        historyExpanded=history.open;
-        if(history.open&&!past.childElementCount)expand();
-      });
-      list.append(history);
-    }
+  if(current?.mode==='chat')appendItem(current);
+  appendItem(automatic);
+  for(const item of data?.presets||[])appendItem({...item,mode:'preset'});
+  const entries=data?.history||[];
+  function expand(){
+    for(const item of entries)appendItem({...item,mode:'history'});
   }
-  if(kind==='team'&&(!data||catalogues.get(state.project?.id||'')?.error)){
-    const error=catalogues.get(state.project?.id||'')?.error;
-    list.append(note(error?(data?'刷新失败，显示上次配置 · ':'项目组设置读取失败 · ')+error.message:'读取中…'));
+  if(history.open)expand();
+  if(entries.length&&(!query||past.childElementCount)){
+    recent.textContent='历史配置 · '+(query?past.childElementCount:entries.length);
+    history.addEventListener('toggle',()=>{
+      if(!history.isConnected||query)return;
+      historyExpanded=history.open;
+      if(history.open&&!past.childElementCount)expand();
+    });
+    list.append(history);
   }
-  if(kind==='team'){
-    if(data&&!count)list.append(note('没有匹配的项目组。'));
-    const manage=action('管理项目组',()=>{$('modelDialog').close();openSettings('team');},'caption-button team-model-manage');
-    list.append(manage);
-  }
-  return count||Number(kind==='team');
+  if(!count)list.append(note('没有匹配的托管配置。'));
 }
 const statusNames={active:'进行中',paused:'已暂停派发',cancelling:'正在停止',cancelled:'已停止',withdrawn:'已移出',completed:'已交付',planned:'等待派发',starting:'正在启动',running:'执行中',returned:'已返回 · 待验收',accepted:'标准通过',needs_revision:'需要修订',needs_review:'等待审核',rejected:'未通过',failed:'执行失败',interrupted:'执行中断',stopping:'正在停止',pending:'未开始',needs_input:'等待用户处理',budget_exhausted:'达到已设预算',passed:'通过',not_run:'未执行',unknown:'未知'};
 const origins={official:'官方服务',proxy:'第三方代理',relay:'第三方中转',local:'本地',unknown:'来源未说明'};
@@ -265,6 +404,324 @@ const note=text=>node('p','field-hint',text);
 const status=value=>statusNames[value]||String(value||'未知');
 const textOf=value=>typeof value==='string'?value:value==null?'':JSON.stringify(value,null,2);
 function createDialog(id,title){const dialog=node('dialog','app-dialog team-dialog');dialog.id=id;dialog.setAttribute('aria-labelledby',id+'Title');const heading=node('div','dialog-heading'),h=node('h2','',title);h.id=id+'Title';heading.append(h,action('关闭',()=>{if(!dialog.canClose||dialog.canClose())dialog.close();}));dialog.append(heading);document.body.append(dialog);return dialog;}
+const director=createDialog('teamDirectorDialog','总监设置'),directorBody=node('div','director-body');
+const directorClose=director.querySelector('.dialog-heading button');
+directorClose.className='icon-button';
+directorClose.setAttribute('aria-label','关闭总监设置');
+directorClose.title='关闭总监设置（Esc）';
+directorClose.replaceChildren(icon('close'));
+const directorFooter=node('div','dialog-footer director-footer'),directorNotice=note('');
+directorNotice.id='directorNotice';directorNotice.setAttribute('role','status');
+director.append(directorBody,directorFooter);
+let directorEditor=null;
+function directorDirty(){
+  return directorEditor?.draft&&JSON.stringify(directorEditor.draft)!==JSON.stringify(directorEditor.data.settings);
+}
+director.canClose=()=>!directorEditor?.saving&&(!directorDirty()||confirm('放弃尚未保存的总监模板修改？'));
+director.addEventListener('cancel',e=>{if(!director.canClose())e.preventDefault();});
+director.addEventListener('close',()=>{if(!director.open)directorEditor=null;});
+function directorMessage(text,error=false){
+  directorNotice.className=error?'team-error':'field-hint';
+  directorNotice.textContent=text;
+}
+function directorHelp(data,template,hint){
+  const info=node('details','team-fold director-help'),tools=node('ul','director-tools');
+  for(const text of data.tools||[])tools.append(node('li','',text));
+  const summary=node('summary','','协作方式与工具');
+  summary.append(node('span','director-current',selection()?'当前 · 项目托管':assistEnabled()?'当前 · 总监建议':'当前 · 直接对话'),icon('chevron'));
+  info.append(summary);
+  if(hint)info.append(hint,directorPaths());
+  info.append(note(data.description));
+  if(template?.guide)info.append(node('p','director-guide',template.guide));
+  info.append(node('p','director-guide',data.guide),tools);
+  return info;
+}
+function directorPaths(){
+  const box=node('div','director-paths');
+  for(const [name,text] of [
+    ['直接对话','当前模型按你的要求工作。'],
+    ['总监建议','给当前模型分工偏好和成员名单，派工与预算由它判断。'],
+    ['项目托管','工作台按配置跟踪派工、预算和交付。'],
+  ]){
+    const line=node('p');
+    line.append(node('strong','',name),node('span','',text));
+    box.append(line);
+  }
+  box.append(action('打开项目托管设置',()=>{if(director.canClose()){director.close();openSettings('team');}},'caption-button'));
+  return box;
+}
+function directorMembers(container,draft,routes,expanded){
+  const members=draft.members,byId=new Map(routes.map(r=>[r.route_id,r])),sources=new Map();
+  for(const route of routes){
+    if(!sources.has(route.provider))sources.set(route.provider,[]);
+    sources.get(route.provider).push(route);
+  }
+  const sourceLabel=id=>{
+    const source=state.providers.find(p=>p.id===id);
+    return source?.picker_label||source?.label||sources.get(id)?.[0]?.provider_label||id;
+  };
+  const roster=node('details','team-fold director-roster'),summary=node('summary'),priority=node('span','director-priority'),count=node('span','director-count');
+  roster.open=expanded;
+  summary.append(node('span','','调度模型'),priority,count,icon('chevron'));
+  const heading=node('div','team-inline-heading'),list=node('div','director-members'),help=note('');
+  const add=action('＋ 添加模型',()=>{
+    const route=routes.find(r=>r.available&&!members.some(m=>m.route_id===r.route_id));
+    if(!route)return;
+    members.push({route_id:route.route_id,effort:'',enabled:true});
+    render(members.length-1);
+  },'caption-button');
+  add.id='directorAdd';
+  heading.append(help,add);
+  roster.append(summary,heading,list);
+  container.append(roster);
+  function explain(){
+    const usable=members.filter(m=>{
+      const route=byId.get(m.route_id);
+      return m.enabled&&route?.available&&(!m.effort||route.efforts?.includes(m.effort));
+    });
+    const route=byId.get(usable[0]?.route_id),missing=members.filter(m=>m.enabled).length-usable.length;
+    priority.textContent=route?'优先 '+(route.label||route.model):'暂无可调度模型';
+    priority.title=priority.textContent;
+    count.textContent=usable.length+' 可用'+(missing?' · '+missing+' 不可用':'');
+    count.classList.toggle('team-warning',!route||missing>0);
+    help.textContent=route?'按勾选顺序推荐，可调整来源、模型和强度。':'请添加可用成员，或选择「共同执行」。';
+    help.classList.toggle('team-warning',!route);
+  }
+  function render(focusIndex,focusSelector='.director-model'){
+    const used=new Set(members.map(m=>m.route_id));
+    list.replaceChildren();
+    add.disabled=!routes.some(r=>r.available&&!used.has(r.route_id));
+    members.forEach((member,index)=>{
+      const route=byId.get(member.route_id),row=node('div','director-member');
+      const rank=node('label','director-rank'),check=node('input');
+      const name='第 '+(index+1)+' 位';
+      check.type='checkbox';check.checked=member.enabled;check.setAttribute('aria-label','启用'+name);
+      check.addEventListener('change',()=>{member.enabled=check.checked;explain();});
+      rank.append(check,node('span','',String(index+1)));
+      const select=(kind,label)=>{
+        const input=node('select','text-input director-'+kind);
+        input.setAttribute('aria-label',name+label);
+        return input;
+      };
+      const source=select('source','来源'),model=select('model','模型'),effort=select('effort','强度');
+      const selectable=r=>r.available&&!used.has(r.route_id);
+      if(!route)source.append(new Option('未在目录中',''));
+      for(const [id,rows] of sources){
+        const option=new Option(sourceLabel(id),id);
+        option.disabled=id!==route?.provider&&!rows.some(selectable);
+        source.append(option);
+      }
+      source.value=route?.provider||'';
+      source.title=route?sourceLabel(route.provider)+' · '+route.provider:'原来源不在目录中，请重新选择';
+      if(!route)model.append(new Option(member.route_id,member.route_id));
+      for(const r of sources.get(route?.provider)||[]){
+        const suffix=' · '+r.provider_label,label=r.label||r.model;
+        const title=r.provider_label&&label.endsWith(suffix)?label.slice(0,-suffix.length):label;
+        const option=new Option(title+(r.available?'':' · 暂不可用'),r.route_id);
+        option.title=r.model;option.disabled=r!==route&&!selectable(r);
+        model.append(option);
+      }
+      model.value=member.route_id;
+      model.title=route?.label||route?.model||member.route_id;
+      if(!route?.available)model.classList.add('team-warning');
+      const levels=route?.efforts||[];
+      effort.append(new Option('来源默认',''));
+      for(const level of levels)if(level)effort.append(new Option(effortNames[level]||level,level));
+      if(member.effort&&!levels.includes(member.effort)){
+        effort.append(new Option(member.effort+' · 不可用',member.effort));
+        effort.classList.add('team-warning');
+      }
+      effort.value=member.effort;effort.disabled=effort.options.length===1;
+      const use=(next,focusSelector)=>{
+        if(!next||!selectable(next))return;
+        member.route_id=next.route_id;
+        if(!next.efforts?.includes(member.effort))member.effort='';
+        render(index,focusSelector);
+      };
+      source.addEventListener('change',()=>use(sources.get(source.value)?.find(selectable),'.director-source'));
+      model.addEventListener('change',()=>use(byId.get(model.value)));
+      effort.addEventListener('change',()=>{
+        member.effort=effort.value;
+        effort.classList.toggle('team-warning',Boolean(member.effort&&!levels.includes(member.effort)));
+        explain();
+      });
+      const actions=node('div','director-order');
+      function adjust(text,label,offset){
+        const b=action(text,()=>{
+          members.splice(index,1);
+          if(offset)members.splice(index+offset,0,member);
+          const next=Math.min(index+offset,members.length-1);
+          render(next);
+          if(offset){
+            const move=list.children[next]?.querySelector('[data-move="'+offset+'"]');
+            if(move&&!move.disabled)move.focus();
+          }
+        },'caption-button');
+        b.title=label+name;b.setAttribute('aria-label',label+name);b.dataset.move=String(offset);
+        b.disabled=index+offset<0||index+offset>=members.length;
+        actions.append(b);
+      }
+      adjust('↑','上移',-1);adjust('↓','下移',1);adjust('×','移除',0);
+      row.append(rank,source,model,effort,actions);list.append(row);
+    });
+    explain();
+    if(focusIndex!=null){
+      const row=list.children[focusIndex];
+      (row?.querySelector(focusSelector)||add).focus();
+      row?.scrollIntoView({block:'nearest'});
+    }
+  }
+  render();
+}
+function renderDirector(editor,message=''){
+  const {data,chatId,draft}=editor,modern=Boolean(data.templates?.length);
+  const owner=node('div','director-owner'),identity=node('div','director-identity');
+  identity.append(node('strong','',editor.owner),node('span','',editor.source),
+    node('span','',assistEnabled()?'总监建议已启用':'仅编辑模板，启用请选「总监建议」'));
+  owner.append(identity,node('span','director-scope',data.scope==='chat'?(chatId?'仅本聊天':'仅本草稿'):'全局模板'));
+  const grid=node('div','team-form-grid director-options');
+  const template=modern&&field(grid,'任务模板','directorTemplate',draft.template||'general',{
+    choices:data.templates.map(t=>[t.id,t.name])});
+  const mode=field(grid,'运行模式','directorMode',draft.mode,{choices:[['coordinate','仅统筹'],['participate','共同执行']]});
+  const budget=field(grid,'预算偏好','directorBudget',draft.budget,{choices:[['quality','完成度优先'],['balanced','平衡'],['save','节省优先']]});
+  const agents=modern&&field(grid,'子代理','directorSubagents',draft.subagents||'auto',{
+    choices:[['auto','按来源'],['allow','按需自开'],['external','优先外部成员']]});
+  const summary=node('div','director-summary'),hint=note(''),policy=note(''),method=note('');
+  method.id='directorMethod';policy.id='directorPolicy';summary.setAttribute('aria-live','polite');
+  hint.id='directorGuidance';
+  mode.setAttribute('aria-describedby',hint.id);budget.setAttribute('aria-describedby',hint.id);
+  summary.append(method,policy);
+  const tools=node('div','');
+  function explain(){
+    draft.mode=mode.value;draft.budget=budget.value;
+    const work=draft.mode==='coordinate'?'总监调度、监督和验收，成员执行。':'总监也可参与执行。';
+    const cost={save:'优先用已有额度。',balanced:'兼顾效果与费用。',quality:'优先完整交付，关键环节复核。'};
+    hint.textContent=work+cost[draft.budget];
+    if(modern){
+      draft.subagents=agents.value;
+      const auto=data.agent_policy;
+      const policyText={
+        auto:auto?.reason||(auto?.prefer_external?'优先外部成员。':'按当前总监来源决定是否自开子代理。'),
+        allow:'允许当前总监按需使用自带子代理，不额外限制同来源分工。',
+        external:'优先分给下方成员，减少总监自带子代理的额外用量。'
+      };
+      policy.textContent='子代理 · '+policyText[draft.subagents];
+    }
+  }
+  function changeTemplate(){
+    const item=modern&&data.templates.find(t=>t.id===template.value);
+    if(item)draft.template=item.id;
+    method.textContent=item?.description||'';
+    const expanded=Boolean(tools.querySelector('details')?.open);
+    const help=directorHelp(data,item,hint);
+    help.open=expanded;
+    tools.replaceChildren(help);
+  }
+  if(modern){
+    template.setAttribute('aria-describedby',method.id);template.addEventListener('change',changeTemplate);
+    agents.setAttribute('aria-describedby',policy.id);agents.addEventListener('change',explain);
+  }
+  mode.addEventListener('change',explain);budget.addEventListener('change',explain);
+  explain();changeTemplate();
+  const notes=node('label','team-field director-note','补充偏好与预算（可选）');
+  const input=node('textarea','text-input');input.id='directorNote';input.rows=1;input.maxLength=500;
+  input.value=draft.note;input.placeholder='如关键结论请独立复核，优先用订阅额度，额外付费先问我。';
+  input.addEventListener('input',()=>{draft.note=input.value;});notes.append(input);
+  const expanded=Boolean(directorBody.querySelector('.director-roster')?.open);
+  directorBody.replaceChildren(owner,grid,summary,notes);
+  directorMembers(directorBody,draft,data.routes,expanded);
+  directorBody.append(tools);
+  const reset=action('恢复推荐',()=>{
+    editor.draft=structuredClone(data.defaults);
+    editor.recommended=true;
+    renderDirector(editor,'已填入推荐设置，保存后生效。');
+    directorBody.scrollTop=0;
+    ($('directorTemplate')||$('directorMode')).focus();
+  },'caption-button');
+  reset.id='directorReset';reset.title='填入推荐模板、协作方式、预算及成员，保存后生效';
+  directorFooter.replaceChildren(directorNotice,reset);
+  if(data.scope==='chat'){
+    const follow=action('跟随全局',()=>saveDirector(editor,'chat',null),'caption-button');
+    follow.id='directorFollow';follow.title='移除单独模板，改用已保存的全局模板';
+    directorFooter.append(follow);
+  }
+  const global=action('保存为全局',()=>saveDirector(editor,'global',
+    editor.recommended&&JSON.stringify(draft)===JSON.stringify(data.defaults)?null:draft),
+    chatId||editor.composer?'secondary-button':'primary-button');
+  global.id='directorSaveGlobal';global.title='应用到所有跟随全局模板的聊天';directorFooter.append(global);
+  if(chatId||editor.composer){
+    const local=action(chatId?'仅用于本聊天':'仅用于本草稿',()=>saveDirector(editor,'chat',draft),'primary-button');
+    local.id='directorSaveChat';
+    local.title=chatId?'单独保存到此聊天，保留全局模板':'启用总监建议后随首条消息发送。刷新页面会丢失未发送的模板。';
+    directorFooter.append(local);
+  }
+  directorMessage(message||(editor.composer?'草稿模板仅在本窗口生效，刷新后丢失。':''));
+}
+function directorData(editor,data){
+  // An unsent conversation has a project-scoped composer object, not a server chat id.
+  const local=editor.composer?.teamAssistSettings;
+  editor.data=local?{...data,scope:'chat',settings:local}:data;
+  editor.draft=structuredClone(editor.data.settings);
+  editor.recommended=false;
+}
+async function saveDirector(editor,scope,settings){
+  if(editor.saving||editor!==directorEditor)return;
+  if(scope==='chat'&&!settings&&directorDirty()&&!confirm('放弃未保存的修改并跟随全局模板？'))return;
+  const focus=document.activeElement?.id;
+  editor.saving=true;directorBody.inert=true;directorFooter.inert=true;directorClose.disabled=true;
+  directorMessage('正在保存…');
+  try{
+    let data;
+    if(scope==='chat'&&editor.composer){
+      if(settings)editor.composer.teamAssistSettings=structuredClone(settings);
+      else delete editor.composer.teamAssistSettings;
+      data={...editor.data,settings:editor.data.global_settings,scope:'global'};
+    }else{
+      data=await api('/api/team/director',{...(editor.chatId?{chat_id:editor.chatId}:{}),
+        ...(editor.data.templates?editor.route:{}),scope,settings,revision:editor.data.revision});
+    }
+    if(editor!==directorEditor)return;
+    directorData(editor,data);
+    const message=scope==='global'?'全局模板已更新'+(editor.data.scope==='chat'?'，此处仍使用单独模板。':'。'):
+      !settings?'已跟随全局模板。':editor.chatId?'已保存到本聊天。':
+      '已存入本草稿。启用总监建议后首发带入，刷新页面会丢失草稿模板。';
+    renderDirector(editor,message);
+  }catch(error){
+    directorMessage('未保存。'+error.message,true);
+    if(!$('directorReload')){
+      const reload=action('重新读取',()=>{if(director.canClose())openDirector();},'caption-button');
+      reload.id='directorReload';directorFooter.append(reload);
+    }
+  }finally{
+    editor.saving=false;directorBody.inert=false;directorFooter.inert=false;directorClose.disabled=false;
+    if(editor===directorEditor)($(focus)||$('directorSaveChat')||directorClose).focus({preventScroll:true});
+  }
+}
+async function openDirector(){
+  const chatId=state.chat?.id;
+  const composer=!chatId&&state.project?composerDraft():null;
+  const route=state.provider&&state.model?{provider:state.provider,model:state.model}:{};
+  const editor=directorEditor={chatId,route,owner:modelDisplayName(state.provider,state.model)||state.model||'尚未选择模型',
+    source:state.provider?providerLabel(state.provider):''};
+  directorBody.replaceChildren(note('正在读取总监模板和成员目录，首次读取可能需要几秒…'));directorFooter.replaceChildren();
+  if(!director.open)director.showModal();
+  try{
+    const params=new URLSearchParams({...route,...(chatId?{chat_id:chatId}:{})});
+    const data=await api('/api/team/director'+(params.size?'?'+params:''));
+    if(editor!==directorEditor)return;
+    if(!data.settings){directorBody.replaceChildren(directorHelp(data));return;}
+    if(composer&&data.templates?.length)editor.composer=composer;
+    directorData(editor,data);
+    renderDirector(editor);
+    directorBody.scrollTop=0;
+    if(document.activeElement===directorClose||document.activeElement===director)
+      ($('directorTemplate')||$('directorMode')).focus({preventScroll:true});
+  }catch(error){
+    if(editor===directorEditor)directorBody.replaceChildren(node('p','team-error','总监模板暂不可用。'+error.message),
+      action('重新读取',openDirector));
+  }
+}
+$('teamDirectorPreview').addEventListener('click',()=>{closeModes();guarded(openDirector);});
 const settings=createDialog('settingsDialog','设置'),settingTabs=node('div','team-tabs'),general=node('section','team-general'),teamSettings=node('section','team-settings');
 settings.append(settingTabs,general,teamSettings);
 const settingsError=node('p','team-error');settingsError.setAttribute('role','alert');settingsError.hidden=true;teamSettings.append(settingsError);
@@ -278,7 +735,7 @@ function setSettingsPage(name){
   if(name==='team'&&!config.data)loadSettings({followSelection:true});
 }
 settingTabs.setAttribute('role','tablist');settingTabs.setAttribute('aria-label','设置分类');
-for(const [key,label]of[['general','常规'],['team','项目组']]){const b=action(label,()=>setSettingsPage(key),'team-tab');b.dataset.page=key;b.setAttribute('role','tab');b.setAttribute('aria-controls',key==='general'?'settingsGeneralPage':'settingsTeamPage');settingTabs.append(b);}
+for(const [key,label]of[['general','常规'],['team','项目托管']]){const b=action(label,()=>setSettingsPage(key),'team-tab');b.dataset.page=key;b.setAttribute('role','tab');b.setAttribute('aria-controls',key==='general'?'settingsGeneralPage':'settingsTeamPage');settingTabs.append(b);}
 general.id='settingsGeneralPage';teamSettings.id='settingsTeamPage';general.setAttribute('role','tabpanel');teamSettings.setAttribute('role','tabpanel');
 function openExisting(fn){
   if(!settings.canClose())return;
@@ -302,22 +759,78 @@ maintenance.addEventListener('click',event=>{
   settings.close();
   closeSidebar();
 },true);
+const runPrefs=node('details','team-fold');
+runPrefs.id='runPreferences';
+general.append(runPrefs);
+function renderRunPreferences(){
+  const prefs=state.runPreferences;
+  runPrefs.replaceChildren();runPrefs.open=false;
+  if(!prefs){runPrefs.hidden=true;return;}
+  runPrefs.hidden=false;
+  const summary=node('summary'),value=node('span','team-fold-value');
+  summary.append(node('span','','普通任务与默认来源'),value,icon('chevron'));
+  runPrefs.append(summary);
+  const limit=field(runPrefs,'同时执行的普通任务数','ordinaryParallelLimit',prefs.parallel_limit,
+    {type:'number',placeholder:'不设上限',min:1,step:1});
+  runPrefs.append(note('留空不设上限。普通对话、子任务和手动接续共用名额。调整后正在运行的任务会继续，项目组单独调度。'),
+    node('h4','','排除自动选择'),note('勾选后，新对话不会自动使用这些来源。仍可手动选择，已有对话和托管配置不变。取消勾选可恢复原默认模型。'));
+  const list=node('div','run-source-list'),boxes=new Map();
+  const excluded=prefs.exclude_auto_sources||[];
+  for(const p of state.providers){
+    const label=node('label'),box=node('input');
+    box.type='checkbox';box.checked=excluded.includes(p.id);box.value=p.id;
+    boxes.set(p.id,box);label.append(box,node('span','',p.label||p.id));list.append(label);
+  }
+  const result=node('span','field-hint');result.setAttribute('role','status');
+  const save=action('保存',async()=>{
+    if(!limit.reportValidity())return;
+    const number=limit.value===''?null:Number(limit.value);
+    if(number!==null&&(!Number.isSafeInteger(number)||number<1)){result.textContent='请留空或输入正整数。';return;}
+    const ids=excluded.filter(id=>!boxes.has(id));
+    for(const [id,box] of boxes)if(box.checked)ids.push(id);
+    save.disabled=true;limit.disabled=true;for(const box of boxes.values())box.disabled=true;
+    result.textContent='正在保存…';
+    try{
+      const data=await api('/api/run-preferences',{previous:prefs,parallel_limit:number,exclude_auto_sources:ids});
+      state.runPreferences=data.run_preferences;Object.assign(prefs,data.run_preferences);
+      state.defaultProvider=data.default.provider;state.defaultModel=data.default.model;state.defaultModelSource=data.default.source;
+      if(!state.chat&&!selection()&&(excludedFromDefaults(state.provider)||!state.provider)){
+        applyDefaultSelection();updateComposer();
+      }
+      value.textContent=describe(state.runPreferences);
+      result.textContent=data.default.provider?'已保存':'已保存，新对话需手动选择模型。';
+    }catch(error){result.textContent=error.message||'未能保存设置。';}
+    finally{save.disabled=false;limit.disabled=false;for(const box of boxes.values())box.disabled=false;}
+  });
+  function describe(p){return (p.parallel_limit?'并发 '+p.parallel_limit:'不限并发')+(p.exclude_auto_sources?.length?' · 已排除 '+p.exclude_auto_sources.length+' 个来源':'');}
+  value.textContent=describe(prefs);
+  const actions=node('div','team-actions');actions.append(save,result);
+  runPrefs.append(list,actions);
+}
+function settingsLink(label,glyph,open){
+  const b=button(label,glyph,()=>guarded(()=>openExisting(open)),'team-settings-link');
+  b.append(icon('chevron'));generalLinks.append(b);
+  return b;
+}
+function settingsCli(){
+  const sources=state.providers.filter(p=>sourceKind(p)!=='api');
+  return sources.find(p=>p.id===state.provider)||sources[0];
+}
+settingsLink('模型与来源','share',()=>openProviderSettings(state.provider));
+settingsLink('工作插件','plugins',openPlugins).id='openPlugins';
+settingsLink('界面配色','palette',openPalette);
+const cliSettings=settingsLink('CLI 设置','terminal',()=>{
+  const source=settingsCli();
+  if(source)return openCliSettings(source.id);
+});
+cliSettings.id='cliSettingsButton';
 function renderGeneral(){
+  renderRunPreferences();
   maintenance.open=false;
   $('openHandoff').disabled=!state.chat?.id||state.chat.origin==='delegation';
-  generalLinks.replaceChildren();
-  const link=(label,glyph,open)=>{
-    const b=button(label,glyph,()=>guarded(()=>openExisting(open)),'team-settings-link');
-    b.append(icon('chevron'));generalLinks.append(b);
-  };
-  link('模型与来源','share',()=>openProviderSettings(state.provider));
-  link('工作插件','plugins',openPlugins);
-  link('界面配色','palette',openPalette);
-  const sources=state.providers.filter(p=>sourceKind(p)!=='api');
-  const cli=sources.find(p=>p.id===state.provider)||sources[0];
-  if(cli)link('CLI 设置','terminal',()=>openCliSettings(cli.id));
+  cliSettings.hidden=!settingsCli();
 }
-function unsaved(){return !config.dirty||window.confirm('项目组设置有未保存的修改。放弃这些修改？');}
+function unsaved(){return !config.dirty||window.confirm('托管设置有未保存的修改。放弃这些修改？');}
 settings.canClose=()=>!config.busy&&unsaved();
 settings.addEventListener('cancel',e=>{if(!settings.canClose())e.preventDefault();});
 settings.addEventListener('close',()=>{if(!settings.open&&!config.busy){config.data=null;config.dirty=false;config.serial++;}});
@@ -332,11 +845,11 @@ function updateSummaries(){
   const bindings=boundRoutes(),routes=new Set([...config.selected,...bindings]);
   const limits=['teamMaxCash','teamMaxRuntime','teamMaxSteps'].filter(id=>$(id)?.value.trim());
   const roles=Object.keys(config.roles).length;
-  $('teamRolesGroupValue').textContent=roles?'已配置 '+roles+' 个岗位':'按需分工';
+  $('teamRolesGroupValue').textContent=[roles?'已配置 '+roles+' 个岗位':'按需分工',$('teamReviewPolicy')?.value==='upstream'?'不同上游审核':''].filter(Boolean).join(' · ');
   const hint=$('teamPoolHelp');
   if(hint)hint.textContent=routes.size?'依次采用任务指定、岗位绑定或自动选型。取消勾选会解除岗位绑定。':'未额外选择模型，成员沿用负责人模型。';
   $('teamRoutesGroupValue').textContent=routes.size?'已选 '+routes.size+' 个':'跟随负责人';
-  $('teamBudgetGroupValue').textContent=limits.length?'已设 '+limits.length+' 项':'未设置';
+  $('teamBudgetGroupValue').textContent=[limits.length?'已设 '+limits.length+' 项':'', $('teamUnknownCost')?.value==='pause'?'费用未知暂停':''].filter(Boolean).join(' · ')||'未设置';
 }
 function showSettingsError(error){
   settingsError.textContent=error.message||String(error);settingsError.hidden=false;
@@ -351,14 +864,14 @@ function revealSetting(input){
 }
 function settingsEdited(event){
   if(!settingsBody.contains(event.target)||!event.target.matches('input,select')||
-      ['teamSettingsScope','teamPresetSelect','teamRouteSearch'].includes(event.target.id))return;
+      event.target.closest('.team-route-filters')||['teamSettingsScope','teamPresetSelect','teamRouteSearch'].includes(event.target.id))return;
   config.dirty=true;updateUseButton();$('teamSettingsSaved').textContent='未保存';updateSummaries();
 }
 settingsBody.addEventListener('input',settingsEdited);
 settingsBody.addEventListener('change',settingsEdited);
 async function loadSettings({followSelection=false}={}){
   const serial=++config.serial;
-  config.scores=null;settingsError.hidden=true;settingsBody.replaceChildren(note('正在读取项目组设置…'));
+  config.scores=null;settingsError.hidden=true;settingsBody.replaceChildren(note('正在读取托管设置…'));
   try{
     const data=await loadCatalogue(config.scope,true);
     if(serial!==config.serial||!settings.open)return;
@@ -416,7 +929,7 @@ async function useConfig(){
 function captureSettings(){const route=$('teamCoordinator').value,effort=$('teamCoordinatorEffort').value,runtime=optionalNumber('teamMaxRuntime');
 const owner=config.data.coordinator||{};
 const coordinator=configuredID(owner)===route&&(owner.effort||'')===effort?structuredClone(owner):{...(route?{route_id:route}:{}),...(effort?{effort}:{})};
-return {strategy:$('teamStrategy').value,delivery_policy:$('teamDeliveryPolicy').value,review_policy:$('teamReviewPolicy').value,workspace_policy:$('teamWorkspacePolicy').value,coordinator,allowed_routes:[...new Set([...config.selected,...boundRoutes()])],role_bindings:roleBindings(),route_profiles:structuredClone(config.profiles),max_cash:optionalNumber('teamMaxCash'),cash_currency:$('teamCashCurrency').value,max_runtime:runtime==null?null:runtime*60,max_steps:optionalNumber('teamMaxSteps')};}
+return {strategy:$('teamStrategy').value,delivery_policy:$('teamDeliveryPolicy').value,review_policy:$('teamReviewPolicy').value,use_role_scores:$('teamRoleScores').value==='yes',pause_on_unknown_cost:$('teamUnknownCost').value==='pause',workspace_policy:$('teamWorkspacePolicy').value,coordinator,allowed_routes:[...new Set([...config.selected,...boundRoutes()])],role_bindings:roleBindings(),route_profiles:structuredClone(config.profiles),max_cash:optionalNumber('teamMaxCash'),cash_currency:$('teamCashCurrency').value,max_runtime:runtime==null?null:runtime*60,max_steps:optionalNumber('teamMaxSteps')};}
 function invalidSetting(container=settingsBody){
   const invalid=[...container.querySelectorAll('input')].find(input=>!input.checkValidity());
   if(invalid){revealSetting(invalid);invalid.reportValidity();}
@@ -501,12 +1014,18 @@ function searchModels(select,label){
   const dialog=createDialog('teamModelSearchDialog','选择'+label),query=node('input','text-input');
   query.type='search';query.placeholder='搜索模型、来源或调用方式';query.setAttribute('aria-label',query.placeholder);
   const list=node('div','team-search-results');
-  dialog.append(query,list);dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  dialog.append(routeFilters('teamSearchFilters'),query,list);syncRouteFilters();
+  config.paintSearch=render;
+  dialog.addEventListener('close',()=>{
+    if(config.paintSearch===render)config.paintSearch=null;
+    dialog.remove();
+  },{once:true});
   function render(){
     const terms=query.value.toLowerCase().trim().split(/\s+/);
     list.replaceChildren();
     for(const option of select.options){
       const route=config.routeMap.get(option.value);
+      if(route&&!routeInFilter(route))continue;
       const detail=route?[routeDescription(route,true),!editorAvailable(route)?'暂不可用':route.catalog_notice].filter(Boolean).join(' · '):'';
       if(!terms.every(q=>[option.text,option.title,detail,option.value].join(' ').toLowerCase().includes(q)))continue;
       const row=action('',()=>{
@@ -545,8 +1064,9 @@ function modelSetting(grid,label,id,current,automatic){
       Number(config.selected.has(b.route_id))-Number(config.selected.has(a.route_id))||
       (a.provider_label||a.provider||'').localeCompare(b.provider_label||b.provider||'','zh-CN',{numeric:true}));
     for(const route of bySource){
+      if(route.route_id!==value&&!routeInFilter(route))continue;
       const source=route.provider_label||route.provider||'其他';
-      const groupName=!editorAvailable(route)?'暂不可用':route.catalog_notice||(config.selected.has(route.route_id)?'成员模型':source+' · '+executionName(route));
+      const groupName=!routeInFilter(route)?'当前选择':!editorAvailable(route)?'暂不可用':route.catalog_notice||(config.selected.has(route.route_id)?'成员模型':source+' · '+executionName(route));
       if(!groups.has(groupName)){const group=node('optgroup');group.label=groupName;groups.set(groupName,group);select.append(group);}
       const option=new Option(routeName(route),route.route_id);
       option.title=[route.model,source,routeDescription(route,true),route.catalog_notice].filter(Boolean).join(' · ');
@@ -554,7 +1074,7 @@ function modelSetting(grid,label,id,current,automatic){
       groups.get(groupName).append(option);
     }
     if(value&&!routeById(value))select.append(new Option(value+' · 未在目录中',value));
-    select.value=value;find.hidden=config.routes.length<=8;describe();
+    select.value=value;find.hidden=config.routes.length<=8&&!cliSources().length;describe();
   }
   select.addEventListener('change',describe);refresh(current);
   config.refreshModels.push(()=>refresh());
@@ -563,25 +1083,90 @@ function modelSetting(grid,label,id,current,automatic){
 function refreshModelOptions(){
   for(const refresh of config.refreshModels)refresh();
 }
-function cliAction(section){
-  const sources=state.providers.filter(p=>sourceKind(p)==='cli'&&p.models_loaded===false&&eligiblePickerSource(p));
-  if(!sources.length)return;
-  const load=action('加载本机 CLI 模型',async()=>{
-    const scope=config.scope,serial=config.serial;
-    load.disabled=true;load.textContent='正在加载…';
-    try{
-      const results=await Promise.allSettled(sources.filter(p=>!p.models_loaded).map(p=>loadModelCatalog(p)));
-      const data=await api('/api/team/routes'+(scope?'?'+new URLSearchParams({project_id:scope}):''));
-      if(!settings.open||config.serial!==serial||!load.isConnected)return;
-      config.routes=data.routes;config.routeMap=new Map(config.routes.map(r=>[r.route_id,r]));
-      config.listing.routes=config.routes;
-      refreshModelOptions();config.paintPool();decorateProvider();
-      const failed=results.find(r=>r.status==='rejected');
-      if(failed)throw failed.reason;
-      load.remove();
-    }finally{load.disabled=false;load.textContent='加载本机 CLI 模型';}
-  },'caption-button');
-  load.id='teamLoadCli';load.title=sources.map(p=>p.label||p.id).join('、');section.append(load);
+const routeKinds=[['','全部'],['cli','CLI 订阅'],['api','API'],['cli_api','CLI + API'],['selected','已选']];
+function routeKind(r){
+  return r.source_kind||sourceKind(state.providers.find(p=>p.id===r.provider)||r);
+}
+function routeInFilter(route){
+  const {kind,source}=config.filter;
+  if(source&&route.provider!==source)return false;
+  if(kind==='selected')return config.selected.has(route.route_id)||boundRoutes().includes(route.route_id)||
+    route.route_id===($('teamCoordinator')?.value??configuredID(config.data.coordinator));
+  return !kind||routeKind(route)===kind;
+}
+function cliSources(){
+  return state.providers.filter(p=>sourceKind(p)==='cli'&&p.configured!==false&&!p.picker_unavailable);
+}
+function syncRouteFilters(){
+  const {kind,source}=config.filter,names=new Map();
+  for(const p of cliSources())if(!kind||kind==='cli')names.set(p.id,p.label||p.id);
+  for(const r of config.routes){
+    if(kind&&kind!==routeKind(r))continue;
+    if(!names.has(r.provider)){
+      const label=r.provider_label||state.providers.find(p=>p.id===r.provider)?.label||r.provider;
+      names.set(r.provider,routeKind(r)==='cli_api'?label+' · '+executionName(r):label);
+    }
+  }
+  if(source&&!names.has(source))config.filter.source='';
+  const sorted=[...names].sort((a,b)=>a[1].localeCompare(b[1],'zh-CN',{numeric:true}));
+  const scope=cliSources().filter(p=>!config.filter.source||p.id===config.filter.source);
+  for(const bar of document.querySelectorAll('.team-route-filters')){
+    for(const b of bar.querySelectorAll('[data-kind]'))b.setAttribute('aria-pressed',String(b.dataset.kind===kind));
+    const select=bar.querySelector('select');
+    select.replaceChildren(new Option('全部来源',''),...sorted.map(([id,label])=>new Option(label,id)));
+    select.value=config.filter.source;select.hidden=kind==='selected';
+    const load=bar.querySelector('.team-cli-refresh');
+    load.hidden=!scope.length||!!kind&&kind!=='cli';
+    load.textContent=config.loadingCli?'加载中…':scope.some(p=>!p.models_loaded)?'加载 CLI':'刷新 CLI';
+    load.disabled=!!config.loadingCli;load.title=scope.map(p=>p.label||p.id).join('、');
+  }
+}
+function applyRouteFilters(){
+  syncRouteFilters();refreshModelOptions();config.paintPool?.();
+  config.paintSearch?.();
+}
+function routeFilters(id){
+  const bar=node('div','team-route-filters'),kinds=node('div','team-route-kinds');
+  bar.id=id;bar.setAttribute('role','group');bar.setAttribute('aria-label','筛选模型');
+  for(const [kind,label] of routeKinds){
+    const b=action(label,()=>{
+      if(config.filter.kind===kind&&!config.filter.source)return;
+      config.filter.kind=kind;config.filter.source='';applyRouteFilters();
+    },'team-kind');
+    b.dataset.kind=kind;kinds.append(b);
+  }
+  const source=node('select','text-input');
+  source.setAttribute('aria-label','按来源筛选');
+  source.addEventListener('change',()=>{
+    config.filter.source=source.value;applyRouteFilters();
+    if(cliSources().some(p=>p.id===source.value&&!p.models_loaded))guarded(loadTeamCli);
+  });
+  const load=action('加载 CLI',loadTeamCli,'caption-button team-cli-refresh');
+  if(id==='teamRouteFilters')load.id='teamLoadCli';
+  bar.append(kinds,source,load);return bar;
+}
+async function loadTeamCli(){
+  if(config.loadingCli||config.busy)return;
+  const filter=config.filter,scope=config.scope,serial=config.serial;
+  const sources=cliSources().filter(p=>!filter.source||p.id===filter.source);
+  const cold=sources.filter(p=>!p.models_loaded),targets=cold.length?cold:sources;
+  if(!targets.length)return;
+  const current=()=>settings.open&&config.filter===filter&&config.serial===serial;
+  config.loadingCli=true;syncRouteFilters();
+  try{
+    const results=await Promise.allSettled(targets.map(p=>loadModelCatalog(p,!cold.length)));
+    if(!current())return;
+    const data=await api('/api/team/routes'+(scope?'?'+new URLSearchParams({project_id:scope}):''));
+    if(!current()||config.busy)return;
+    config.routes=data.routes;config.routeMap=new Map(config.routes.map(r=>[r.route_id,r]));
+    config.listing.routes=config.routes;
+    for(const [key] of catalogues)if(key!==scope)catalogues.delete(key);
+    applyRouteFilters();decorateProvider();
+    const failed=results.flatMap((r,i)=>r.status==='rejected'?[targets[i].label||targets[i].id]:[]);
+    if(failed.length)toast(failed.join('、')+' 加载失败，请检查 CLI 登录后重试');
+  }finally{
+    if(current()){config.loadingCli=false;syncRouteFilters();}
+  }
 }
 function reasoningSetting(grid,id,select,kind,stored){
   const level=field(grid,'思考强度',id,'',{choices:[]});
@@ -599,7 +1184,7 @@ function memberLabels(id){
   return ROLE_INFO.filter(([role])=>config.roles[role]?.route_id===id).map(([,name])=>name);
 }
 function renderMemberPool(section){
-  cliAction(section);
+  section.append(routeFilters('teamPoolFilters'));
   const search=field(section,'可供成员使用的模型','teamRouteSearch','',{type:'search',placeholder:'搜索模型、来源、调用方式或账户'});
   const list=node('div','team-route-list'),editor=node('div','team-route-editor');
   list.id='teamRouteList';editor.id='teamRouteEditor';editor.hidden=true;
@@ -608,7 +1193,7 @@ function renderMemberPool(section){
     const terms=search.value.trim().toLowerCase().split(/\s+/);
     const matches=text=>terms.every(q=>text.toLowerCase().includes(q));
     const pool=new Set([...config.selected,...boundRoutes()]);
-    const rows=[...config.routes].sort((a,b)=>Number(pool.has(b.route_id))-Number(pool.has(a.route_id))||
+    const rows=config.routes.filter(routeInFilter).sort((a,b)=>Number(pool.has(b.route_id))-Number(pool.has(a.route_id))||
       Number(!editorAvailable(a))-Number(!editorAvailable(b)));
     list.replaceChildren();
     for(const route of rows){
@@ -629,6 +1214,7 @@ function renderMemberPool(section){
           }
         }
         config.dirty=true;refreshModelOptions();updateSummaries();$('teamSettingsSaved').textContent='未保存';
+        if(config.filter.kind==='selected')render();
       });
       const body=node('span','team-route-name'),title=node('strong','',routeName(route));
       body.append(title,node('small','team-route-description',routeDescription(route,true)));
@@ -638,7 +1224,8 @@ function renderMemberPool(section){
       list.append(row);
     }
     for(const id of pool){
-      if(routeById(id)||!matches(id))continue;
+      if(routeById(id)||!matches(id)||config.filter.source||
+          (config.filter.kind&&config.filter.kind!=='selected'))continue;
       const label=node('label','team-route-choice team-route-missing'),check=node('input');
       check.type='checkbox';check.checked=true;check.value=id;
       check.addEventListener('change',()=>{
@@ -663,18 +1250,27 @@ function renderSettings(){
   const scope=field(grid,'应用范围','teamSettingsScope',config.scope,{choices:scopeOptions()});
   scope.addEventListener('change',()=>{if(!unsaved()){scope.value=config.scope;return;}config.scope=scope.value;config.editor=null;loadSettings();});
   renderPresetSelect(grid);
+  config.filter={kind:'',source:''};config.loadingCli=false;
+  grid.append(routeFilters('teamRouteFilters'));
   const owner=data.coordinator||{};
   const coordinator=modelSetting(grid,'负责人模型','teamCoordinator',configuredID(owner),'自动选择负责人');
   reasoningSetting(grid,'teamCoordinatorEffort',coordinator,'owner',owner.effort||'');
-  coordinator.addEventListener('change',()=>config.paintPool?.());
+  coordinator.addEventListener('change',()=>{
+    if(config.filter.kind==='selected')refreshModelOptions();
+    config.paintPool?.();
+  });
   const lead=node('p','team-lead-duty','负责人确认目标、决定分工、验收成果并向你交付。');
   grid.append(lead);
   const delivery=field(grid,'交付方式','teamDeliveryPolicy',data.delivery_policy||'classic',{choices:Object.entries(deliveryLabels)});
   field(grid,'选型偏好','teamStrategy',data.strategy||'balanced',{choices:[['balanced','平衡质量与成本'],['quality','质量优先'],['cash','现金支出优先'],['subscription','节约订阅额度'],['time','交付时间优先']]});
   describeChoice(delivery,'teamDeliveryHelp',deliveryHelp,basics);
   const roles=settingSection('teamRolesGroup','分工与审核'),policy=node('div','team-form-grid');roles.append(policy);
-  field(policy,'审核方式','teamReviewPolicy',data.review_policy||'adaptive',{choices:[['adaptive','按需审核'],['independent','独立成员审核'],['self','执行者自检'] ]});
+  const review=field(policy,'审核方式','teamReviewPolicy',data.review_policy||'adaptive',{choices:[['adaptive','按需审核'],['independent','独立成员审核'],['upstream','不同上游审核'],['self','执行者自检']]});
+  const upstreamHint=note('按执行时登记的上游名称核对。已识别的官方 API 可用运营方名称，CLI 和中转请在「成员模型与来源」填写已知上游。上游相同或无法判断时不会派发该审查。');
+  const showUpstream=()=>{upstreamHint.hidden=review.value!=='upstream';};
+  review.addEventListener('change',showUpstream);showUpstream();roles.append(upstreamHint);
   field(policy,'工作目录','teamWorkspacePolicy',data.workspace_policy||'shared',{choices:[['shared','共享目录，按冲突协调'],['serial','共享目录，串行写入']]});
+  field(policy,'岗位历史评分','teamRoleScores',data.use_role_scores===false?'no':'yes',{choices:[['yes','满 3 个有效样本后参与排序'],['no','只展示，不参与排序']]});
   renderRoles(roles);
   roles.addEventListener('toggle',()=>{
     if(roles.open&&roles.isConnected&&!config.scores&&config.scoresRequest!==config.serial)loadScores(config.serial);
@@ -683,7 +1279,9 @@ function renderSettings(){
 const budgets=settingSection('teamBudgetGroup','预算'),budgetGrid=node('div','team-form-grid');budgets.append(budgetGrid);
 field(budgetGrid,'现金预算（含估算）','teamMaxCash',data.max_cash,{type:'number',placeholder:'不设置',min:0,step:'any'});field(budgetGrid,'币种','teamCashCurrency',data.cash_currency||'CNY',{choices:[['CNY','CNY · 人民币'],['USD','USD · 美元'],['EUR','EUR · 欧元']]});
 field(budgetGrid,'累计时间（分钟）','teamMaxRuntime',data.max_runtime==null?'':Number(data.max_runtime)/60,{type:'number',placeholder:'不设置',min:0.01,step:'any'});field(budgetGrid,'模型步骤数','teamMaxSteps',data.max_steps,{type:'number',placeholder:'不设置',min:1,step:1});
-  renderPresetSettings();updateSummaries();
+  field(budgetGrid,'计费请求费用未知时','teamUnknownCost',data.pause_on_unknown_cost?'pause':'allow',{choices:[['allow','显示提醒，继续派发'],['pause','暂停派发新成员']]});
+  budgets.append(note('按用量计费的请求无法定价，或运行已结束却没回报用量时，可暂停新派发。负责人和在途成员继续运行，订阅消耗单列。'));
+  renderPresetSettings();syncRouteFilters();updateSummaries();
   for(const id of expanded)if($(id))$(id).open=true;
   const footer=node('div','dialog-footer'),saved=node('span','field-hint');
   saved.id='teamSettingsSaved';saved.setAttribute('role','status');
@@ -743,7 +1341,7 @@ function projectProfiles(profiles,base){
   }
   return result;
 }
-async function saveSettings(){if(config.busy||invalidSetting())return;const draftName=$('teamPresetName').value;config.busy=true;settingsError.hidden=true;const controls=[...settingsBody.querySelectorAll('button,input,select')],disabled=controls.map(e=>e.disabled);controls.forEach(e=>e.disabled=true);try{const patch={revision:config.base.revision,...captureSettings()};if(config.scope)for(const key of Object.keys(patch)){if(key!=='revision'&&JSON.stringify(patch[key])===JSON.stringify(config.base[key]))delete patch[key];}if(config.scope&&patch.route_profiles)patch.route_profiles=projectProfiles(patch.route_profiles,config.base);const result=await api('/api/team/settings',{...(config.scope?{project_id:config.scope}:{}),settings:patch});config.base=structuredClone(result.settings||result);config.data=structuredClone(config.base);config.routes=Array.isArray(result.routes)?result.routes:config.routes;config.selected=new Set(config.data.allowed_routes||[]);config.profiles=structuredClone(config.data.route_profiles||{});config.roles=structuredClone(config.data.role_bindings||{});const cached=catalogues.get(config.scope);if(cached?.data)Object.assign(cached.data,{settings:config.base,routes:config.routes});refreshActiveTeam();config.dirty=!!draftName.trim();renderSettings();$('teamPresetName').value=draftName;$('teamSettingsSaved').textContent=config.dirty?'已保存设置，预设未保存':'已保存';toast('项目组设置已保存');}catch(error){showSettingsError(error);if(error.status===409)settingsError.textContent='设置已被其他窗口更新；你的输入仍保留。请重新读取后合并，未自动覆盖。';}finally{config.busy=false;controls.forEach((e,i)=>e.disabled=disabled[i]);}}
+async function saveSettings(){if(config.busy||invalidSetting())return;const draftName=$('teamPresetName').value;config.busy=true;settingsError.hidden=true;const controls=[...settingsBody.querySelectorAll('button,input,select')],disabled=controls.map(e=>e.disabled);controls.forEach(e=>e.disabled=true);try{const patch={revision:config.base.revision,...captureSettings()};if(config.scope)for(const key of Object.keys(patch)){if(key!=='revision'&&JSON.stringify(patch[key])===JSON.stringify(config.base[key]))delete patch[key];}if(config.scope&&patch.route_profiles)patch.route_profiles=projectProfiles(patch.route_profiles,config.base);const result=await api('/api/team/settings',{...(config.scope?{project_id:config.scope}:{}),settings:patch});config.base=structuredClone(result.settings||result);config.data=structuredClone(config.base);config.routes=Array.isArray(result.routes)?result.routes:config.routes;config.selected=new Set(config.data.allowed_routes||[]);config.profiles=structuredClone(config.data.route_profiles||{});config.roles=structuredClone(config.data.role_bindings||{});const cached=catalogues.get(config.scope);if(cached?.data)Object.assign(cached.data,{settings:config.base,routes:config.routes});refreshActiveTeam();config.dirty=!!draftName.trim();renderSettings();$('teamPresetName').value=draftName;$('teamSettingsSaved').textContent=config.dirty?'已保存设置，预设未保存':'已保存';toast('托管设置已保存');}catch(error){showSettingsError(error);if(error.status===409)settingsError.textContent='设置已被其他窗口更新；你的输入仍保留。请重新读取后合并，未自动覆盖。';}finally{config.busy=false;controls.forEach((e,i)=>e.disabled=disabled[i]);}}
 function refreshActiveTeam(){
   if(!config.scope&&state.project?.id){
     const project=state.project.id;catalogues.delete(project);
@@ -753,10 +1351,14 @@ function refreshActiveTeam(){
 async function restoreInheritance(){if(config.busy||!config.scope||!unsaved())return;config.busy=true;settingsError.hidden=true;try{const result=await api('/api/team/settings',{project_id:config.scope,settings:{revision:config.data.revision,inherit:config.data.overrides||[]}});config.data=result.settings||result;config.base=structuredClone(config.data);config.routes=result.routes||config.routes;const cached=catalogues.get(config.scope);if(cached?.data)Object.assign(cached.data,{settings:config.base,routes:config.routes});config.selected=new Set(config.data.allowed_routes||[]);config.profiles=structuredClone(config.data.route_profiles||{});config.roles=structuredClone(config.data.role_bindings||{});config.dirty=false;renderSettings();refreshActiveTeam();$('teamSettingsSaved').textContent='当前项目已恢复继承全局设置';}catch(error){showSettingsError(error);}finally{config.busy=false;}}
 function openSettings(page='general'){if(settings.open){setSettingsPage(page);return;}renderGeneral();config.scope=state.project?.id||'';config.data=null;config.dirty=false;settingsError.hidden=true;if(!settings.open)settings.showModal();setSettingsPage(page);}
 
-const panel=createDialog('projectTeamDialog','项目组'),panelHeader=node('div','team-overview-head'),panelStatus=node('p','field-hint'),panelActions=node('div','team-actions'),panelTabs=node('div','team-tabs'),panelBody=node('div','team-content'),panelError=node('p','team-error');panelError.setAttribute('role','alert');panelError.hidden=true;panelHeader.append(panelStatus,panelActions);panel.append(panelHeader,panelTabs,panelError,panelBody);
-panelTabs.setAttribute('role','tablist');panelTabs.setAttribute('aria-label','项目组工作视图');
+const panel=createDialog('projectTeamDialog','任务记录'),panelHeader=node('div','team-overview-head'),panelStatus=node('p','field-hint'),panelActions=node('div','team-actions'),panelTabs=node('div','team-tabs'),panelBody=node('div','team-content'),panelError=node('p','team-error');panelError.setAttribute('role','alert');panelError.hidden=true;panelHeader.append(panelStatus,panelActions);panel.append(panelHeader,panelTabs,panelError,panelBody);
+panelTabs.setAttribute('role','tablist');panelTabs.setAttribute('aria-label','托管任务记录');
 for(const [key,label]of[['tasks','任务与分工'],['messages','合作记录'],['artifacts','成果与验收'],['review','评价与历史'],['cost','成本与用量']]){const b=action(label,()=>{view.tab=key;renderTeam();},'team-tab');b.dataset.tab=key;b.setAttribute('role','tab');panelTabs.append(b);}
-const trigger=button('项目组','share',()=>guarded(openTeam),'toolbar-button');trigger.id='openProjectTeam';trigger.hidden=true;trigger.title='查看项目组的分工、协作和交付证据';$('openDelegations')?.parentElement?.prepend(trigger);
+const trigger=button('','share',()=>guarded(openTeam),'toolbar-button');
+trigger.id='openProjectTeam';trigger.hidden=true;
+trigger.append(node('span','team-records-label','任务记录'));
+trigger.title='查看已托管任务的分工、协作和交付';trigger.setAttribute('aria-label','任务记录');
+$('openDelegations')?.parentElement?.prepend(trigger);
 function teamSnapshot(chat){return chat?.team&&typeof chat.team==='object'?chat.team:null;}
 function contextChanged(){
   if(state.chat&&!selectionWrites.has(selectionKey()))selections.set(selectionKey(),savedSelection(state.chat));
@@ -768,7 +1370,7 @@ function contextChanged(){
     view.scores=null;view.scoresLoading=false;view.paintKey=null;view.scoreRequest=null;
     if(panel.open){panelBody.replaceChildren();refreshTeam();}
   }else if(teamSnapshot(state.chat))view.team=teamSnapshot(state.chat);
-  trigger.hidden=!(id&&(view.team||state.chat?.team_id||composerMode()==='team'));
+  trigger.hidden=!(id&&(view.team||state.chat?.team_id));
   if(panel.open)renderTeam(false);
   schedulePoll();
 }
@@ -792,28 +1394,109 @@ async function refreshTeam(){
   });
   return request.promise;
 }
+// An active team may be between attempts. A failed owner cannot wake
+// itself, but remaining workers still need their receipts collected.
+function failedOwner(team){
+  const owner=team?.coordinator;
+  if(team?.status!=='active'||!owner?.run_id)return '';
+  const run=team.cost?.runs?.find(r=>r.run_id===owner.run_id);
+  const saved=!run&&owner.message_id&&state.chat?.messages?.find(m=>m.id===owner.message_id&&m.role==='assistant');
+  if((run?.status||saved?.status)!=='error')return '';
+  const busy=t=>['starting','running','stopping'].includes(t.status);
+  if(team.cost?.active_runs>0||team.tasks?.some(t=>busy(t)||t.attempts?.some(busy)))return 'members';
+  return team.cost?.active_runs===0?'idle':'checking';
+}
 function schedulePoll(){
   clearTimeout(view.poll);
   const active=state.chat?.team?.status;
   if(!state.chat||view.controlling||['completed','cancelled'].includes(active))return;
+  if(failedOwner(state.chat.team)==='idle'&&!state.runs.has(state.chat.id))return;
   if((panel.open&&view.team)||(selection()&&active==='active'&&!state.runs.has(state.chat.id))){
     view.poll=setTimeout(refreshTeam,2500);
   }
 }
 async function openTeam(){view.chatId=state.chat?.id||'';if(!view.chatId)return;view.team=teamSnapshot(state.chat)||view.team;if(!panel.open)panel.showModal();renderTeam();await refreshTeam();}
 panel.addEventListener('close',()=>{view.serial++;schedulePoll();});
-async function controlTeam(actionName){const id=state.chat?.id;if(!id)return;if(actionName==='cancel'&&!window.confirm('停止这个项目组的当前工作？已完成的产物和证据会保留。'))return;view.controlling=true;view.serial++;clearTimeout(view.poll);panelActions.querySelectorAll('button').forEach(b=>b.disabled=true);try{const result=await api('/api/team',{chat_id:id,action:actionName,args:{}});if(state.chat?.id!==id)return;view.team=result.team||result;state.chat.team=view.team;if(actionName==='resume'){const loaded=await api('/api/chat?'+new URLSearchParams({id}));if(state.chat?.id!==id)return;state.chat.team_selection=loaded.chat.team_selection;restoreMode(state.chat);renderProvider();}renderTeam();}catch(error){panelError.textContent=error.message;panelError.hidden=false;}finally{view.controlling=false;panelActions.querySelectorAll('button').forEach(b=>b.disabled=false);schedulePoll();}}
+async function controlTeam(actionName,args={}){
+  const id=state.chat?.id,previousRun=view.team?.coordinator?.run_id;
+  if(!id||view.controlling)return;
+  if(actionName==='cancel'&&!window.confirm('停止这个项目组的当前工作？已完成的产物和证据会保留。'))return;
+  view.controlling=true;view.serial++;clearTimeout(view.poll);panelError.hidden=true;
+  panelActions.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{
+    const result=await api('/api/team',{chat_id:id,action:actionName,args});
+    if(state.chat?.id!==id)return;
+    view.team=result.team||result;state.chat.team=view.team;
+    if(actionName==='resume'){
+      const run=view.team?.coordinator?.run_id;
+      if(run&&run!==previousRun&&!state.runs.has(id))startPolling(run,id);
+      const loaded=await api('/api/chat?'+new URLSearchParams({id}));
+      if(state.chat?.id!==id)return;
+      state.chat.team_selection=loaded.chat.team_selection;state.chat.team_assist=loaded.chat.team_assist;restoreMode(state.chat);renderProvider();
+    }
+    renderTeam();
+  }catch(error){panelError.textContent=error.message;panelError.hidden=false;}
+  finally{view.controlling=false;panelActions.querySelectorAll('button').forEach(b=>b.disabled=false);schedulePoll();}
+}
 function taskLabel(id){if(!id)return '负责人';return (view.team?.tasks||[]).find(t=>t.id===id)?.title||id;}
+function taskReference(id){
+  if(!id||!view.team?.tasks?.some(t=>t.id===id))return node('span','',taskLabel(id));
+  const link=action(taskLabel(id),()=>{
+    view.tab='tasks';view.taskId=id;renderTeam();
+    const heading=panelBody.querySelector('.team-task-detail h3');
+    if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});heading.scrollIntoView({block:'nearest'});}
+  },'team-inline-link');
+  link.title='查看分工和执行记录';
+  return link;
+}
+function proposalsOf(team){return Array.isArray(team?.proposals)?team.proposals.filter(p=>p&&p.id):[];}
+function updateProposalCount(team){
+  const tab=panelTabs.querySelector('[data-tab="messages"]');
+  tab.querySelector('.team-pending-count')?.remove();
+  tab.removeAttribute('aria-description');
+  const count=proposalsOf(team).filter(p=>p.status==='open').length;
+  if(!count)return;
+  const badge=node('span','team-pending-count',count);
+  badge.title=count+' 条建议待负责人裁决';
+  badge.setAttribute('aria-hidden','true');tab.setAttribute('aria-description',badge.title);tab.append(badge);
+}
 function record(title,value){const row=node('div','team-record');row.append(node('span','team-record-label',title),node('div','team-record-value',textOf(value)||'未记录'));return row;}
+function teamAlerts(team){
+  const costs=team?.cost||{},messages=[];
+  if(costs.dispatch_paused)messages.push(costs.dispatch_pause_reason||'费用未知，已暂停新派发。');
+  else if(costs.metered_unknown_requests||costs.metered_runs_without_usage)messages.push('存在未能定价的按量计费请求或未回报用量，实际费用可能更高。');
+  const cfg=team?.settings||{},currency=cfg.cash_currency||'CNY';
+  const known=costs.cash?.find(item=>item.currency===currency)?.known_total;
+  if(cfg.max_cash>0&&Number.isFinite(known)&&known>=0.8*cfg.max_cash)
+    messages.push('已知费用 '+Number(known.toFixed(6))+' / '+cfg.max_cash+' '+currency+'（含估算，未计在途费用）。');
+  if(cfg.max_runtime>0&&costs.wall_seconds>=0.8*cfg.max_runtime)
+    messages.push(costs.wall_seconds>=cfg.max_runtime?'已达到累计时间预算。':'已用去至少 80% 的累计时间预算。');
+  return messages.join(' ');
+}
 function renderTeam(force=true){if(!panel.open)return;const typing=document.activeElement;if(typing&&panelBody.contains(typing)&&typing.matches('textarea,input'))return;
   const team=view.team;
   // Live elapsed time belongs to the cost tab. Ignore it while reading tasks.
-  const key=JSON.stringify([view.chatId,view.tab,view.taskId,team&&{...team,cost:view.tab==='cost'?team.cost:undefined}]);
+  const failure=failedOwner(team);
+  const alerts=teamAlerts(team);
+  const key=JSON.stringify([view.chatId,view.tab,view.taskId,failure,alerts,team&&{...team,cost:view.tab==='cost'?team.cost:undefined}]);
   if(!force&&view.paintKey===key)return;
   const sameTask=view.lastTab===view.tab&&view.lastTask===view.taskId&&view.lastChat===view.chatId;
   const attempts=sameTask?new Map([...panelBody.querySelectorAll('.team-attempt')].map(el=>[el.dataset.attempt,el.open])):null;
   panelBody.replaceChildren();panelActions.replaceChildren();view.paintKey=key;
-for(const b of panelTabs.children)b.setAttribute('aria-selected',String(b.dataset.tab===view.tab));if(!team){panelStatus.textContent='在模型选择中选择“项目组”，发送目标后开始。';panelBody.append(note('这里会保留任务分工、成员协作、产物和验收证据。'));return;}panelStatus.textContent=[team.goal,status(team.status)].filter(Boolean).join(' · ');if(!['completed','cancelled'].includes(team.status)){panelActions.append(action(team.status==='paused'?'继续派发':'暂停派发',()=>controlTeam(team.status==='paused'?'resume':'pause')),action('停止项目组',()=>controlTeam('cancel')));}panelActions.append(action('刷新',refreshTeam));
+  for(const b of panelTabs.children)b.setAttribute('aria-selected',String(b.dataset.tab===view.tab));
+  updateProposalCount(team);
+  if(!team){panelStatus.textContent='从模型旁的协作菜单选择「项目托管」，发送目标后即可查看记录。';panelBody.append(note('这里会保留任务分工、成员协作、产物和验收证据。'));return;}
+  const message={idle:'负责人执行失败，等待重试',members:'负责人执行失败，成员仍在运行',checking:'负责人执行失败，正在核对成员状态'};
+  panelStatus.textContent=[team.goal,message[failure]||status(team.status)].filter(Boolean).join(' · ');
+  if(!['completed','cancelled'].includes(team.status)){
+    if(failure==='idle')panelActions.append(action('重试负责人',()=>controlTeam('resume',{retry_run_id:team.coordinator.run_id})));
+    else panelActions.append(action(team.status==='paused'?'继续派发':'暂停派发',()=>controlTeam(team.status==='paused'?'resume':'pause')));
+    panelActions.append(action('停止项目组',()=>controlTeam('cancel')));
+  }
+  panelActions.append(action('刷新',refreshTeam));
+  if(alerts){
+    const banner=node('p','team-cost-warning',alerts);banner.setAttribute('role','status');panelBody.append(banner);
+  }
 if(view.tab==='tasks'||view.tab==='artifacts')renderDelivery(team.delivery);
 if(view.tab==='tasks')renderTasks(team);else if(view.tab==='messages')renderMessages(team);else if(view.tab==='artifacts')renderArtifacts(team);else if(view.tab==='review')renderReview(team);else renderCost(team);
   if(attempts)for(const row of panelBody.querySelectorAll('.team-attempt'))if(attempts.has(row.dataset.attempt))row.open=attempts.get(row.dataset.attempt);
@@ -839,6 +1522,31 @@ function appendScopeChange(container,task){
     change.classList.add('team-scope-change');container.append(change);
   }
 }
+function appendRequiredFiles(container,target){
+  if(!target.required_artifacts?.length)return;
+  const section=node('section','team-required-files');
+  section.append(node('h4','','必交文件 · '+target.required_artifacts.length));
+  for(const path of target.required_artifacts)section.append(node('code','',path));
+  container.append(section);
+}
+function appendContinuity(container,task,attempt){
+  const actual=attempt?.continuity,source=actual?.from_task_id??task.continue_from;
+  if(!actual&&!source)return;
+  const reused=actual?.status==='reused',fresh=actual?.status==='fresh';
+  const line=node('div','team-continuity');
+  line.append(node('strong','',reused?'沿用原会话':fresh?'新开会话':'计划接续'));
+  if(source)line.append(source===task.id?node('span','','本任务的上次尝试'):taskReference(source));
+  if(actual?.reason)line.append(node('span','team-continuity-reason',actual.reason));
+  container.append(line);
+}
+function collectionIssue(task){
+  if(task.status==='withdrawn')return '';
+  const latest=task.attempts?.at(-1), issue=latest?.result?.collection_issue||'';
+  if(!task.publication)return issue;
+  if(latest?.status==='returned'&&task.publication.execution_attempt_id!==latest.id)
+    return '下方是之前的交付，不能用于本次验收。'+(issue||'请核对并重新发布本次成果。');
+  return '';
+}
 function appendTaskRecords(container,task,withAttempts){
   const previous=task.status==='withdrawn'||(task.scope_change?.action==='restore'&&task.status==='needs_review'&&task.review?.current===false);
   if(previous){
@@ -847,9 +1555,17 @@ function appendTaskRecords(container,task,withAttempts){
     history.append(node('summary','','移出前的记录，仅供回看'));
     container.append(history);container=history;
   }
+  if((!withAttempts||task.publication)&&collectionIssue(task))container.append(node('p','field-hint team-warning',collectionIssue(task)));
+  appendRequiredFiles(container,task);
   if(withAttempts)appendAttempts(container,task);
   if(task.publication)appendPublication(container,task.publication);
-  appendCriteria(container,task.criteria,task.review);
+  if(!previous&&task.review?.current===false&&task.review.verdict==='accepted'){
+    appendCriteria(container,task.criteria,null);
+    const history=node('details','team-record team-task-review-history');
+    history.append(node('summary','','上次分项验收已失效，查看原记录'));
+    appendCriteria(history,[],task.review);
+    container.append(history);
+  }else appendCriteria(container,task.criteria,task.review);
 }
 function renderTasks(team){
   const owner=team.coordinator;
@@ -858,20 +1574,149 @@ function renderTasks(team){
     const source=state.providers.find(p=>p.id===owner.provider)?.label||owner.provider;
     panelBody.append(record('负责人',[owner.model,source,level!=null?'请求强度 · '+(effortNames[level]||level||'来源默认'):''].filter(Boolean).join(' · ')));
   }
-  const tasks=Array.isArray(team.tasks)?team.tasks:[];if(!tasks.length){panelBody.append(note('负责人正在处理，暂未分派成员任务。'));return;}const layout=node('div','team-task-layout'),list=node('div','team-task-list'),detail=node('div','team-task-detail');layout.append(list,detail);panelBody.append(layout);if(!tasks.some(t=>t.id===view.taskId))view.taskId=(tasks.find(task=>task.status!=='withdrawn')||tasks[0]).id;for(const task of tasks){const b=action('',()=>{view.taskId=task.id;renderTeam();},'team-task-button');b.dataset.taskId=task.id;b.setAttribute('aria-pressed',String(task.id===view.taskId));b.append(node('strong','',task.title||task.goal||task.id),node('span','',[roleName(task.role),status(task.status)].filter(Boolean).join(' · ')));if(task.status!=='withdrawn'&&task.input_stale)b.append(node('small','team-warning','依赖产物已变化，需要复核'));list.append(b);}const task=tasks.find(t=>t.id===view.taskId);detail.append(node('h3','',task.title||task.id));
-appendScopeChange(detail,task);
-if(task.scope_change?.action==='restore')detail.append(record('当前状态',status(task.status)));
-detail.append(record('任务目标',task.goal),record('依赖',(task.dependencies||[]).map(taskLabel).join('、')||'无'),record('写入范围',(task.write_scope||[]).join('、')||'未指定'),record('资源协调',(task.resources||[]).join('、')||'无专用资源'),record('岗位',roleName(task.role)||'未指定'));if(Array.isArray(task.review_targets)&&task.review_targets.length)detail.append(record('审查对象',task.review_targets.map(t=>taskLabel(t.task_id)+(t.manifest_sha256?' · 版本 '+String(t.manifest_sha256).slice(0,12):'')).join('、')));appendTaskRecords(detail,task,true);
-if(task.status!=='withdrawn'&&(['accepted','needs_revision','rejected','failed'].includes(task.status)||task.rating))detail.append(ratingWidget(task.rating,task.id));}
+  const tasks=Array.isArray(team.tasks)?team.tasks:[];
+  if(!tasks.length){panelBody.append(note('尚未分派成员任务。'));return;}
+  const layout=node('div','team-task-layout'),list=node('div','team-task-list'),detail=node('div','team-task-detail');
+  layout.append(list,detail);panelBody.append(layout);
+  if(!tasks.some(t=>t.id===view.taskId))view.taskId=(tasks.find(task=>task.status!=='withdrawn')||tasks[0]).id;
+  for(const task of tasks){
+    const b=action('',()=>{view.taskId=task.id;renderTeam();},'team-task-button');
+    b.dataset.taskId=task.id;b.setAttribute('aria-pressed',String(task.id===view.taskId));
+    b.append(node('strong','',task.title||task.goal||task.id),
+      node('span','',[roleName(task.role),task.consult?'咨询':'',status(task.status)].filter(Boolean).join(' · ')));
+    if(task.status!=='withdrawn'){
+      const continuation=task.attempts?.at(-1)?.continuity;
+      const context=[];
+      if(continuation?.status==='reused')context.push('沿用原会话');
+      else if(continuation?.from_task_id||task.continue_from)context.push(continuation?.status==='fresh'?'新开会话':'计划接续');
+      if(task.publication?.collected_by_host)context.push('工作台自动整理');
+      if(context.length)b.append(node('small','team-task-context',context.join(' · ')));
+      if(collectionIssue(task))b.append(node('small','team-warning','交付待核对'));
+      if(task.input_stale)b.append(node('small','team-warning','依赖产物已变化，需要复核'));
+    }
+    list.append(b);
+  }
+  const task=tasks.find(t=>t.id===view.taskId);
+  detail.append(node('h3','',task.title||task.id));
+  appendScopeChange(detail,task);
+  if(task.status!=='withdrawn')appendContinuity(detail,task,task.attempts?.at(-1));
+  if(task.scope_change?.action==='restore')detail.append(record('当前状态',status(task.status)));
+  detail.append(record('任务目标',task.goal),record('依赖',(task.dependencies||[]).map(taskLabel).join('、')||'无'),
+    record('写入范围',task.consult?'咨询任务，只提交观点与依据':(task.write_scope||[]).join('、')||'未指定'),
+    record('资源协调',(task.resources||[]).join('、')||'无专用资源'),record('岗位',roleName(task.role)||'未指定'));
+  if(Array.isArray(task.review_targets)&&task.review_targets.length)
+    detail.append(record('审查对象',task.review_targets.map(t=>taskLabel(t.task_id)+(t.manifest_sha256?' · 版本 '+String(t.manifest_sha256).slice(0,12):'')).join('、')));
+  appendTaskRecords(detail,task,true);
+  if(task.status!=='withdrawn'&&(['accepted','needs_revision','rejected','failed'].includes(task.status)||task.rating))
+    detail.append(ratingWidget(task.rating,task.id));
+}
 function appendAttempts(detail,task){
-const attempts=Array.isArray(task.attempts)?task.attempts:[];for(const attempt of attempts){const route=attempt.route||{},entry=node('details','team-attempt');entry.dataset.attempt=attempt.id||String(attempt.number);entry.open=attempt===attempts[attempts.length-1];entry.append(node('summary','','尝试 '+(attempt.number||'?')+' · '+status(attempt.status)),record('模型与来源',typeof route==='string'?route:[routeName(route),executionName(route),origins[route.service_origin]||route.service_origin,route.operator,route.account_pool,route.prompt_style!=='auto'?promptLabels[route.prompt_style]:''].filter(Boolean).join(' · ')));if(attempt.selection)entry.append(record('选型依据',selectionText(attempt.selection)));
-const level=attempt.selection?.effective_effort??route.effort;
-if(level!=null)entry.append(record('请求强度',[effortNames[level]||level||'来源默认',attempt.selection?.effort_reason].filter(Boolean).join(' · ')));if(attempt.permission)entry.append(record('权限',permissionText(attempt.permission,task.role)));const result=attempt.result;if(result)entry.append(record('返回结果',typeof result==='string'?result:result.text||result.summary||result));if(attempt.steps!=null)entry.append(record('可观测步骤',attempt.steps));detail.append(entry);}}
-function renderMessages(team){const messages=Array.isArray(team.messages)?team.messages:[];if(!messages.length){panelBody.append(note('尚无成员间消息或提议。任务输入、结果与依赖仍可直接共享。'));return;}for(const message of messages){const item=node('article','team-message');item.append(node('div','team-message-heading',(message.kind==='user_update'?'用户补充':taskLabel(message.from_task_id))+' → '+(message.to_task_id?taskLabel(message.to_task_id):'项目组')+(message.kind==='proposal'?' · 提议':'')),node('p','team-message-text',message.text||''),node('small','',message.created_at||''));panelBody.append(item);}}
-function appendPublication(container,publication){const box=node('section','team-publication');box.append(node('h4','','产物版本 '+(publication.version??'待登记')));if(publication.summary)box.append(node('p','',publication.summary));for(const artifact of publication.artifacts||[]){const row=node('div','team-artifact');row.append(node('strong','',artifact.label||artifact.path||'产物'));if(artifact.path){row.append(node('code','',artifact.path),action('打开',()=>api('/api/open',{project_id:state.project?.id,path:artifact.path}),'caption-button'));}if(artifact.sha256)row.append(node('small','','SHA256 '+artifact.sha256));box.append(row);}if(publication.manifest_sha256)box.append(record('清单指纹',publication.manifest_sha256));if(publication.evidence?.length){const e=node('details','team-record');e.append(node('summary','','验证证据（'+publication.evidence.length+'）'));for(const item of publication.evidence)e.append(node('pre','team-evidence',textOf(item)));box.append(e);}container.append(box);}
+  const attempts=Array.isArray(task.attempts)?task.attempts:[];
+  for(const attempt of attempts){
+    const route=attempt.route||{},entry=node('details','team-attempt');
+    entry.dataset.attempt=attempt.id||String(attempt.number);entry.open=attempt===attempts.at(-1);
+    entry.append(node('summary','','尝试 '+(attempt.number||'?')+' · '+status(attempt.status)),
+      record('模型与来源',typeof route==='string'?route:[routeName(route),executionName(route),origins[route.service_origin]||route.service_origin,
+        route.operator,route.upstream?'上游 '+route.upstream:'',route.account_pool,route.prompt_style!=='auto'?promptLabels[route.prompt_style]:''].filter(Boolean).join(' · ')));
+    if(attempt.selection)entry.append(record('选型依据',selectionText(attempt.selection)));
+    if(attempt.continuity&&(attempt!==attempts.at(-1)||task.status==='withdrawn'))appendContinuity(entry,task,attempt);
+    const level=attempt.selection?.effective_effort??route.effort;
+    if(level!=null)entry.append(record('请求强度',[effortNames[level]||level||'来源默认',attempt.selection?.effort_reason].filter(Boolean).join(' · ')));
+    if(attempt.permission)entry.append(record('权限',permissionText(attempt.permission,task.role)));
+    const result=attempt.result;
+    if(result)entry.append(record('返回结果',typeof result==='string'?result:result.text||result.summary||result));
+    if(result?.collection_issue)entry.append(node('p','field-hint team-warning',result.collection_issue));
+    if(attempt.steps!=null)entry.append(record('可观测步骤',attempt.steps));
+    detail.append(entry);
+  }
+}
+const proposalLabels={open:'待裁决',accepted:'已采纳',declined:'不采纳',deferred:'暂缓'};
+function renderMessages(team){
+  const messages=Array.isArray(team.messages)?team.messages:[];
+  const proposals=proposalsOf(team),byId=new Map(proposals.map(p=>[p.id,p]));
+  if(!messages.length&&!proposals.length){panelBody.append(note('尚无成员间消息或提议。任务输入、结果与依赖仍可直接共享。'));return;}
+  const proposalRows=new Map();
+  if(proposals.length){
+    const overview=node('section','team-proposals'),counts=node('div','team-proposal-totals');
+    counts.append(node('h3','','成员建议'));
+    for(const [key,label] of Object.entries(proposalLabels)){
+      const count=proposals.filter(p=>p.status===key).length;
+      if(count)counts.append(node('span',key==='open'?'team-warning':'',label+' '+count));
+    }
+    overview.append(counts);
+    for(const proposal of proposals.filter(p=>p.status==='open')){
+      const jump=action('',()=>{
+        const row=proposalRows.get(proposal.id);
+        if(row){row.focus({preventScroll:true});row.scrollIntoView({block:'center'});}
+      },'team-proposal-jump');
+      jump.title='查看建议原文';
+      jump.append(node('strong','',taskLabel(proposal.task_id)),node('span','',proposal.text||'查看建议原文'),node('span','','↓'));
+      overview.append(jump);
+    }
+    panelBody.append(overview);
+  }
+  function appendMessage(message,proposal){
+    const item=node('article','team-message'),heading=node('div','team-message-heading');
+    const source=message.kind==='user_update'?'用户补充':taskLabel(message.from_task_id||proposal?.task_id);
+    const destination=message.to_task_id?taskLabel(message.to_task_id):proposal?.task_id?'负责人':'项目组';
+    heading.append(node('span','',source+' → '+destination+(message.kind==='proposal'?' · 提议':'')));
+    if(proposal){
+      proposalRows.set(proposal.id,item);
+      item.tabIndex=-1;
+      item.dataset.proposal=proposal.status;
+      heading.append(node('strong','team-proposal-status',proposalLabels[proposal.status]||'待核对'));
+    }
+    item.append(heading,node('p','team-message-text',message.text||proposal?.text||''));
+    if(proposal&&(proposal.reason||proposal.status!=='open')){
+      item.append(node('p','team-proposal-reason',proposal.reason?'负责人意见 · '+proposal.reason:'未记录裁决理由'));
+    }
+    if(message.created_at)item.append(node('small','',message.created_at));
+    panelBody.append(item);
+  }
+  for(const message of messages)appendMessage(message,byId.get(message.id));
+  // A partial transcript may not include the originating message. Keep the decision visible.
+  for(const proposal of proposals)if(!proposalRows.has(proposal.id))appendMessage({kind:'proposal'},proposal);
+}
+function appendPublication(container,publication){const box=node('section','team-publication');const heading=node('h4','','产物版本 '+(publication.version??'待登记'));
+if(publication.collected_by_host)heading.append(node('span','team-collected','工作台自动整理'));
+box.append(heading);if(publication.summary)box.append(node('p','',publication.summary));for(const artifact of publication.artifacts||[]){const row=node('div','team-artifact');row.append(node('strong','',artifact.label||artifact.path||'产物'));if(artifact.path){row.append(node('code','',artifact.path),action('打开',()=>api('/api/open',{project_id:state.project?.id,path:artifact.path}),'caption-button'));}if(artifact.sha256)row.append(node('small','','SHA256 '+artifact.sha256));box.append(row);}if(publication.manifest_sha256)box.append(record('清单指纹',publication.manifest_sha256));if(publication.evidence?.length){const e=node('details','team-record');e.append(node('summary','','验证证据（'+publication.evidence.length+'）'));for(const item of publication.evidence)e.append(node('pre','team-evidence',textOf(item)));box.append(e);}container.append(box);}
 function appendCriteria(container,criteria,review){if((criteria||[]).length){const section=node('section','team-criteria');section.append(node('h4','','验收标准'));for(const criterion of criteria){const result=(review?.criteria||[]).find(c=>c.id===criterion.id||c.criterion_id===criterion.id);section.append(record(criterion.description||criterion.id,result?status(result.verdict||result.status)+(result.reason||result.note?' · '+(result.reason||result.note):''):'尚无该条验收结论'));}container.append(section);}if(review){container.append(record('审核结论',status(review.verdict)),record('依据与说明',review.note));if(review.manifest_sha256)container.append(record('审核所见版本指纹',review.manifest_sha256));}}
-function renderArtifacts(team){panelBody.append(note('标准通过、已交付和用户确认分别记录。返回结果本身不等于验收。'));let found=false;if(team.publication){appendPublication(panelBody,team.publication);found=true;}
-if(team.delivery&&team.review?.current===false){
+function renderIntegration(team){
+  const info=team.integration;
+  if(!info)return false;
+  const changes=Array.isArray(info.changes)?info.changes:[];
+  const update=typeof info.latest_update==='string'?info.latest_update:info.latest_update?.text;
+  const shown=['wish','verified'].includes(team.delivery?.policy)&&team.delivery.latest_update?.text===update;
+  const latest=shown?'':update;
+  const pending=info.pending_proposals;
+  if(!changes.length&&!pending&&!info.note&&!info.feedback&&!latest&&!info.requires_review&&!info.reviewed)return false;
+  const section=node('section','team-integration'),heading=node('div','team-integration-head');
+  heading.append(node('h3','','整合核对'));
+  if(info.reviewed)heading.append(node('span','',team.review?.current&&team.review.verdict==='accepted'?'已统一审核':'已记录整合意见'));
+  else if(info.requires_review)heading.append(node('strong','team-warning','待统一审核'));
+  if(pending>0)heading.append(action(pending+' 条建议待裁决',()=>{
+    view.tab='messages';renderTeam();panelTabs.querySelector('[data-tab="messages"]').focus();
+  },'team-inline-link'));
+  section.append(heading);
+  if(latest)section.append(record('最新补充',latest));
+  if(info.note)section.append(node('p','team-integration-note',info.note));
+  if(changes.length){
+    const rows=node('div','team-integration-rows');
+    const labels={changed:'内容变更',omitted:'未列入总清单',added:'总清单新增'};
+    for(const change of changes){
+      const row=node('div','team-integration-row');
+      row.dataset.kind=change.kind;
+      row.append(node('span','',labels[change.kind]||'待核对'),node('code','',change.path||'路径未记录'));
+      if(change.task_id)row.append(taskReference(change.task_id));
+      rows.append(row);
+    }
+    section.append(rows);
+  }
+  if(info.feedback&&!(team.review?.current&&team.review.note===info.feedback))section.append(record('负责人整合意见',info.feedback));
+  panelBody.append(section);return true;
+}
+function renderArtifacts(team){let found=renderIntegration(team);panelBody.append(note('标准通过、已交付和用户确认分别记录。返回结果本身不等于验收。'));appendRequiredFiles(panelBody,team);found=found||!!team.required_artifacts?.length;if(team.publication){appendPublication(panelBody,team.publication);found=true;}
+if(team.review?.current===false&&(team.delivery||team.review.verdict==='accepted')){
   appendCriteria(panelBody,team.criteria,null);
   const history=node('details','team-record team-review-history');
   history.append(node('summary','','上次项目验收已失效，查看原记录'));
@@ -880,11 +1725,11 @@ if(team.delivery&&team.review?.current===false){
 }else appendCriteria(panelBody,team.criteria,team.review);
 for(const task of team.tasks||[]){
   const changed=task.status==='withdrawn'||task.scope_change?.action==='restore';
-  if(!changed&&!task.publication&&!task.review&&!task.criteria?.length)continue;
+  if(!changed&&!collectionIssue(task)&&!task.publication&&!task.review&&!task.criteria?.length&&!task.required_artifacts?.length)continue;
   found=true;
   const section=node('details','team-delivery');
-  section.open=changed||task.review?.verdict==='needs_revision';
-  section.append(node('summary','',(task.title||task.id)+' · '+status(task.status)));
+  section.open=changed||!!collectionIssue(task)||task.review?.verdict==='needs_revision';
+  section.append(node('summary','',(task.title||task.id)+' · '+status(task.status)+(collectionIssue(task)?' · 交付待核对':task.publication?.collected_by_host?' · 工作台自动整理':'')));
   appendScopeChange(section,task);
   appendTaskRecords(section,task,false);
   panelBody.append(section);
@@ -910,7 +1755,7 @@ function routeLabel(id){const route=(config.routes.length?config.routes:catalogu
 function roleBindings(){return structuredClone(config.roles);}
 function boundRoutes(){return Object.values(config.roles).map(item=>item?.route_id).filter(Boolean);}
 function percent(value){return typeof value==='number'&&Number.isFinite(value)?Math.round(value*100)+'%':'未知';}
-function historyText(stat){if(!stat)return '';const parts=[stat.samples+' 次'];if(stat.first_pass_rate!=null)parts.push('首次通过 '+percent(stat.first_pass_rate));if(stat.accept_rate!=null)parts.push('最终通过 '+percent(stat.accept_rate));if(stat.user_samples)parts.push('用户 '+Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）');if(stat.low_sample)parts.push('样本不足');return parts.join(' · ');}
+function historyText(stat){if(!stat)return '';const parts=[stat.samples+' 次'];if(stat.first_pass_rate!=null)parts.push('首次通过 '+percent(stat.first_pass_rate));if(stat.accept_rate!=null)parts.push('最终通过 '+percent(stat.accept_rate));if(Number.isFinite(stat.avg_revisions))parts.push('平均返工 '+stat.avg_revisions.toFixed(1)+' 次');if(stat.user_samples)parts.push('用户 '+Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）');if(stat.low_sample)parts.push('样本不足');return parts.join(' · ');}
 function roleStats(role){const group=(config.scores?.roles||[]).find(item=>item.role===role);return group?.routes||[];}
 function roleCard(section,id){
   const card=node('section','team-role-card');card.dataset.role=id;
@@ -954,7 +1799,7 @@ async function loadTeamScores(){
   view.scores=scores;view.scoresLoading=false;
   if(panel.open&&view.tab==='review')renderTeam();
 }
-function renderReview(team){panelBody.append(ratingWidget(team.rating,null));const history=node('section','team-history');history.append(node('h3','','岗位历史表现'),note('按“岗位 × 模型与来源”汇总负责人验收、返工与用户评价。样本少于 3 次只作记录；提示不会自动修改配置。'));panelBody.append(history);if(!view.scores){history.append(note('正在读取历史记录…'));if(!view.scoresLoading)loadTeamScores();return;}if(view.scores.error){history.append(note('历史评分暂不可用：'+view.scores.error));return;}const groups=view.scores.roles||[];if(!groups.length){history.append(note('还没有历史记录。项目组任务经负责人验收后会自动记录。'));return;}for(const group of groups){const box=node('section','team-score-group');box.append(node('h4','',group.role?roleName(group.role):'未指定岗位'));const table=node('table','team-score-table'),head=node('tr');for(const label of ['模型与来源','样本','首次通过','最终通过','平均返工','耗时中位数','用户评价'])head.append(node('th','',label));const thead=node('thead');thead.append(head);const body=node('tbody');for(const stat of group.routes||[]){const row=node('tr');row.append(node('td','',routeLabel(stat.route_id)||stat.label||stat.route_id),node('td','',String(stat.samples??0)+(stat.low_sample?' · 不足':'')),node('td','',percent(stat.first_pass_rate)),node('td','',percent(stat.accept_rate)),node('td','',typeof stat.avg_revisions==='number'?stat.avg_revisions.toFixed(1):'未知'),node('td','',typeof stat.median_duration_ms==='number'?Math.round(stat.median_duration_ms/60000)+' 分钟':'未知'),node('td','',stat.user_samples?Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）':'无'));body.append(row);}table.append(thead,body);const wrap=node('div','team-score-wrap');wrap.append(table);box.append(wrap);history.append(box);}for(const tip of view.scores.suggestions||[])history.append(note('提示 · '+roleName(tip.role)+'：'+routeLabel(tip.suggested_route_id)+(tip.reason?'（'+tip.reason+'）':'')+'。可在“设置 → 项目组 → 分工与审核”中改用。'));}
-globalThis.MWTeam={openSettings,open:openTeam,contextChanged,restoreMode,refresh:refreshTeam,selection,selectionBusy,sendField,sent,renderTeamEffort,changeTeamEffort,ordinary,newDraft,decorateProvider,inputProvider,requestRoute,loadPicker,renderPicker,pickerCount};
+function renderReview(team){panelBody.append(ratingWidget(team.rating,null));const history=node('section','team-history');history.append(node('h3','','岗位历史表现'),note('按“岗位 × 模型与来源”汇总负责人验收、返工与用户评价。同一尝试只计一次，排除基础设施故障。启用加权后满 3 次才影响排序。换人建议要求候选至少 5 次且评分领先至少 0.15，不自动改绑定。'));panelBody.append(history);if(!view.scores){history.append(note('正在读取历史记录…'));if(!view.scoresLoading)loadTeamScores();return;}if(view.scores.error){history.append(note('历史评分暂不可用：'+view.scores.error));return;}const groups=view.scores.roles||[];if(!groups.length){history.append(note('还没有历史记录。项目组任务经负责人验收后会自动记录。'));return;}for(const group of groups){const box=node('section','team-score-group');box.append(node('h4','',group.role?roleName(group.role):'未指定岗位'));const table=node('table','team-score-table'),head=node('tr');for(const label of ['模型与来源','样本','首次通过','最终通过','平均返工','耗时中位数','用户评价'])head.append(node('th','',label));const thead=node('thead');thead.append(head);const body=node('tbody');for(const stat of group.routes||[]){const row=node('tr');row.append(node('td','',routeLabel(stat.route_id)||stat.label||stat.route_id),node('td','',String(stat.samples??0)+(stat.low_sample?' · 不足':'')+(stat.independent_samples!=null?'（独立审核 '+stat.independent_samples+'）':'')),node('td','',percent(stat.first_pass_rate)),node('td','',percent(stat.accept_rate)),node('td','',typeof stat.avg_revisions==='number'?stat.avg_revisions.toFixed(1):'未知'),node('td','',typeof stat.median_duration_ms==='number'?Math.round(stat.median_duration_ms/60000)+' 分钟':'未知'),node('td','',stat.user_samples?Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）':'无'));body.append(row);}table.append(thead,body);const wrap=node('div','team-score-wrap');wrap.append(table);box.append(wrap);history.append(box);}for(const tip of view.scores.suggestions||[])history.append(note('提示 · '+roleName(tip.role)+'：'+routeLabel(tip.suggested_route_id)+(tip.reason?'（'+tip.reason+'）':'')+'。可在“设置 → 项目组 → 分工与审核”中改用。'));}
+globalThis.MWTeam={openSettings,open:openTeam,contextChanged,restoreMode,refresh:refreshTeam,selection,selectionBusy,renderAssist,sendField,sent,renderTeamEffort,changeTeamEffort,ordinary,newDraft,decorateProvider,inputProvider,requestRoute};
 setSettingsPage('general');contextChanged();
 })();

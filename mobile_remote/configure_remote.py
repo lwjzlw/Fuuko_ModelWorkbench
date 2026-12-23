@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
@@ -37,6 +37,9 @@ def targets():
     me = Path(__file__).resolve()  # never rewrite this script's own placeholder table
     files = [p for p in HERE.rglob('*') if p.is_file() and p.suffix.lower() in TEXT_SUFFIXES
              and '__pycache__' not in p.parts and p.resolve() != me]
+    for directory in ('assets', 'src'):
+        files += [p for p in (ROOT / 'mobile_local' / directory).rglob('*')
+                  if p.is_file() and p.suffix in ('.py', '.sh', '.java')]
     tests = ROOT / 'tests'
     if tests.is_dir():
         files += [p for p in tests.iterdir() if p.is_file() and (p.name.startswith(('test_mobile_', 'mobile_')))]
@@ -48,6 +51,7 @@ def main(argv=None):
     parser.add_argument('--host', required=True, help='public HTTPS host of the phone UI, e.g. remote.mydomain.com')
     parser.add_argument('--download-host', help='host serving /mw-download/ (default: same as --host)')
     parser.add_argument('--app-id', required=True, help='Android application id, e.g. com.mydomain.mwremote')
+    parser.add_argument('--signer-sha256', help='SHA256 of your public signing certificate, required for APK builds')
     parser.add_argument('--ssh-host', help='SSH Host alias of the server, saved as remote_ssh_host in local_settings.json')
     parser.add_argument('--check', action='store_true', help='only report what would change')
     args = parser.parse_args(argv)
@@ -57,8 +61,18 @@ def main(argv=None):
             parser.error(f'invalid {key}: {values[key]}')
     if args.ssh_host and not SSH_HOST.match(args.ssh_host):
         parser.error('invalid --ssh-host')
+    if args.app_id in ('com.example.mwlocal', PLACEHOLDERS['app_id']):
+        parser.error('choose your own application id, distinct from the local Java library')
     replacements = [(PLACEHOLDERS[k], values[k]) for k in ('app_id', 'host', 'download_host')]
     replacements.insert(1, (PLACEHOLDERS['app_id'].replace('.', '/'), values['app_id'].replace('.', '/')))
+    # setup.sh creates the Ubuntu guest account "mw". It is unrelated to the developer's host login.
+    guest_home = PurePosixPath('/home') / 'mw'
+    replacements.append(('@TERMUX_GUEST_HOME@', str(guest_home)))
+    if args.signer_sha256 is not None:
+        signer = args.signer_sha256.replace(':', '').lower()
+        if not re.fullmatch('[0-9a-f]{64}', signer):
+            parser.error('invalid --signer-sha256')
+        replacements.append(('ANDROID_CERTIFICATE_SHA256', signer))
     changed = []
     for path in targets():
         text = path.read_text(encoding='utf-8')

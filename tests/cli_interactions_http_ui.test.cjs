@@ -73,8 +73,9 @@ async function main(){
   await page.evaluate(()=>Promise.all([sendRunInput('重复回答一'),sendRunInput('重复回答二')]));
   assert.equal(inputRequests.length,4,'submitted question cannot be answered twice by the UI');assert.equal(inputRequests[3].expected_waiting,'synthetic-question');assert.equal(inputRequests[3].send_now,undefined);
   assert(await page.locator('#steerRun').isDisabled());assert.equal(await page.locator('.ask-options button').count(),0);
-  assert((await page.locator('.ask-card .field-hint').innerText()).includes('请等待模型继续'));
-  assert(await page.locator('#sendNowRun').isHidden(),'a question cannot be bypassed with Send now');
+  assert.equal(await page.locator('.ask-card strong').innerText(),'回答已提交，等待模型接收');
+  assert.equal(await page.locator('.ask-card .field-hint').count(),0,'no obsolete submission instructions after answering');
+  assert(await page.locator('#runDeliveryMenu').isHidden(),'a question cannot be bypassed with Send now');
   const runId=await page.evaluate(()=>state.runs.get(state.chat.id).id);
   const duplicate=await request('/api/run/input',{run_id:runId,text:'重复回答',expected_waiting:'synthetic-question'});assert.equal(duplicate.status,400);assert.match(duplicate.data.error,/已提交/);
   await page.screenshot({path:path.join(output,'answer-submitted.png')});
@@ -85,7 +86,7 @@ async function main(){
   assert(!assistant.content.includes('公开过程'),'public progress stays separate from the answer');
   assert.equal(assistant.tools.filter(tool=>tool.name==='user_followup').length,1);assert.equal(assistant.tools.find(tool=>tool.name==='user_followup').arguments.attachments[0].name,'shot.png');
   assert.equal(assistant.tools.find(tool=>tool.name==='ask_user').result.result.answer,'方案乙');
-  await page.reload();await page.waitForFunction(()=>state.connected);await page.evaluate(id=>loadChat(id),chat.id);
+  await page.reload();await page.waitForFunction(id=>state.connected&&state.chat?.id===id,chat.id);
   await page.locator('.message-work-summary').click();
   const process=page.locator('.process-details');assert((await process.innerText()).includes('公开过程乙'));
   assert((await page.locator('.interaction-note.ask').innerText()).includes('方案乙'));assert((await page.locator('.interaction-note.followup').innerText()).includes('只处理合成文件'));

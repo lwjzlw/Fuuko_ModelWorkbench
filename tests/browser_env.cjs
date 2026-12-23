@@ -31,7 +31,9 @@ function outputDir(name){
 // Rarely used buttons live in "⋯" menus (same element, moved). Open the containing menu, then click.
 async function menuClick(page,selector){
   const target=page.locator(selector);
-  if(await target.evaluate(n=>Boolean(n.closest('#conversationMaintenance')))){
+  if(await target.evaluate(n=>Boolean(n.closest('.team-settings-links')))){
+    await page.locator('#configure').evaluate(b=>b.click());
+  }else if(await target.evaluate(n=>Boolean(n.closest('#conversationMaintenance')))){
     await page.locator('#configure').evaluate(b=>b.click());
     await page.locator('#conversationMaintenance>summary').click();
   }else await page.evaluate(s=>globalThis.MWShell?.reveal?.(s),selector);

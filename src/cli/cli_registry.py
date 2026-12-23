@@ -29,16 +29,16 @@ def module(item):
 def unsupported_delegation(request):
     """Ordinary delegate_task copies cannot run these shells.
 
-    A shared project-team task still has depth 1. Its live worker bridge routes
-    calls to the host, which checks the current attempt and authorizes each
-    action. Never turn a child into a top-level chat to satisfy an adapter.
+    A shared project-team task has depth 1 in all three delivery modes.
+    The live bridge routes calls to the host, which checks the current
+    attempt and authorizes each action. Never turn a child into a top-level chat to satisfy an adapter.
     """
     if not request.get('delegation_depth'):
         return False
     member = request.get('team_context')
     bridge = request.get('team_bridge')
     return not (
-        request.get('team_delivery_policy') in ('wish', 'verified')
+        request.get('team_delivery_policy') in ('classic', 'wish', 'verified')
         and request.get('delegation_depth') == 1 and request.get('delegation_enabled') is False
         and request.get('mode') == 'full' and request.get('workspace_mode') == 'shared'
         and not request.get('dev_copy') and not request.get('elevated') and 'cli_command' not in request
@@ -169,6 +169,8 @@ def profile(item, values):
 def describe(data_dir, item, chat_id=''):
     adapter = module(item)
     result = copy.deepcopy(adapter.describe(data_dir, chat_id))
+    if item.get('protocol') == 'cli_codex':
+        result['conversation_id'] = adapter.load_conversation(data_dir, chat_id, item=item)
     result['defaults'] = adapter.default_options()
     result['commands'] = commands(item)
     result['profile'] = profile(item, result['values'])
@@ -262,7 +264,9 @@ def execute_host(app, body):
         if action == 'help':
             return {'action': 'display', 'text': '\n'.join('/'+r['name']+' · '+r['label']+' ['+r['mode']+'] '+r.get('description','') for r in commands(item))}
         if action in ('status', 'resume'):
-            return {'action': 'display', 'text': item['label']+'；'+('运行中' if runs else '空闲')+'；CLI 续接：'+str(adapter.load_conversation(app.data_dir, chat_id) or '未绑定')}
+            options = {'item': item} if item.get('protocol') == 'cli_codex' else {}
+            session = adapter.load_conversation(app.data_dir, chat_id, **options)
+            return {'action': 'display', 'text': item['label']+'；'+('运行中' if runs else '空闲')+'；CLI 续接：'+str(session or '未绑定')}
         if action in ('run_command', 'use_note') or (arguments and spec.get('native_with_arguments')):
             if not chat and spec['name'] in ('fork', 'compact'):
                 raise ValueError('请先打开已有 CLI 会话。')
@@ -284,7 +288,7 @@ def execute_host(app, body):
             values = adapter.load_options(app.data_dir)
             field = 'effort' if action == 'effort' else 'full_mode'
             schema = next((s for s in adapter.OPTION_SCHEMA if s['key'] == field), None)
-            if not schema:
+            if not schema or (action == 'plan' and not any(c[0] == 'plan' for c in schema.get('choices', []))):
                 return {'action': 'display', 'text': '此 CLI 没有可映射的'+spec['label']+'设置。'}
             if not arguments and action == 'effort':
                 return {'action': 'display', 'text': '当前思考强度：'+str(values.get(field) or 'CLI 默认')+'；可选：'+', '.join(c[0] or '(默认)' for c in schema.get('choices', []))}

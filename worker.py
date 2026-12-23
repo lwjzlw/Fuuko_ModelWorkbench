@@ -816,11 +816,8 @@ def scope_overlap(calls):
     return sorted(found)
 
 
-DELEGATION_INFLIGHT = 3  # Resource cap, not a cumulative child-count cap.
-
-
 def parallel_delegations(request, emit, calls, local, step, *, charged_steps=0, before_wave=None):
-    """Budget-admit in order, execute bounded waves; map ID -> (output, error).
+    """Budget-admit in order, honour an optional parallel limit; map ID -> (output, error).
 
     The worker feeds this through the shared batch's parallel-pair path, so
     both receipts are attempted (in call order) before the first error
@@ -850,13 +847,17 @@ def parallel_delegations(request, emit, calls, local, step, *, charged_steps=0, 
             outcomes[call['id']] = (None, error)
     if not admitted:
         return outcomes
-    # No unbudgeted futures, no executor backlog: at most one bounded wave.
-    # Global host FIFO execution slots remain authoritative across parents.
-    with ThreadPoolExecutor(max_workers=min(DELEGATION_INFLIGHT, len(admitted)),
+    # The host enforces the live limit across parents. Avoid creating extra
+    # waiting threads when the turn started with a smaller explicit limit.
+    limit = request.get('delegation_parallel_limit')
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ToolError('arguments', '子任务并发数须为正整数。')
+    width = min(limit or len(admitted), len(admitted))
+    with ThreadPoolExecutor(max_workers=width,
                             thread_name_prefix='workbench-delegate') as pool:
         stopped = None
-        for offset in range(0, len(admitted), DELEGATION_INFLIGHT):
-            wave = admitted[offset:offset+DELEGATION_INFLIGHT]
+        for offset in range(0, len(admitted), width):
+            wave = admitted[offset:offset+width]
             if stopped is None and before_wave is not None:
                 try:
                     before_wave()

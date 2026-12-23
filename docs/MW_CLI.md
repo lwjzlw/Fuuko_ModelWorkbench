@@ -65,7 +65,15 @@ mw api GET "/api/quota"           # 直接调用本机后台 HTTP 接口（禁�
 
 - **交互运行**：stdin 为终端且未传 `--json` 时，模型发起 `ask_user` 提问后会直接在命令行提示你输入选择或文本。
 - **非交互 / 脚本运行**：默认遇到提问会输出 `{"type":"waiting","run_id","chat_id","question","options",...}` 并以退出码 `3` 返回（任务仍在后台等待）；调用方用 `mw input <run_id> "回答"` 回复后，再运行 `mw watch <run_id> -c <chat_id> --json` 接着等待。若希望不退出而是等待别处（如桌面界面）回答，传 `--on-ask wait`。
-- **运行中补充说明**：`mw input <run_id> "内容"` 默认交给目标 CLI 按其能力排队或即时调整；支持即时送达的来源还可配合 `--send-now` 使用。提交回执仅表示消息已入队，CLI 确认接收后会返回 `input_ack` 事件（`mw watch` 默认显示补充、问答与确认状态）。
+- **运行中补充说明**：`mw input <run_id> "内容"` 默认交给目标 CLI 按其能力排队或即时调整；支持即时送达的来源还可配合 `--send-now` 使用。提交回执仅表示消息已入队，适配器会按各自的交互协议报告 `input_ack` 事件（`mw watch` 默认显示补充、问答与确认状态）。
+
+## 老张 API 生图密钥
+
+在独立的 Windows 终端运行 `mw image-key`，按提示输入密钥，输入时不回显。只在需要更换时运行 `mw image-key --replace`。请勿把密钥写在命令行、聊天或工具参数中。此命令拒绝管道输入、JSON 模式和携带工作台工具上下文的终端。
+
+命令只在本机用当前 Windows 用户的 DPAPI 加密并验证读回，不启动后台，不向供应商发请求。它使用独立工具服务目录的 `credentials/laozhang-image.dpapi`。若设置了 `tool_services_dir`，优先使用该目录。否则使用数据目录同级的 `AIPlatform/ToolServices`。共用此目录的应用会使用同一份凭据。
+
+在「工作插件 → AI 工具库」启用老张 API 生图，下一轮完全访问任务可用。用 `mw tool doctor laozhang_image` 检查本地状态。配置成功不代表已验证在线鉴权或余额，实际生成图片会发送提示词并可能计费。
 
 ## 在终端调用工作台工具
 

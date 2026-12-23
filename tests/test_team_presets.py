@@ -110,6 +110,19 @@ class TeamPresetsTests(unittest.TestCase):
         self.assertEqual(fresh['revision'], 1)
         self.assertIsNone(fresh['presets'][0]['settings']['max_runtime'])
 
+    def test_old_presets_skip_defaults_on_disk_but_keep_opt_ins(self):
+        self.save()
+        self.presets.record_history({}, {'route_id': self.route}, 'p1')
+        raw = json.loads(self.presets.path.read_text(encoding='utf8'))
+        for key in ('presets','history'):
+            self.assertNotIn('use_role_scores', raw[key][0]['settings'])
+            self.assertNotIn('pause_on_unknown_cost', raw[key][0]['settings'])
+        saved = self.save(settings={'pause_on_unknown_cost':True,'use_role_scores':False,'review_policy':'upstream'})['preset']
+        settings = self.presets.resolve({'mode':'preset','id':saved['id']})
+        self.assertTrue(settings['pause_on_unknown_cost'])
+        self.assertFalse(settings['use_role_scores'])
+        self.assertEqual(settings['review_policy'],'upstream')
+
     def test_legacy_preset_and_history_default_to_classic_even_with_wish_project(self):
         saved = self.save()['preset']
         history = self.presets.record_history({}, {'route_id': self.route}, 'p1')

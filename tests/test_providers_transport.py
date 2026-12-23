@@ -35,6 +35,39 @@ def last_response(protocol):
     if protocol == 'responses': return {'model':'returned-model','status':'completed','output':[{'type':'message','id':'m1','role':'assistant','content':[{'type':'output_text','text':'synthetic done','annotations':[]}]}]}
     return {'model':'returned-model','choices':[{'finish_reason':'stop','message':{'role':'assistant','content':'synthetic done'}}]}
 
+class LocalGatewayTests(unittest.TestCase):
+    item = dict(id='local_llm', vendor='local', protocol='chat_completions')
+    url = 'http://127.0.0.1:18081/v1/chat/completions'
+
+    def test_only_known_local_inference_can_wake_console(self):
+        with patch.object(Path, 'is_file', return_value=True), \
+                patch.object(socket, 'create_connection', side_effect=ConnectionRefusedError) as probe, \
+                patch.object(subprocess, 'run') as launch:
+            for item,url,payload in [
+                (self.item,self.url,None), (self.item,self.url,{'model':'other'}),
+                (self.item,self.url.replace('chat/completions','models'),{'model':'auto'}),
+                (self.item,self.url.replace('18081','18083'),{'model':'auto'}),
+                (dict(self.item,id='other'),self.url,{'model':'auto'}),
+                (dict(self.item,api_source_id='other'),self.url,{'model':'auto'})]:
+                transport._ensure_local_gateway(item,url,payload)
+            probe.assert_not_called()
+            transport._ensure_local_gateway(self.item,self.url,{'model':'fast','messages':['private']})
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][-1],'start')
+            self.assertNotIn('private',str(launch.call_args))
+            launch.side_effect=subprocess.TimeoutExpired('mock',26)
+            with self.assertRaises(registry.MicuError):
+                transport._ensure_local_gateway(self.item,self.url,{'model':'daily'})
+
+    def test_existing_or_slow_gateway_not_restarted(self):
+        with patch.object(Path, 'is_file', return_value=True), \
+                patch.object(socket, 'create_connection') as probe, patch.object(subprocess, 'run') as launch:
+            transport._ensure_local_gateway(self.item,self.url,{'model':'auto'})
+            probe.side_effect=TimeoutError()
+            transport._ensure_local_gateway(self.item,self.url,{'model':'auto'})
+            launch.assert_not_called()
+
+
 class RegistryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='registry-synthetic-',dir=Path(__file__).parent)

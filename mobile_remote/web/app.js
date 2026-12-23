@@ -3,13 +3,19 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const BASE = new URL('./', location.href);
-  const WEB_VERSION = '1.13.0';
+  const WEB_VERSION = '1.19.1';
   let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
   const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
+  // An older cached HTML document can briefly coexist with a new script.
+  const unified = versionAtLeast(APP_VERSION, '1.4.0') && !!$('remoteActions');
   const PREFIX = 'mw-remote-v1:';
   const storage = {
     read(key, fallback) { try { return JSON.parse(localStorage.getItem(PREFIX + key)) ?? fallback; } catch { return fallback; } },
-    write(key, value) { try { localStorage.setItem(PREFIX + key, JSON.stringify(value)); return true; } catch { return false; } },
+    write(key, value) {
+      // Tool references belong only to this live connection.
+      const filter = key === 'cache' ? (k, v) => k === 'remote_detail' || k === 'remote_revision' ? undefined : v : undefined;
+      try { localStorage.setItem(PREFIX + key, JSON.stringify(value,filter)); return true; } catch { return false; }
+    },
     clear() { for (const key of Object.keys(localStorage)) if (key.startsWith(PREFIX)) localStorage.removeItem(key); }
   };
   // 阅读（1.13.0）：正文字号与字体只存在此设备，不随“退出并清除缓存”删除；电脑端在“界面配色 → 阅读”单独设置。
@@ -36,6 +42,12 @@
     processData: null, processBusy: false, quotaData: null, quotaBusy: false, quotaPending: new Set(), quotaCollapsed: new Set(), quotaAll: false, quotaLoading: false, quotaFolding: 0, quotaPoll: null, release: null, releaseBusy: false, updateBusy: false, editId: null,
     knownActive: null, newContent: false, attachments: storage.read('attachments', {}) };
   state.settingsTab = storage.read('settingsTab', 'connection');
+  // 桌面会话保持独立身份。列表和正文只保留在本页，草稿和待核对请求仍按原 ID 保存。
+  const codexState = () => ({ rows: [], more: false, filter: '', limit: 12, listError: '', detailError: '', loading: null, detail: null });
+  const codex = codexState();
+  const isCodex = (id = state.selected) => typeof id === 'string' && id.startsWith('codex:');
+  const hasCodex = () => state.bootstrap?.codex_desktop === true;
+  const codexReady = () => hasCodex() && state.chatReady && state.chat?.native_codex === true && state.chat.id === state.selected;
   const labels = { running: '进行中', pending: '处理中', complete: '已完成', completed: '已完成', error: '调用未完成', cancelled: '已停止', waiting: '等待回答' };
   const visible = () => !state.paused && document.visibilityState !== 'hidden';
   const date = value => { const d = new Date(value); return Number.isNaN(+d) ? '' : d.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }); };
@@ -122,24 +134,86 @@
     return box;
   }
   function notice(text = '') { $('notice').textContent = text; $('notice').hidden = !text; }
-  function errorText(error) { return error?.name === 'AbortError' ? '连接超时，输入已保留。请同步后重试。' : (error?.message || '连接未完成，请稍后重试。'); }
+  // A proxy error may contain a full upstream URL, command or credential.
+  // Connection diagnostics only expose known categories and numeric HTTP status.
+  function connectionIssue(error) {
+    const status = error?.status;
+    if (status === 401) return {title:'口令无效',auth:true,help:'请在电脑端核对连接口令，再到设置中更换。'};
+    if (status === 403) return {title:'访问被拒绝',help:'请核对电脑端的访问权限。'};
+    if (status === 429) return {title:'请求过于频繁',help:'稍等片刻后再同步。'};
+    if (error?.name === 'AbortError') return {title:'连接超时',help:'电脑未及时响应，请检查网络和电脑端连接服务。'};
+    if (error?.offline) return {title:'手机已离线',help:'联网后会自动同步。'};
+    if (status >= 500 || error?.badResponse) return {title:'电脑服务不可用',help:'请检查电脑工作台和手机连接服务是否在运行。'};
+    if (error?.name === 'TypeError') return {title:'未连上电脑',help:'请检查手机网络和电脑端连接服务。'};
+    return null;
+  }
+  function errorText(error) {
+    if (error?.fileDenied) return '只能打开本会话项目内或消息中提到的文件。';
+    const issue = connectionIssue(error);
+    if (issue) return issue.title;
+    const message = String(error?.message || '操作未完成');
+    if ((state.token && message.includes(state.token)) || /https?:\/\/|Bearer\s+|(?:token|authorization|api[_-]?key)\s*[:=]|[A-Za-z]:[\\/]/i.test(message))
+      return '请求未完成，请在电脑端核对。';
+    return message.length > 160 ? message.slice(0,157)+'…' : message;
+  }
+  function markDisconnected(error) {
+    state.connected = false;
+    const issue = connectionIssue(error) || {title:'同步失败',help:'请检查电脑连接，或切换会话后重试。'};
+    if (Number.isInteger(error?.status)) issue.help += '（HTTP '+error.status+'）';
+    state.linkIssue = issue;
+    if (!$('connectionAlert')) notice(issue.title);
+  }
+  function renderConnectionIssue() {
+    const bar = $('connectionAlert');
+    if (!bar) return; // Older HTML keeps its standard notice and sync controls.
+    const issue = state.linkIssue, needToken = !state.token || !!issue?.auth;
+    $('settings-connection').classList.toggle('needs-token',needToken);
+    $('reconnect').hidden = needToken;
+    $('logout').hidden = !state.token;
+    bar.hidden = !issue || !state.token || state.view==='settings';
+    $('connection').hidden = !bar.hidden;
+    if (bar.hidden) { $('connectionDetails').open=false; return; }
+    const brief = issue.title + (state.lastSync && !issue.auth ? ' · 缓存' : '');
+    if ($('connectionBrief').textContent !== brief) {
+      $('connectionBrief').textContent = brief;
+      $('connectionDetails').open = false;
+    }
+    $('connectionHelp').textContent = issue.help+' 草稿不会自动发送。'+(state.lastSync?' 上次同步 '+date(state.lastSync):'');
+    $('connectionRetry').textContent = issue.auth ? '设置' : state.syncVisual ? '重试中' : '重试';
+    $('connectionRetry').disabled = state.syncVisual || state.busy;
+  }
+  $('connectionRetry')?.addEventListener('click', () => {
+    if (state.linkIssue?.auth) { showSettings('connection'); $('token').focus(); }
+    else sync(true,{visual:true}); // GET only. Never re-submit the last operation.
+  });
   function uuid() {
     if (crypto.randomUUID) return crypto.randomUUID();
     const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
     const h = [...bytes].map(v => v.toString(16).padStart(2, '0')).join('');
     return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
   }
+  // Only a complete live response can be reused. The offline cache has 100
+  // messages at most, and editing chat settings creates a different object.
+  let syncedChat = null;
   async function api(path, body) {
     const controller = new AbortController(), mutation = body !== undefined;
     if (!mutation) state.controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), mutation ? (path === 'api/quota' ? 130000 : 60000) : 35000);
     const headers = { Authorization: 'Bearer ' + state.token, Accept: 'application/json' };
+    if (!mutation && /^api\/(chat|run)\?/.test(path)) headers['X-MW-Tool-Preview'] = '1';
+    const prior = !mutation && path.startsWith('api/chat?') && syncedChat && syncedChat === state.chat &&
+      syncedChat.id === new URL(path,BASE).searchParams.get('id') && /^[a-f0-9]{64}$/i.test(syncedChat.remote_revision)
+      ? syncedChat : null;
+    if (prior) headers['X-MW-Chat-Revision'] = prior.remote_revision;
     let key;
     if (mutation) {
       headers['Content-Type'] = 'application/json';
       key = JSON.stringify([path, body]);
       const previous = state.requests[key];
       headers['X-Request-ID'] = previous?.id || uuid();
+      // A failed first attempt might not have reached the gateway at all.
+      // Checking that attempt must never submit a new message.
+      if (previous && path === 'api/codex/queue') headers['X-MW-Check-Only'] = '1';
       state.requests[key] = { id: headers['X-Request-ID'], created: previous?.created || Date.now(), chatId: previous?.chatId || body.chat_id || (path === 'api/chat/update' ? body.id : path === 'api/quota' ? '' : state.selected) };
       if (!storage.write('requests', state.requests)) { clearTimeout(timeout); throw new Error('设备无法保存发送凭据，请释放存储空间后重试。'); }
     }
@@ -147,16 +221,26 @@
       const response = await fetch(new URL(path, BASE), { method: mutation ? 'POST' : 'GET', headers,
         body: mutation ? JSON.stringify(body) : undefined, signal: controller.signal, cache: 'no-store', credentials: 'omit', redirect: 'error' });
       let data;
-      try { data = await response.json(); } catch { throw new Error('电脑暂时无法连接，输入已保留。'); }
+      try { data = await response.json(); } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        if (controller.signal.aborted) throw new DOMException('连接超时','AbortError');
+        throw Object.assign(new Error(),{badResponse:true,status:response.status});
+      }
       if (!response.ok) {
         // 5xx / 409 can mean an accepted operation whose response was lost. Retain its ID.
-        const selectionRejected = path === 'api/team/selection' && response.status === 400 && data.code === 'upstream_error';
+        const preference = path === 'api/team/selection' || path === 'api/team/director' ||
+          (path === 'api/chat/update' && Object.hasOwn(body,'team_assist'));
+        const selectionRejected = preference && response.status === 400 && data.code === 'upstream_error';
         if (key && (path === 'api/quota' || selectionRejected || response.status >= 400 && response.status < 500 && ['remote_error', 'unauthorized', 'question_changed'].includes(data.code))) { delete state.requests[key]; storage.write('requests', state.requests); }
         const error = new Error(typeof data.error === 'string' ? data.error : '请求未完成'); error.status = response.status;
-        if (response.status === 401) { state.connected = false; error.message = '连接口令无效或已更换，请在设置中重新连接。'; }
+        if (response.status === 403 && data.code === 'file_denied') error.fileDenied = true;
+        if (response.status === 401) markDisconnected(error);
         if (response.status === 409 && data.code !== 'question_changed') error.message += ' 请先同步核对消息；再次提交相同内容会沿用原请求编号。';
         throw error;
       }
+      if (prior && data?.unchanged === true) data.chat = prior;
+      if (path === 'api/codex/queue' && data?.queued !== true) throw new Error('尚未确认排队结果，请先核对。');
+      if (path === 'api/codex/open' && data?.opened !== true) throw new Error('尚未确认打开结果，请先核对。');
       if (key) { delete state.requests[key]; storage.write('requests', state.requests); }
       return data;
     } finally { clearTimeout(timeout); state.controllers.delete(controller); }
@@ -206,19 +290,31 @@
     box.style.height = Math.min(box.scrollHeight + 2, Math.round(innerHeight * 0.34)) + 'px';
   }
   function renderControls() {
+    const desktop = isCodex();
     $('workspace').hidden = !state.token || state.view === 'settings'; $('welcome').hidden = !!state.token || state.view === 'settings'; $('settingsPage').hidden = state.view !== 'settings';
     $('connection').textContent = !state.token ? '未连接' : state.syncVisual ? '正在同步…' : state.connected ? '电脑已连接' : '未连接电脑 · 显示缓存';
     $('connection').dataset.state = !state.token ? 'off' : state.syncVisual ? 'sync' : state.connected ? 'on' : 'cache';
+    if (unified) {
+      $('connection').textContent = !state.token ? '未连接' : state.syncVisual ? '同步中' : state.connected ? '已连接' : '离线';
+      $('chatMore').dataset.state = $('connection').dataset.state;
+      if ($('remoteActions').open && ($('remoteActions').chatId !== state.selected || state.view === 'settings')) $('remoteActions').close();
+    }
     $('sync').setAttribute('aria-busy', String(!!state.syncVisual));
     $('syncTime').textContent = state.lastSync ? `上次同步 ${date(state.lastSync)}${state.connected ? '' : ' · 缓存内容'}` : '尚未同步';
     $('sync').disabled = !state.token || state.syncVisual;
     $('newChat').disabled = !state.connected || state.busy;
     $('prompt').disabled = !state.chat || state.chat.origin === 'delegation';
-    $('chatOptions').disabled = !state.chat || !state.chatReady || state.busy;
+    $('chatOptions').disabled = desktop || !state.chat || !state.chatReady || state.busy;
     $('chatMeta').disabled = $('chatOptions').disabled || !state.connected || isRunning() || state.chat.origin === 'delegation';
+    $('chatMeta').setAttribute('aria-label', desktop ? $('chatMeta').textContent : '选择当前会话模型');
+    $('chatMeta').classList.toggle('native-meta', desktop);
+    renderDirectorState();
     if (picker && picker.dialog.open) $('modelPicker').disabled = state.busy || (picker.edit && (isRunning() || state.chat?.origin === 'delegation'));
-    $('openFiles').disabled = !state.chat || !state.connected;
-    let sendLabel = '发送';
+    $('openFiles').disabled = desktop || !state.chat || !state.connected;
+    $('chatOptions').hidden = $('openFiles').hidden = $('attach').hidden = desktop;
+    $('moreCodex').hidden = !desktop || !state.chat?.has_more || codex.limit >= 100;
+    $('moreCodex').disabled = !state.connected || !codexReady() || !!codex.detail;
+    let sendLabel = desktop ? '排队发送' : '发送';
     if (isRunning()) {
       const provider = selectedProvider();
       if (state.run.waiting) sendLabel = state.run.waiting.kind === 'permission' ? '提交决定' : '回答';
@@ -228,32 +324,42 @@
     }
     $('send').textContent = sendLabel;
     const pending = pendingRequest();
+    $('openCodex').hidden = !desktop || state.chat?.can_open !== true || !(state.chat?.queue_count > 0);
+    $('openCodex').disabled = !state.connected || !codexReady() || state.busy || !!pending;
     const files = draftFiles(), readyFiles = (!isRunning() || followupFiles()) && files.some(a => a.status === 'ready');
     const staleDraft = !!$('prompt').value && !draftMatchesTarget();
-    $('send').disabled = !state.connected || !state.chatReady || !state.chat || state.busy || !!pending || staleDraft || state.run?.waiting?.submitted || (!$('prompt').value.trim() && !readyFiles) || files.some(a => a.status === 'uploading') || (isRunning() && !supportsInput()) || state.chat.origin === 'delegation';
+    // Expose the visible conversation identity, never an API token or the session store.
+    $('prompt').dataset.handoffId = state.chatReady && state.chat?.id === state.selected &&
+      state.rendered === state.selected && (!desktop || codexReady()) ? state.selected : '';
+    $('prompt').dataset.handoffReady = String(!!(state.connected && !state.busy && !pending && !isRunning() &&
+      !state.run?.waiting && state.chat?.origin !== 'delegation' && !staleDraft && !state.chat?.archived && !files.length));
+    $('send').disabled = !state.connected || !state.chatReady || !state.chat || (desktop && !codexReady()) || state.busy || !!pending || staleDraft || state.run?.waiting?.submitted || (!$('prompt').value.trim() && !readyFiles) || files.some(a => a.status === 'uploading') || (isRunning() && !supportsInput()) || state.chat.origin === 'delegation';
     $('alternateDelivery').hidden = !alternateDelivery();
     $('alternateDelivery').textContent = selectedProvider()?.default_send_now === false ? '立即发送' : '排队';
     $('alternateDelivery').title = selectedProvider()?.default_send_now === false && selectedProvider()?.send_now_mode === 'interrupt' ? '打断当前轮次并立即发送' : $('alternateDelivery').textContent;
     $('alternateDelivery').disabled = $('send').disabled;
     for (const button of $('messages').querySelectorAll('.promote-input')) button.disabled = !state.connected || state.busy || !!pending || !!state.run?.waiting;
-    $('attach').disabled = !state.chat || !state.connected || state.busy || (isRunning() && !followupFiles()) || state.chat.origin === 'delegation';
+    $('attach').disabled = desktop || !state.chat || !state.connected || state.busy || (isRunning() && !followupFiles()) || state.chat.origin === 'delegation';
     $('attach').title = isRunning() ? (followupFiles() ? '给补充附加图片或文件' : state.run?.waiting ? '回答提问时不能附加文件' : '当前来源的运行中补充不能带附件，结束后再添加') : '添加文件或图片';
     $('stop').hidden = !isRunning(); $('stop').disabled = !state.connected || state.busy;
     $('logout').disabled = state.busy;
     $('pendingPanel').hidden = !pending || state.busy;
-    $('pendingText').textContent = pending ? '上次提交结果待核对。请先同步查看消息，再核对原提交；核对操作不会重复执行同一请求。' : '';
-    $('retryPending').disabled = !state.connected || state.busy;
+    $('pendingText').textContent = pending ? '上次提交待核对，请先同步查看。' : '';
+    $('retryPending').disabled = !state.connected || state.busy || (desktop && !codexReady());
     $('dismissPending').disabled = state.busy;
     // 平时不占空间；只有离线或不能补充时才提示。
-    const hint = !state.token || !state.chat ? '' : !state.connected ? '当前显示缓存；联网后同步。草稿保留在手机，不会自动发送。' : isRunning() && !supportsInput() ? '此 CLI 不支持运行中补充；可先写草稿，等本轮结束。' : state.chat.origin === 'delegation' ? '子任务会话只读，请在电脑上查看。' : '';
-    const draftHint = staleDraft ? '运行或提问已变化。草稿已保留，点「用于当前输入」后再提交。' : hint;
+    const hint = !state.token || !state.chat || !state.connected ? '' : isRunning() && !supportsInput() ? '此 CLI 不支持运行中补充，可先写草稿。' : state.chat.origin === 'delegation' ? '子任务会话只读。' : '';
+    const queueCount = state.chat?.queue_count || 0;
+    const desktopHint = codex.detailError || (queueCount ? '已排队 ' + queueCount + ' 条。若长时间未开始，请' + (state.chat.can_open ? '点「在电脑打开」。' : '在电脑 Codex 打开此会话。') : '');
+    const draftHint = staleDraft ? (unified ? '任务或提问已变，草稿已保留。' : '运行或提问已变化。草稿已保留，点「用于当前输入」后再提交。') : hint || (desktop && state.connected ? desktopHint : '');
     $('composerHint').textContent = draftHint; $('composerHint').hidden = !draftHint;
     $('rebindDraft').hidden = !staleDraft || !state.chatReady || !state.connected;
     $('effortSelect').disabled = !state.chat || !state.chatReady || state.busy || !state.connected;
-    $('prompt').placeholder = isRunning() ? (state.run.waiting ? '输入你的回答…' : supportsInput() ? followupHint() : '下一轮消息草稿…') : '输入消息…';
-    $('settingsConnectionState').textContent = !state.token ? '未配置口令' : state.syncVisual ? '正在连接并同步…' : state.connected ? '电脑已连接' : '离线 · 显示上次同步内容';
+    $('prompt').placeholder = desktop ? '下一轮发给电脑上的 Codex…' : isRunning() ? (state.run.waiting ? '输入你的回答…' : supportsInput() ? followupHint() : '下一轮消息草稿…') : '输入消息…';
+    $('settingsConnectionState').textContent = !state.token ? '未配置口令' : state.syncVisual ? '连接中…' : state.connected ? '电脑已连接' : state.linkIssue?.title || '未连接';
     $('settingsSyncTime').textContent = state.lastSync ? date(state.lastSync) : '尚未同步';
     $('reconnect').disabled = !state.token || state.syncVisual;
+    renderConnectionIssue();
     fitPrompt();
   }
   // 辅助工作（模型自己发起的测试、对比等）像子代理的对话一样不出现在会话列表、搜索和新建会话里；
@@ -278,6 +384,13 @@
     const filter = $('projectFilter'); filter.replaceChildren(new Option('全部项目', ''));
     projectOptions(filter, { auxiliaryEntry: true });
     filter.value = state.project;
+    const source = $('archiveFilter');
+    if (hasCodex() !== (source.options.length > 2)) {
+      source.replaceChildren(new Option('当前', 'false'));
+      if (hasCodex()) source.append(new Option('仅 Codex', 'codex'), new Option('仅 MW', 'mw'));
+      source.add(new Option('已归档', 'true')); source.value = String(state.archived);
+      source.classList.toggle('with-codex', hasCodex());
+    }
   }
   function chooseProject(id) { state.project = id; state.limit = 40; state.generation++; renderProjects(); sync(); }
   function pickAuxiliary() {
@@ -304,6 +417,7 @@
     else { const time = element('time', '', listTime(chat.updated_at)); if (chat.updated_at) time.dateTime = chat.updated_at; button.append(time); }
     const project = state.bootstrap?.projects?.find(p => p.id === chat.project_id), meta = element('span', 'chat-meta');
     const projectName = project ? projectCaption(project) : chat.project_name;
+    if (isCodex(chat.id)) meta.append(element('span', 'codex-tag', 'Codex'));
     if (projectName) meta.append(element('span', 'project-tag', projectName));
     if (chat.model) meta.append(element('span', '', chat.model));
     if (meta.childNodes.length) button.append(meta);
@@ -315,29 +429,38 @@
     }
     const draft = (state.drafts[chat.id] || '').trim();
     if (draft && chat.id !== state.selected) { const line = element('span', 'draft'); line.append(element('b', '', '草稿 '), document.createTextNode(draft.replace(/\s+/g, ' ').slice(0, 80))); button.append(line); }
-    button.setAttribute('aria-label', [chat.title || '新对话', active ? (active.waiting ? '等你回答' : '正在执行') : '', projectName, draft ? '有草稿' : ''].filter(Boolean).join('，'));
+    button.setAttribute('aria-label', [chat.title || '新对话', isCodex(chat.id) ? '桌面 Codex' : '', active ? (active.waiting ? '等你回答' : '正在执行') : '', projectName, draft ? '有草稿' : ''].filter(Boolean).join('，'));
     button.addEventListener('click', () => { state.reveal = chat.match && state.query ? { chat: chat.id, message: chat.match.message_id } : null; chooseChat(chat.id); });
     return button;
   }
   function renderList() {
     const list = $('chatList'); list.replaceChildren();
-    const rows = state.project && state.query && isAuxiliary(state.project) ? state.chats.filter(c => (c.title || '').toLocaleLowerCase().includes(state.query.toLocaleLowerCase())) : state.chats;
+    const onlyCodex = $('archiveFilter').value === 'codex', includeCodex = listCodex();
+    const nativeRows = includeCodex && codex.filter === codexFilter() ? codex.rows : [];
+    let rows = onlyCodex ? [] : state.chats;
+    if (state.project && state.query && isAuxiliary(state.project)) rows = rows.filter(c => (c.title || '').toLocaleLowerCase().includes(state.query.toLocaleLowerCase()));
+    if (nativeRows.length) {
+      rows = [...rows, ...nativeRows].sort((a,b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
+    }
     // 执行中/等回答的会话置顶，其余按日期分组。
     const running = rows.filter(c => activeFor(c.id)), rest = rows.filter(c => !activeFor(c.id));
     if (running.length) { list.append(element('p', 'chat-group-label', '进行中')); for (const chat of running) list.append(chatRow(chat)); }
     let bucket = '';
-    for (const chat of rest) {
+    const visibleRows = nativeRows.length && usesRecentListing() ? rest.slice(0, Math.max(0, state.limit - running.length)) : rest;
+    for (const chat of visibleRows) {
       const next = dayBucket(chat.updated_at);
       if (next !== bucket && (running.length || bucket || next !== '今天')) list.append(element('p', 'chat-group-label', next));
       bucket = next; list.append(chatRow(chat));
     }
     if (!rows.length) {
-      if (state.syncing && !state.lastSync) list.append(skeletonList(5));
+      if ((state.syncing && !state.lastSync) || (includeCodex && codex.loading && !codex.listError)) list.append(skeletonList(5));
+      else if (onlyCodex) list.append(emptyBlock(codex.listError || (state.query ? '没有匹配的 Codex 会话' : '没有桌面 Codex 会话'), codex.listError ? '请稍后同步。' : '在电脑 Codex 中开始对话后，回到这里同步。'));
       else if (state.query) list.append(emptyBlock('没有匹配的会话。', '尝试更换搜索关键词或清除项目筛选。', 'search'));
-      else if (state.connected) list.append(emptyBlock('暂无会话，点右上角新建。', '点击顶部「新会话」在电脑项目里发起对话。', 'chat'));
-      else list.append(emptyBlock('暂无缓存，连接后同步会话。', '检查电脑连接桥运行状态后点击右上角同步。', 'sync'));
+      else if (state.connected) list.append(emptyBlock('暂无会话', '点顶部的 ＋ 新建会话。', 'chat'));
+      else list.append(emptyBlock('暂无缓存', '', 'sync'));
     }
-    $('moreChats').hidden = !usesRecentListing() || state.next == null;
+    if (includeCodex && codex.listError && !onlyCodex) list.append(element('p', 'hint', codex.listError));
+    $('moreChats').hidden = !(visibleRows.length < rest.length || (!onlyCodex && usesRecentListing() && state.next != null) || (includeCodex && codex.more));
     const waiting = state.active.filter(r => r.waiting).length;
     document.title = (waiting ? '(' + waiting + ') ' : '') + 'MW 遥控';
   }
@@ -351,6 +474,7 @@
   }
   function reuseChat(incoming) {
     const previous = state.chat;
+    if (previous === incoming) return previous;
     if (!incoming || previous?.id !== incoming.id || !previous.messages || !incoming.messages) return incoming;
     const old = new Map(previous.messages.map(m => [m.id,m]));
     incoming.messages = incoming.messages.map(m => old.has(m.id) && sameData(old.get(m.id),m) ? old.get(m.id) : m);
@@ -368,9 +492,13 @@
   }
   function renderNotes(node, tools, liveRun) {
     const notes = window.MWReceipts?.runNotes(tools) || [];
-    let box = node.querySelector('.interaction-notes');
+    let box = node.querySelector(':scope > .interaction-notes');
     if (!notes.length) { box?.remove(); return; }
-    if (!box) { box = element('div','interaction-notes'); box.setAttribute('aria-label','进度与交互记录'); (node.querySelector('.process-details') || node.querySelector('.message-header')).after(box); }
+    if (!box) {
+      box = element('div','interaction-notes'); box.setAttribute('aria-label','进度与交互记录');
+      const after = node.querySelector(':scope > .process-details') || node.querySelector(':scope > .message-header');
+      if (after) after.after(box); else node.prepend(box);
+    }
     const previous = box._notes || new Map(), next = new Map();
     notes.forEach((note,i) => {
       const key = note.inputId || note.kind + '-' + i, cached = previous.get(key);
@@ -402,24 +530,34 @@
     box._notes = next;
   }
   function messageAuthor(message) {
+    if (isCodex()) {
+      if (message.role === 'user') return message.status === 'queued' ? '你 · 已排队' : '你';
+      if (message.role === 'assistant') return message.phase === 'commentary' ? 'Codex · 进度' : 'Codex';
+    }
     if (message.role !== 'assistant') return message.role === 'user' ? '你' : '系统';
     const fallback = message.status === 'pending' ? state.chat : null;
     const provider = message.provider || fallback?.provider, model = message.model || fallback?.model;
     const source = state.bootstrap?.providers?.find(item => item.id === provider);
     return [providerName(source) || provider,model].filter(Boolean).join(' · ') || 'MW';
   }
-  function renderProcess(node, saved, liveRun) {
+  function publicSegments(saved, liveRun) {
     const segments = new Map();
     (saved || []).forEach((s,i) => {
       const thought = s.kind === 'thought';
       if ((!s.kind || s.kind === 'text' || thought) && typeof s.text === 'string' && (s.text.trim() || thought && Number.isInteger(s.elapsed_ms))) segments.set(s.seq ?? i+1,s);
     });
-    for (const [seq,s] of liveRun?.process || []) if (!segments.has(seq)) segments.set(seq,s);
-    let details = node.querySelector('.process-details');
+    // A replay can fill in ownership absent from an older persisted segment.
+    for (const [seq,s] of liveRun?.process || []) segments.set(seq,{...s,...segments.get(seq)});
+    return segments;
+  }
+  function renderProcess(node, segments) {
+    let details = node.querySelector(':scope > .process-details');
     if (!segments.size) { details?.remove(); return; }
     if (!details) {
-      details = element('details','process-details'); details.open = !!liveRun;
-      details.append(element('summary'),element('div','process-log')); node.querySelector('.message-header').after(details);
+      details = element('details','process-details');
+      details.append(element('summary'),element('div','process-log'));
+      const header = node.querySelector(':scope > .message-header');
+      if (header) header.after(details); else node.prepend(details);
     }
     const rows = [...segments].sort(([a],[b]) => a-b), thoughts = rows.filter(([,s]) => s.kind === 'thought').length;
     details.querySelector('summary').textContent = '工作过程 · ' + (rows.length - thoughts) + ' 段' + (thoughts ? ' · 思考 ' + thoughts + ' 次' : '') + (rows.some(([,s])=>s.saved === false) ? ' · 部分未保存' : '');
@@ -463,7 +601,184 @@
     if (summary && !summary._auto) { summary._auto = true; summary.addEventListener('click', () => { details._userToggled = true; }); }
     if (!details._userToggled && details.open !== live) details.open = live;
   }
+  const agentPrefix = /^子代理 ([^\r\n]{1,240})\r?\n\r?\n/;
+  function agentLaunch(tool) {
+    const receipts = window.MWReceipts, kind = receipts?.toolKind(tool);
+    if (kind === 'subAgentActivity') return receipts.toolArgs(tool)?.activity === 'started';
+    if (kind === 'collabAgentToolCall') return receipts.toolArgs(tool)?.tool === 'spawnAgent';
+    return ['Agent','Task','subagent','subagent_fork'].includes(kind) ||
+      Boolean(tool.target_agent_id && !tool.agent_id && kind !== 'delegate_task');
+  }
+  function splitAgentWork(tools, segments) {
+    const main = {tools:[],segments:new Map()}, groups = new Map();
+    const launches = new Map(), ids = new Map(), labels = new Map();
+    function bind(map, value, key) {
+      if (value) map.set(value,map.has(value) && map.get(value) !== key ? null : key);
+    }
+    function group(key, label) {
+      if (!groups.has(key)) groups.set(key,{label,tools:[],segments:new Map()});
+      const row = groups.get(key);
+      if (!row.label && label) row.label = label;
+      return row;
+    }
+    for (const t of tools) {
+      if (!t.call_id || !agentLaunch(t)) continue;
+      const label = t.target_agent_label || window.MWReceipts?.toolArgs(t)?.agent;
+      const key = 'call:' + t.call_id;
+      launches.set(t.call_id,key); bind(ids,t.target_agent_id,key); bind(labels,label,key);
+      group(key,label);
+    }
+    // Match the explicit launch first. Labels alone are only useful when unique.
+    for (const item of [...tools,...segments.values()]) {
+      const key = launches.get(item.parent_call_id);
+      if (key) bind(ids,item.agent_id,key);
+    }
+    const byId = item => launches.get(item.parent_call_id) || ids.get(item.agent_id) ||
+      (item.agent_id && 'agent:' + item.agent_id);
+    function owner(item, label = item.agent_label) {
+      const key = byId(item) || labels.get(label) || (item.parent_call_id ? 'parent:' + item.parent_call_id : 'legacy:' + label);
+      return group(key,label);
+    }
+    for (const t of tools) {
+      let row = main;
+      if (launches.has(t.call_id)) row = groups.get(launches.get(t.call_id));
+      else if (t.agent_id || t.agent_label || launches.has(t.parent_call_id)) row = owner(t);
+      else if (window.MWReceipts?.toolKind(t) === 'subAgentActivity') {
+        row = owner({agent_id:t.target_agent_id},t.target_agent_label || window.MWReceipts.toolArgs(t)?.agent);
+      }
+      row.tools.push(t);
+    }
+    for (const item of [...tools,...segments.values()]) {
+      const key = byId(item);
+      if (key) bind(labels,item.agent_label,key);
+    }
+    for (const [seq,s] of segments) {
+      const prefix = agentPrefix.exec(s.text);
+      const label = s.agent_label || prefix?.[1];
+      const row = label || s.agent_id || s.parent_call_id ? owner(s,label) : main;
+      row.segments.set(seq,prefix ? {...s,text:s.text.slice(prefix[0].length)} : s);
+    }
+    return {main,groups};
+  }
+  // Keep full output only in the current receipt's DOM, outside the chat cache.
+  function offerToolDetail(entry) {
+    if (!entry.open) return;
+    const body = entry.querySelector(':scope > .tool-entry-body'), ref = entry._tool?.remote_detail;
+    if (!body) return;
+    const old = body.querySelector(':scope > .remote-tool-detail');
+    if (old && old._ref === ref) return;
+    old?.remove();
+    if (!ref || typeof ref !== 'string') return;
+    const box = element('div','remote-tool-detail'), button = element('button','','加载完整记录');
+    box._ref = ref; button.type = 'button'; box.append(button); body.prepend(box);
+    let expired = false;
+    button.addEventListener('click',async () => {
+      const token = state.token;
+      const current = () => token && state.token === token && box.isConnected && entry._tool?.remote_detail === ref;
+      if (!current() || button.disabled) return;
+      if (expired) { syncedChat = null; sync(true,{visual:true}); return; }
+      button.disabled = true; button.textContent = '加载中…';
+      try {
+        const {tool} = await api('api/tool?' + new URLSearchParams({ref}));
+        if (!current()) return;
+        if (!tool || typeof tool !== 'object' || (tool.call_id && entry._tool.call_id && tool.call_id !== entry._tool.call_id))
+          throw new Error('记录已变更');
+        const full = element('details','tool-value'); full.open = true;
+        full.append(element('summary','','完整记录'),element('pre','tool-result',window.MWReceipts.toolText(tool)));
+        box.replaceChildren(full);
+      } catch (error) {
+        if (!current()) return;
+        expired = [404,410].includes(error.status);
+        button.textContent = expired ? '记录已过期，刷新会话' : errorText(error) + ' · 重试';
+        button.disabled = false;
+      }
+    });
+  }
+  function renderWork(node, work, liveRun, expanded) {
+    renderProcess(node,work.segments);
+    renderNotes(node,work.tools,liveRun);
+    let log = node.querySelector(':scope > .tool-details');
+    if (!work.tools.length) log?.remove();
+    else if (window.MWReceipts) {
+      // The shared renderer finds its first descendant log. Keep a newly
+      // arriving main call separate from any child the reader already opened.
+      if (log) window.MWReceipts.renderTools(node,work.tools);
+      else {
+        const host = element('div');
+        window.MWReceipts.renderTools(host,work.tools);
+        log = host.firstElementChild;
+        node.insertBefore(log,node.querySelector(':scope > .agent-groups, :scope > .message-content'));
+        log.addEventListener('toggle',event => {
+          const entry = event.target;
+          // Install at the target after the shared renderer's lazy body fill.
+          if (entry.matches('.tool-entry') && entry.open)
+            entry.addEventListener('toggle',() => offerToolDetail(entry),{once:true});
+        },true);
+      }
+      log.querySelectorAll('.tool-entry[open]').forEach(offerToolDetail);
+      autoOpen(log,expanded);
+    }
+    autoOpen(node.querySelector(':scope > .process-details'),expanded);
+  }
+  function renderAgentWork(node, groups) {
+    let panel = node.querySelector(':scope > .agent-groups');
+    if (!groups.size) { panel?.remove(); return; }
+    function paint(row) {
+      if (!row.open || !panel.open) return;
+      renderWork(row.lastElementChild,row._data,null,true);
+      for (const title of row.querySelectorAll('.tool-entry-heading > strong[title="codex_subAgentActivity"]')) {
+        const tool = title.closest('.tool-entry')._tool;
+        const activity = window.MWReceipts.toolArgs(tool)?.activity;
+        const label = activity === 'started' ? '启动子代理' : activity === 'interacted' ? '协作消息' : '子代理动态';
+        if (title.textContent !== label) title.textContent = label;
+      }
+    }
+    if (!panel) {
+      panel = element('details','agent-groups'); panel._rows = new Map();
+      panel.append(element('summary'));
+      panel.addEventListener('toggle',() => { if (panel.open) for (const row of panel._rows.values()) paint(row); });
+      panel.addEventListener('toggle',() => {
+        if (panel._frame) return;
+        panel._frame = requestAnimationFrame(() => {
+          panel._frame = 0;
+          if (panel.isConnected) { updateJump(); renderRail(); }
+        });
+      },true);
+      node.insertBefore(panel,node.querySelector(':scope > .message-content'));
+    }
+    for (const [key,row] of panel._rows) if (!groups.has(key)) { row.remove(); panel._rows.delete(key); }
+    const counts = (calls,parts,bad,active) => [
+      calls && calls + ' 条调用',parts && parts + ' 段过程',bad && bad + ' 次失败',active && '进行中'
+    ].filter(Boolean).join(' · ');
+    let n = 0, calls = 0, parts = 0, bad = 0;
+    for (const [key,data] of groups) {
+      let row = panel._rows.get(key);
+      if (!row) {
+        row = element('details','agent-row');
+        const heading = element('summary');
+        heading.append(element('strong','agent-name'),element('span','agent-counts'));
+        row.append(heading,element('div','agent-pane'));
+        row.addEventListener('toggle',() => paint(row));
+        panel.append(row); panel._rows.set(key,row);
+      }
+      row._data = data;
+      const failures = data.tools.filter(t => t.status === 'error').length;
+      const active = data.tools.some(t => t.status === 'running' || t.status === 'waiting');
+      n++; calls += data.tools.length; parts += data.segments.size; bad += failures;
+      const name = data.label || '子代理 ' + n, summary = counts(data.tools.length,data.segments.size,failures,active);
+      const heading = row.firstElementChild;
+      if (heading.firstChild.textContent !== name) heading.firstChild.textContent = name;
+      if (heading.lastChild.textContent !== summary) heading.lastChild.textContent = summary;
+      row.classList.toggle('has-failures',!!failures);
+      paint(row);
+    }
+    const summary = '子代理 ' + n + ' 组 · ' + counts(calls,parts,bad);
+    if (panel.firstChild.textContent !== summary) panel.firstChild.textContent = summary;
+  }
   function paintMessage(node, message, liveRun) {
+    node.dataset.handoffRole = message.role === 'user' ? 'user' :
+      message.role === 'assistant' && message.phase !== 'commentary' && !liveRun &&
+      !['pending','error','cancelled','failed'].includes(message.status) ? 'assistant' : '';
     const pending = message.status === 'pending', hasProcess = liveRun?.process.size || message.process?.length;
     const text = (liveRun && (liveRun.output + liveRun.draft)) || message.content || (pending && !hasProcess ? '正在处理…' : '');
     const author = messageAuthor(message);
@@ -474,6 +789,7 @@
       node._text = text; node.querySelector('.copy').hidden = !text;
       const content = node.querySelector('.message-content');
       if (window.MWMarkdown?.render) window.MWMarkdown.render(content,text); else content.textContent = text;
+      if (isCodex()) for (const ref of content.querySelectorAll('.file-reference')) ref.classList.remove('file-reference');
     }
     if (message !== node._message) {
       for (const cls of ['message-files','message-status','usage-summary']) node.querySelector('.' + cls)?.remove();
@@ -481,23 +797,25 @@
       if (['error','cancelled'].includes(message.status)) node.append(element('p','message-status',labels[message.status]));
       if (message.usage) node.append(element('p','hint usage-summary',usageSummary(message.usage)));
     }
-    if (node._run !== liveRun || node._processRevision !== liveRun?.processRevision || !sameData(node._message?.process,message.process))
-      renderProcess(node,message.process,liveRun);
-    if (node._run !== liveRun || node._toolRevision !== liveRun?.toolRevision || !sameData(node._message?.tools,message.tools)) {
+    if (node._run !== liveRun || node._processRevision !== liveRun?.processRevision || !sameData(node._message?.process,message.process) ||
+        node._toolRevision !== liveRun?.toolRevision || !sameData(node._message?.tools,message.tools)) {
       // The event cursor contains the current run. Persisted rows also cover receipts
       // recorded independently (e.g. a command finishing while a chat is reopened).
       const tools = [...(message.tools || [])];
       if (liveRun?.tools.length) {
         const positions = new Map(tools.map((t,i) => [t.call_id,i]));
         for (const t of liveRun.tools) {
-          if (t.call_id && positions.has(t.call_id)) tools[positions.get(t.call_id)] = t;
+          if (t.call_id && positions.has(t.call_id)) {
+            const i = positions.get(t.call_id);
+            tools[i] = {...tools[i],...t};
+          }
           else tools.push(t);
         }
       }
-      if (tools.length) window.MWReceipts?.renderTools(node,tools); else node.querySelector('.tool-details')?.remove();
-      renderNotes(node,tools,liveRun);
+      const {main,groups} = splitAgentWork(tools,publicSegments(message.process,liveRun));
+      renderWork(node,main,liveRun,Boolean(liveRun));
+      renderAgentWork(node,groups);
     }
-    for (const selector of [':scope > .process-details', ':scope > .tool-details']) autoOpen(node.querySelector(selector), Boolean(liveRun));
     node._message = message; node._toolRevision = liveRun?.toolRevision; node._processRevision = liveRun?.processRevision; node._run = liveRun;
     return true;
   }
@@ -507,7 +825,10 @@
     $('chatTitle').textContent = chat?.title || '选择一个会话';
     const project = state.bootstrap?.projects?.find(p => p.id === chat?.project_id);
     const team = teamSelection(chat);
-    $('chatMeta').textContent = chat ? [project?.name, team ? teamLabel(team) : modelTitle(state.bootstrap?.providers?.find(p => p.id === chat.provider),chat.model), chat.archived ? '已归档' : ''].filter(Boolean).join(' · ') : '由电脑上的 MW 执行';
+    const model = chat && (team ? teamLabel(team) : modelTitle(state.bootstrap?.providers?.find(p => p.id === chat.provider),chat.model));
+    const meta = isCodex() ? ['桌面 Codex', project?.name || chat?.project_name, chat?.model]
+      : (unified ? [model, project?.name] : [project?.name, model]).concat(chat?.archived ? '已归档' : '');
+    $('chatMeta').textContent = chat ? meta.filter(Boolean).join(' · ') : '由电脑上的 MW 执行';
     const messages = chat?.messages || [], active = isRunning() ? state.run : null;
     const pending = active && messages.findLast(m => m.role === 'assistant' && m.status === 'pending');
     const live = active && !pending && (active.output || active.draft || active.tools.length || active.process.size);
@@ -519,9 +840,9 @@
     const rows = changedChat ? new Map() : area._rows || new Map(), next = new Map();
     let changed = changedChat;
     if (!list.length) {
-      const empty = !chat ? 'select' : !state.chatReady && state.syncing ? 'loading' : 'start';
+      const empty = isCodex() ? (codex.detailError || state.chatReady ? 'desktop' : 'loading') : !chat ? 'select' : !state.chatReady && state.syncing ? 'loading' : 'start';
       if (changedChat || area._empty !== empty) {
-        area.replaceChildren(empty === 'select' ? emptyBlock('选择已有会话，或新建会话。','会话与运行状态保存在电脑上的模型工作台。','chat') : empty === 'loading' ? skeletonMessages() : emptyBlock('发送一条消息开始工作。','可在下方输入消息，或附加本机文件与图片。','chat')); changed = true;
+        area.replaceChildren(empty === 'select' ? emptyBlock('选择已有会话，或新建会话。','会话与运行状态保存在电脑上的模型工作台。','chat') : empty === 'loading' ? skeletonMessages() : empty === 'desktop' ? emptyBlock('暂无可显示的 Codex 消息', '同步后可查看电脑上已保存的对话。') : emptyBlock('发送一条消息开始工作。','可在下方输入消息，或附加本机文件与图片。','chat')); changed = true;
       }
       area._empty = empty;
     } else {
@@ -615,7 +936,10 @@
     $('runPanel').hidden = !state.run;
     $('runStatus').textContent = state.run?.statusText || labels[state.run?.status] || '';
     const run = state.run, waiting = run?.waiting; $('question').hidden = !waiting; $('question').textContent = waiting?.question || '';
-    if (waiting) $('runStatus').textContent = waiting.submitted ? '已提交，等待 CLI 接收' : waiting.kind === 'permission' ? '等待你审批工具权限' : '模型在等你回答';
+    if (waiting) {
+      const label = waiting.submitted ? '已提交，等待 CLI 接收' : waiting.kind === 'permission' ? '等待你审批工具权限' : '模型在等你回答';
+      $('runStatus').textContent = waiting.agent ? label + ' · ' + waiting.agent : label;
+    }
     $('runPanel').classList.toggle('waiting', !!waiting); $('runPanel').classList.toggle('done', !!state.run && state.run.status !== 'running');
     const choices = $('choices');
     if (choices._waiting !== waiting || choices._run !== run) {
@@ -656,20 +980,25 @@
     let position = run.after;
     for (const event of events || []) {
       position++;
+      const child = event.agent_id || event.agent_label || event.parent_call_id ||
+        event.segment?.agent_id || event.segment?.agent_label || event.segment?.parent_call_id;
+      if (child && (event.type === 'delta' || event.type === 'result')) continue;
       if (event.type === 'delta') { run.draft = event.reset ? '' : run.draft + (event.text || ''); run.statusText = '正在生成…'; }
       else if (event.type === 'text') {
         const s = event.segment, text = typeof event.text === 'string' ? event.text : '', thought = s?.kind === 'thought';
-        if (!thought) run.draft = '';
-        if (s?.final !== false) run.output += text;
+        if (!child && !thought && !(s?.final === false && agentPrefix.test(text))) run.draft = '';
+        if (s?.final !== false) { if (!child) run.output += text; }
         else if ((!s.kind || s.kind === 'text' || thought) && Number.isInteger(s.seq) && s.seq > 0 && (text.trim() || thought && Number.isInteger(s.elapsed_ms))) {
-          const previous = run.process.get(s.seq);
-          if (!previous) { run.process.set(s.seq,{text:text.replace(/^\n+/,''),saved:s.saved !== false,...(thought ? {kind:'thought',elapsed_ms:s.elapsed_ms} : {})}); run.processRevision++; }
-          else if (s.saved === false && previous.saved) { previous.saved = false; run.processRevision++; }
+          const previous = run.process.get(s.seq), item = previous ? {...previous} :
+            {text:text.replace(/^\n+/,''),saved:true,...(thought ? {kind:'thought',elapsed_ms:s.elapsed_ms} : {})};
+          for (const key of ['agent_id','agent_label','parent_call_id']) if (s[key] || event[key]) item[key] = s[key] || event[key];
+          if (s.saved === false) item.saved = false;
+          if (!sameData(previous,item)) { run.process.set(s.seq,item); run.processRevision++; }
         }
       }
       else if (event.type === 'result') { run.output = event.text || ''; run.draft = ''; run.statusText = '正在保存回复…'; }
       else if (event.type === 'status' || event.type === 'error') {
-        run.statusText = event.text || '';
+        if (!child) run.statusText = event.text || '';
         if ((event.returned_inputs?.length || event.returned_attachments?.length) && run.restoredAt !== position) {
           run.restoredAt = position;
           const id = state.selected, texts = event.returned_inputs || [];
@@ -683,11 +1012,14 @@
       }
       else if (event.type === 'tool') {
         updateReceipt(run,event);
+        const tool = run.byCall.get(event.call_id) || event;
         if (event.status === 'waiting' && event.call_id) {
-          if (run.waiting?.call_id !== event.call_id) run.waiting = {call_id:event.call_id,question:event.arguments?.question || '模型在等你回答',options:event.arguments?.options || [],kind:event.arguments?.interaction_kind};
+          if (run.waiting?.call_id !== event.call_id) run.waiting = {call_id:event.call_id,question:tool.arguments?.question || '模型在等你回答',options:tool.arguments?.options || [],kind:tool.arguments?.interaction_kind,
+            agent:tool.agent_id || tool.agent_label ? window.MWReceipts.cliAgentOwner(tool) : ''};
         }
-        else if (run.waiting?.call_id === event.call_id) run.waiting = null;
-        run.statusText = window.MWReceipts.toolStatusText(run.byCall.get(event.call_id) || event,run);
+        else if (run.waiting?.call_id === event.call_id) { run.waiting = null; run.statusText = '正在执行…'; }
+        if (!tool.agent_id && !tool.agent_label && !tool.parent_call_id && !agentLaunch(tool) && tool.name !== 'codex_subAgentActivity')
+          run.statusText = window.MWReceipts.toolStatusText(tool,run);
       } else if (event.type === 'input') applyInput(run,event);
       else if (event.type === 'input_ack') {
         for (const id of event.ids || []) {
@@ -701,17 +1033,22 @@
   }
   function persistCache() {
     const previous = state.cached || {}, chats = { ...(previous.chatData || {}) };
-    if (state.chat) { delete chats[state.chat.id]; chats[state.chat.id] = { ...state.chat, messages: (state.chat.messages || []).slice(-100) }; }
+    if (state.chat && !isCodex()) { delete chats[state.chat.id]; chats[state.chat.id] = { ...state.chat, messages: (state.chat.messages || []).slice(-100) }; }
     const keys = Object.keys(chats); for (const key of keys.slice(0, -8)) delete chats[key];
     state.cached = { bootstrap: state.bootstrap, chats: state.chats, project: state.project, query: state.query, archived: state.archived, chatData: chats, time: state.lastSync };
     if (previous.bootstrap !== state.bootstrap || previous.chats !== state.chats || previous.project !== state.project || previous.query !== state.query ||
-        previous.archived !== state.archived || cacheChat !== state.chat) storage.write('cache', state.cached);
-    cacheChat = state.chat;
+        previous.archived !== state.archived || cacheChat !== state.chat && !isCodex()) storage.write('cache', state.cached);
+    cacheChat = isCodex() ? null : state.chat;
   }
   let cacheChat = null;
+  // The desktop can start new work independently. Keep its foreground view
+  // fresh, but reserve short polling for work that is actually in progress.
+  let retryDelay = 0, offline = false, suspended = false;
   function schedule() {
     clearTimeout(state.timer);
-    if (visible() && state.token) state.timer = setTimeout(() => sync(), isRunning() ? 1500 : 5000);
+    if (!visible() || suspended || offline || !state.token || state.linkIssue?.auth) return;
+    const interval = isRunning() ? 1500 : state.active.length || isCodex() ? 5000 : 30000;
+    state.timer = setTimeout(() => sync(), retryDelay || interval);
   }
   function usesRecentListing() { return !state.project || Boolean(state.query && !isAuxiliary(state.project)); }
   async function loadListing() {
@@ -721,6 +1058,89 @@
     for (let offset = 0; offset < state.limit; offset += 100) pages.push(api('api/chats/recent?' + new URLSearchParams({ limit: String(Math.min(100, state.limit - offset)), offset: String(offset), q: state.query, archived: String(state.archived), ...(state.project ? { project_id: state.project } : {}) })));
     const results = await Promise.all(pages), chats = results.flatMap(page => page.chats || []);
     return { chats, next_offset: results.at(-1)?.next_offset };
+  }
+  function listCodex() {
+    return hasCodex() && !state.archived && $('archiveFilter').value !== 'mw' && !isAuxiliary(state.project);
+  }
+  function codexFilter() { return JSON.stringify([state.project, state.query]); }
+  // Codex 按需刷新。桌面响应慢或不可用时，MW 的列表、发送和活动任务照常工作。
+  async function loadCodexRows() {
+    const generation = state.generation, filter = codexFilter();
+    if (codex.loading?.generation === generation) return;
+    if (codex.filter !== filter) Object.assign(codex, { rows: [], more: false, listError: '', filter });
+    const job = codex.loading = { generation };
+    const current = () => codex.loading === job && generation === state.generation && visible() && listCodex();
+    const rows = new Map(), limit = state.limit;
+    try {
+      let offset = 0;
+      do {
+        const query = new URLSearchParams({limit: String(Math.min(100, limit - offset)), offset: String(offset)});
+        if (state.project) query.set('project_id', state.project);
+        if (state.query) query.set('q', state.query);
+        const page = await api('api/codex/threads?' + query);
+        if (!current()) return;
+        for (const row of page.chats) if (row.native_codex === true && isCodex(row.id)) rows.set(row.id, row);
+        offset = Number.isInteger(page.next_offset) && page.next_offset > offset ? page.next_offset : null;
+      } while (offset !== null && offset < limit);
+      codex.more = offset !== null;
+      codex.listError = '';
+      codex.rows = [...rows.values()];
+    } catch (error) {
+      if (!current()) return;
+      codex.listError = '桌面 Codex 列表暂时不可用。';
+      codex.rows = []; codex.more = false;
+    } finally {
+      if (codex.loading === job) { codex.loading = null; if (generation === state.generation && visible()) renderList(); }
+    }
+  }
+  async function loadCodexChat(earlier = false) {
+    const id = state.selected, generation = state.generation;
+    if (!isCodex(id) || !hasCodex() || codex.detail?.generation === generation) return;
+    const job = codex.detail = { generation };
+    const current = () => codex.detail === job && generation === state.generation && visible() && hasCodex();
+    const limit = earlier ? Math.min(codex.limit + 20, 100) : codex.limit;
+    renderControls();
+    try {
+      const {chat} = await api('api/codex/thread?' + new URLSearchParams({id, limit: String(limit)}));
+      if (!current()) return;
+      if (chat?.id !== id || chat.native_codex !== true || !Array.isArray(chat.messages)) throw new Error('Codex 会话核对失败。');
+      const area = $('messages'), anchor = earlier && area.querySelector('.message');
+      const prev = state.chat, final = chat.messages.findLast(m => m.role === 'assistant' && m.phase === 'final_answer');
+      if (!earlier && state.chatReady && final && !prev.messages.some(m => m.id === final.id) &&
+          (state.view !== 'chat' || (narrow() && !$('workspace').classList.contains('show-chat')))) {
+        toast('Codex 有新回复 · 点此查看', () => openFromToast(id)); buzz(25);
+      }
+      codex.detailError = ''; codex.limit = limit;
+      state.chat = reuseChat(chat); state.chatReady = true;
+      renderChat();
+      if (anchor?.isConnected && state.view === 'chat') {
+        // 将原来第一条消息留在屏幕下方，直接显示新加载的前文。
+        area.scrollTop = Math.max(0, anchor.offsetTop - area.clientHeight * 0.75);
+        state.newContent = false; updateJump();
+      }
+      if (earlier && limit === 100 && chat.has_more) toast('已显示最近 100 轮，更早记录可在电脑查看');
+    } catch (error) {
+      if (!current()) return;
+      const unavailable = [401,403,404,410].includes(error.status);
+      if (unavailable) state.chat = {id, title:'桌面 Codex', messages:[]};
+      state.chatReady = false;
+      codex.detailError = unavailable ? '会话不可用，请重新选择。' : 'Codex 未同步，已暂停发送。';
+      renderChat();
+    } finally {
+      if (codex.detail === job) { codex.detail = null; renderControls(); }
+    }
+  }
+  function syncCodex() {
+    if (!hasCodex()) {
+      codex.rows = []; codex.more = false; codex.loading = codex.detail = null;
+      if (isCodex()) {
+        state.chat = { id:state.selected, title:'桌面 Codex', messages:[] };
+        state.chatReady = false; codex.detailError = '当前电脑未提供桌面 Codex 会话。';
+      }
+      return;
+    }
+    if (listCodex()) loadCodexRows();
+    if (isCodex()) loadCodexChat();
   }
   // 前台同步时比较活动任务：别的会话完成或开始等你回答时给轻提示，点一下直接打开。
   function announceRuns() {
@@ -748,7 +1168,7 @@
   function openFromToast(id) { closeViewer(); if (state.view === 'settings') closeSettings(); chooseChat(id); }
   async function sync(force = false, options = {}) {
     const visual = !!options.visual || !state.lastSync;
-    if (!state.token || !visible()) return;
+    if (!state.token || !visible() || suspended) return;
     if (state.syncing) {
       state.again = true;
       if (force) state.bootstrapAt = 0;
@@ -763,7 +1183,7 @@
     try {
       const needBootstrap = force || !state.bootstrap || Date.now() - state.bootstrapAt > 60000;
       const [bootstrap, listing, active, detail] = await Promise.all([
-        needBootstrap ? api('api/bootstrap') : Promise.resolve(state.bootstrap), loadListing(), api('api/runs/active'), selected ? api('api/chat?' + new URLSearchParams({ id: selected })) : Promise.resolve(null)
+        needBootstrap ? api('api/bootstrap') : Promise.resolve(state.bootstrap), loadListing(), api('api/runs/active'), selected && !isCodex(selected) ? api('api/chat?' + new URLSearchParams({ id: selected })) : Promise.resolve(null)
       ]);
       if (generation !== state.generation || !visible()) return;
       if (!sameData(state.bootstrap,bootstrap)) state.bootstrap = bootstrap; if (needBootstrap) state.bootstrapAt = Date.now();
@@ -771,7 +1191,7 @@
       announceRuns();
       state.connected = true; state.lastSync = Date.now();
       if (detail) {
-        state.chat = reuseChat(detail.chat);
+        syncedChat = state.chat = reuseChat(detail.chat);
         if (detail.active_run_id) {
           if (state.run?.id !== detail.active_run_id) state.run = { id: detail.active_run_id, status: 'running', after: 0, output: '', draft: '', waiting: null, inputs:new Map(), tools:[], byCall:new Map(), toolRevision:0, process:new Map(), processRevision:0, statusText: '正在执行…' };
           const run = state.run;
@@ -782,7 +1202,7 @@
             effortCache.delete(chatEffortKey(state.chat)); effortKey = ''; effortCap = null;
             const saved = await api('api/chat?' + new URLSearchParams({ id: selected }));
             if (generation !== state.generation || !visible()) return;
-            state.chat = reuseChat(saved.chat); run.waiting = null; run.statusText = labels[run.status] || run.status;
+            syncedChat = state.chat = reuseChat(saved.chat); run.waiting = null; run.statusText = labels[run.status] || run.status;
           }
         } else {
           // A run can finish between foreground polls. Read its final events once so
@@ -802,11 +1222,12 @@
         }
         state.chatReady = true;
       }
-      notice(); renderProjects(); renderList(); renderChat(); persistCache();
+      retryDelay = 0; offline = false; state.linkIssue = null;
+      notice(); renderProjects(); syncCodex(); renderList(); renderChat(); persistCache();
     } catch (error) {
-      if (generation === state.generation && visible()) {
-        state.connected = false;
-        notice(error.status === 401 ? errorText(error) : `暂时连不上电脑。${state.lastSync ? '正在显示上次同步的内容。' : ''} ${errorText(error)}`);
+      if (generation === state.generation && visible() && !suspended) {
+        retryDelay = Math.min(120000, retryDelay ? retryDelay * 2 : 15000);
+        markDisconnected(error);
       }
     } finally {
       const nextVisual = state.againVisual;
@@ -842,7 +1263,7 @@
   window.mwBack = () => {
     const dialog = [...document.querySelectorAll('dialog[open]')].pop();
     if (!$('fileViewer').hidden) { closeViewer(); return true; }
-    if (dialog) { dialog.close(); return true; }
+    if (dialog) { if (dialog !== $('directorDialog') || allowDirectorClose()) dialog.close(); return true; }
     if (state.view === 'settings') { closeSettings(); return true; }
     if ($('workspace').classList.contains('show-chat') && narrow()) { showList(); return true; }
     return false;
@@ -859,7 +1280,7 @@
     return list.slice(0, 30);
   }
   function openFilesDialog() {
-    if (!state.chat) return;
+    if (!state.chat || isCodex()) return;
     const list = $('mentionedFiles'), files = mentionedFiles(); list.replaceChildren();
     $('mentionedTitle').hidden = !files.length;
     for (const path of files) {
@@ -956,7 +1377,7 @@
     $('viewerCopy').disabled = !viewerText;
   }
   async function openFile(path) {
-    path = String(path || '').trim(); if (!path || !state.selected) return;
+    path = String(path || '').trim(); if (!path || !state.selected || isCodex()) return;
     if (!state.connected) { notice('电脑未连接，暂时不能打开文件。'); return; }
     const generation = ++viewerGeneration, body = $('viewerBody');
     if ($('fileViewer').hidden) { $('fileViewer').hidden = false; pushLayer('viewer'); }
@@ -989,6 +1410,10 @@
   function closeTop() {
     const dialog = [...document.querySelectorAll('dialog[open]')].pop();
     if (!$('fileViewer').hidden) closeViewer(true);
+    else if (dialog === $('directorDialog') && dialog) {
+      if (allowDirectorClose()) { dialog._popped = true; dialog.close(); }
+      else pushLayer('dialog');
+    }
     else if (dialog) dialog.close();
     else if (state.view === 'settings') closeSettings(true);
     else if ($('workspace').classList.contains('show-chat')) showList(true);
@@ -998,19 +1423,25 @@
     if (!fromHistory) popLayer('chat');
   }
   function chooseChat(id) {
+    syncedChat = null;
     if (!$('workspace').classList.contains('show-chat') && narrow()) pushLayer('chat');
     saveDraft(); state.generation++; state.selected = id; storage.write('selected', id);
-    state.chat = state.cached?.chatData?.[id] || state.chats.find(c => c.id === id) || { id, messages: [] };
+    codex.limit = 12; codex.detailError = ''; codex.detail = null;
+    state.chat = isCodex(id) ? codex.rows.find(c => c.id === id) || {id, title:'桌面 Codex', messages:[]}
+      : state.cached?.chatData?.[id] || state.chats.find(c => c.id === id) || { id, messages: [] };
     state.run = null; state.chatReady = false; state.rendered = ''; $('prompt').value = state.drafts[id] || ''; renderDraftFiles();
     $('workspace').classList.add('show-chat'); renderList(); renderChat(true); sync();
   }
   function resetConnection(token) {
+    syncedChat = null;
+    retryDelay = 0; state.linkIssue = null;
     clearTimeout(state.timer); for (const controller of state.controllers) controller.abort();
     picker = null;
     state.generation++; state.token = token; state.bootstrap = null; state.bootstrapAt = 0; state.chats = []; state.active = [];
     state.chat = null; state.run = null; state.selected = ''; state.project = ''; state.query = ''; state.archived = false; state.next = null;
     state.connected = false; state.syncVisual = false; state.againVisual = false; state.chatReady = false; state.lastSync = 0; state.drafts = {}; state.requests = {}; state.cached = null; state.rendered = ''; state.modes = {}; state.quotaData = null; clearInterval(state.quotaPoll); state.quotaPoll = null; state.quotaPending = new Set(); state.quotaCollapsed = new Set(); state.quotaAll = false; state.quotaLoading = false; state.quotaFolding = 0; state.quotaBusy = false; state.processData = null; state.knownActive = null; state.attachments = {}; previews.clear(); native?.setToken?.(token || '');
     state.answerDrafts = {}; cacheChat = null;
+    Object.assign(codex, codexState());
     storage.clear(); if (token) storage.write('token', token);
     $('prompt').value = ''; $('search').value = ''; $('archiveFilter').value = 'false'; $('workspace').classList.remove('show-chat');
     renderProjects(); renderList(); renderChat(); renderControls();
@@ -1034,7 +1465,7 @@
     }
   }
   async function addFiles(fileList) {
-    const chatId = state.selected; if (!chatId || !state.connected) return;
+    const chatId = state.selected; if (!chatId || !state.connected || isCodex(chatId)) return;
     const list = state.attachments[chatId] = draftFiles(chatId).slice();
     const queue = [];
     for (const file of fileList) {
@@ -1057,10 +1488,10 @@
           method: 'POST', body: file, cache: 'no-store', credentials: 'omit', redirect: 'error',
           headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream', Accept: 'application/json' } });
         let data = {}; try { data = await response.json(); } catch {}
-        if (!response.ok || !data.attachment?.id) throw new Error(data.error || (response.status === 413 ? '文件太大，服务器拒收。' : '附件未保存成功。'));
+        if (!response.ok || !data.attachment?.id) throw Object.assign(new Error(data.error || (response.status === 413 ? '文件太大，服务器拒收。' : '附件未保存成功。')),{status:response.status});
         Object.assign(item, { id: data.attachment.id, status: 'ready', kind: data.attachment.kind || item.kind, warning: data.warning || data.attachment.warning || '', error: '' });
         if (data.warning) toast(item.name + '：' + data.warning);
-      } catch (error) { item.status = 'error'; item.error = error.message || '上传失败'; }
+      } catch (error) { item.status = 'error'; item.error = errorText(error); }
       saveAttachments(); if (state.selected === chatId) { renderDraftFiles(); renderControls(); }
     }
   }
@@ -1089,24 +1520,29 @@
     if (files.some(a => a.status === 'uploading')) { notice('附件还在上传，请稍候。'); return; }
     if (!text && !ready.length) return;
     const id = state.selected, original = $('prompt').value, chat = state.chat, running = isRunning(), run = state.run;
+    const desktop = isCodex(id);
+    if (chat.id !== id || (desktop ? !codexReady() || !text || running || files.length : chat.native_codex)) return;
     if ((text && !draftMatchesTarget()) || (running && (!supportsInput() || run.waiting?.submitted)) || (alternate && !alternateDelivery())) return;
     saveDraft(); state.busy = true; renderControls(); renderRun(); notice();
     const team = teamSelection(chat);
     const route = team ? { mode: 'team', team_config: teamConfig(team) } : { mode: sendMode(chat), ...effortField(chat) };
     const waiting = running && run.waiting, now = selectedProvider()?.default_send_now !== false;
-    const body = running ? { run_id: run.id, text, ...(waiting ? {call_id:waiting.call_id} : {}),
+    const body = desktop ? { chat_id: id, text } : running ? { run_id: run.id, text, ...(waiting ? {call_id:waiting.call_id} : {}),
       ...(alternateDelivery() ? {send_now:alternate ? !now : now} : {}), ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) } : { chat_id: id, provider: chat.provider, model: chat.model, text, ...route, ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) };
     try {
-      const sent = await api(running ? 'api/run/input' : 'api/send', body);
+      const sent = await api(desktop ? 'api/codex/queue' : running ? 'api/run/input' : 'api/send', body);
       if (state.drafts[id] === original) { delete state.drafts[id]; delete state.answerDrafts[id]; storage.write('answerDrafts',state.answerDrafts); storage.write('drafts', state.drafts); if (state.selected === id && $('prompt').value === original) $('prompt').value = ''; }
       if (ready.length) { state.attachments[id] = draftFiles(id).filter(a => !ready.includes(a)); for (const a of ready) previews.delete(a.localId); saveAttachments(); if (state.selected === id) renderDraftFiles(); }
       if (state.selected === id) {
         if (running && state.run === run) { applyInput(run,{text,attachments:ready,...sent}); renderChat(); }
-        notice(); toast(running ? (waiting ? '回答已提交，等待 CLI 接收' : sent?.delivery === 'queued' && !sent.send_now ? '补充已排队，等待 CLI 接收' : '补充已提交，等待 CLI 接收') : '已发送，电脑继续执行'); buzz(15);
+        if (desktop) codex.detail = null;
+        notice(); toast(desktop ? '已排队，等待电脑 Codex 接收' : running ? (waiting ? '回答已提交，等待 CLI 接收' : sent?.delivery === 'queued' && !sent.send_now ? '补充已排队，等待 CLI 接收' : '补充已提交，等待 CLI 接收') : '已发送，电脑继续执行'); buzz(15);
       }
       sync();
-    } catch (error) { notice(errorText(error)); }
-    finally { state.busy = false; renderControls(); renderRun(); }
+    } catch (error) {
+      if (connectionIssue(error) && (pendingRequest() || error.status===401)) markDisconnected(error);
+      else notice(errorText(error));
+    } finally { state.busy = false; renderControls(); renderRun(); }
   }
   let picker = null;
   const providerName = source => source?.picker_label || source?.label || source?.name || source?.id || '';
@@ -1138,7 +1574,7 @@
     if (!chat) return null;
     return Object.hasOwn(chat, 'team_selection') ? chat.team_selection : (chat.team || chat.team_id) ? { mode: 'auto' } : null;
   }
-  const teamLabel = team => '项目组 · ' + (team.name || ({auto:'自动配置', preset:'命名预设', history:'历史配置'}[team.mode]));
+  const teamLabel = team => '托管项目组 · ' + (team.name || ({auto:'自动配置', preset:'命名预设', history:'历史配置'}[team.mode]));
   const teamConfig = team => team ? { mode: team.mode, ...(team.id ? { id: team.id } : {}) } : null;
   const sameTeam = (left, right) => left?.mode === right?.mode && left?.id === right?.id;
   function sourceModels(view, source) {
@@ -1161,7 +1597,7 @@
   function defaultRoute(view) {
     const boot = state.bootstrap, preferred = boot.providers.find(p => p.id === boot.default_provider);
     for (const source of [preferred, ...boot.providers]) {
-      if (!source || source.configured === false || source.picker_unavailable) continue;
+      if (!source || source.exclude_auto || source.configured === false || source.picker_unavailable) continue;
       const models = sourceModels(view, source);
       // A cold native CLI can advertise a preview before its full catalog is read.
       if (!source.picker_filtered && source === preferred && source.kind === 'cli' && source.models_loaded === false && boot.default_model) {
@@ -1196,6 +1632,10 @@
     const view = picker;
     if (!view?.dialog.open) return;
     const sources = pickerSources(), chosen = view.route, team = view.team;
+    if ($('pickerAssistRow')) {
+      $('pickerAssistRow').hidden = !supportsDirector() || !!team || !chosen || sendMode(chosen) !== 'full'
+        || (view.edit && state.chat?.origin === 'delegation');
+    }
     const selectedSource = (state.bootstrap.providers || []).find(p => p.id === chosen?.provider);
     $('pickerToggle').textContent = team ? teamLabel(team) : chosen ? [modelTitle(selectedSource,chosen.model), providerName(selectedSource) || chosen.provider].join(' · ') : '选择模型';
     if ($('pickerPanel').hidden) return;
@@ -1333,6 +1773,7 @@
     const chat = edit ? state.chat : null, dialog = $(edit ? 'chatDialog' : 'newDialog');
     picker = {edit, dialog, dirty:false, route:null, team:teamSelection(chat), catalogs:new Map(), requests:new Map(), frequencies:new Map(), teams:null, teamRequest:0, loading:0, limit:80};
     picker.initialTitle = edit ? $('editTitle').value.trim() : '';
+    if ($('pickerAssist')) $('pickerAssist').checked = picker.initialAssist = Boolean(chat?.team_assist);
     picker.modernGateway = versionAtLeast(state.bootstrap.remote_version, '1.7.0');
     picker.supportsTeams = picker.modernGateway && versionAtLeast(state.bootstrap.version, '0.6.52');
     picker.route = chat?.provider && chat.model ? {provider:chat.provider,model:chat.model} : defaultRoute(picker);
@@ -1365,13 +1806,16 @@
     try {
       const {chat} = await api('api/chats', body);
       let selectionError;
-      if (team) {
+      if (!team && wantsDirector()) {
+        try { Object.assign(chat,await setDirector(chat.id,true)); }
+        catch (error) { selectionError = error; }
+      } else if (team) {
         try { chat.team_selection = await saveTeamSelection(chat.id, team); }
         catch (error) { selectionError = error; }
       }
       $('newDialog').close(); state.chats.unshift(chat); state.cached ||= {}; state.cached.chatData ||= {}; state.cached.chatData[chat.id] = chat;
       chooseChat(chat.id);
-      if (selectionError) toast('会话已创建，项目组选择待核对。' + errorText(selectionError), () => openChatSettings(true));
+      if (selectionError) toast('会话已创建，协作选项待核对。' + errorText(selectionError), () => openChatSettings());
     }
     catch (error) { $('newHint').textContent = errorText(error); }
     finally { state.busy = false; $('create').disabled = false; renderControls(); }
@@ -1442,8 +1886,8 @@
     try { const data = await api('api/remote/status'); if (generation !== state.generation) return; state.processData = data; renderProcesses(); $('processStatus').textContent = `读取时间 ${date(data.checked_at) || '未知'} · 仅展示此时状态`; }
     catch (error) {
       if (generation === state.generation) {
-        $('processStatus').textContent = `状态读取失败；${state.processData ? '下方为上次结果。' : ''}${errorText(error)}`;
-        if (!state.processData) $('processList').replaceChildren(errorBlock(errorText(error)));
+        $('processStatus').textContent = errorText(error) + (state.processData ? ' · 上次结果' : '');
+        if (!state.processData) $('processList').replaceChildren();
       }
     }
     finally { state.processBusy = false; $('refreshProcesses').disabled = false; }
@@ -1733,7 +2177,8 @@ const mwQuota = (() => {
   // 有卡片在查（本机发起，或电脑上另一次刷新）且额度页在前台时轮询缓存，让先查完的来源先显示。
   function quotaPolling() {
     const active = () => state.quotaPending.size > 0 || (state.quotaData?.refreshing || []).length > 0;
-    const showing = () => state.view === 'settings' && state.settingsTab === 'quota' && visible() && !!state.token;
+    const showing = () => state.view === 'settings' && state.settingsTab === 'quota' && visible() &&
+      !suspended && !offline && !state.linkIssue?.auth && !!state.token;
     if (active() && showing() && !state.quotaPoll) {
       const generation = state.generation; let reading = false;
       state.quotaPoll = setInterval(async () => {
@@ -1763,7 +2208,7 @@ const mwQuota = (() => {
       if (!state.quotaPending.size) status('正在读取电脑上的缓存…');
       renderQuota();
       try { const data = await api('api/quota'); if (generation === state.generation) { acceptQuota(data); if (!state.quotaPending.size) status(''); } }
-      catch (error) { status(`额度读取失败；${state.quotaData ? '保留上次结果。' : ''}${errorText(error)}`); }
+      catch (error) { status(errorText(error) + (state.quotaData ? ' · 上次结果' : '')); }
       finally { if (generation === state.generation) { state.quotaLoading = false; quotaBusySync(); renderQuota(); quotaPolling(); } }
       return;
     }
@@ -1790,7 +2235,7 @@ const mwQuota = (() => {
         (busy ? ' 部分来源正由电脑上的另一次查询处理，完成后自动显示。' : '') + (others ? ' 其他卡片仍在刷新…' : ''));
       if (!limited && !busy) toast(summary.failed ? '刷新完成，有 ' + summary.failed + ' 项失败' : '额度已刷新');
     } catch (error) {
-      status(error.name === 'AbortError' ? '查询暂未完成。可稍后重新打开额度页读取缓存，下方仍为上次结果。' : `额度刷新失败；${state.quotaData ? '保留上次结果。' : ''}${errorText(error)}`);
+      status((error.name === 'AbortError' ? '额度查询超时' : '额度刷新失败 · ' + errorText(error)) + (state.quotaData ? ' · 上次结果' : ''));
     } finally {
       if (generation === state.generation) {
         for (const id of targets) state.quotaPending.delete(id);
@@ -1865,6 +2310,228 @@ const mwQuota = (() => {
       location.reload();
     } catch (error) { $('updateStatus').textContent = '界面更新未完成：' + errorText(error); state.updateBusy = false; $('refreshInterface').disabled = false; }
   }
+  // An ordinary chat's director is independent of managed team selection. On
+  // send the server reads the latest switch, including changes made on the PC.
+  let director = null;
+  const supportsDirector = () => versionAtLeast(state.bootstrap?.remote_version,'1.10.0') && versionAtLeast(state.bootstrap?.version,'0.6.74');
+  const wantsDirector = () => !!$('pickerAssist') && !$('pickerAssistRow').hidden && $('pickerAssist').checked;
+  const canDirect = () => supportsDirector() && !isCodex() && state.chat && state.chat.origin !== 'delegation'
+    && !teamSelection(state.chat) && sendMode(state.chat) === 'full';
+  const directorCurrent = d => d && director === d && d.chat_id === state.selected && canDirect()
+    && d.model === state.chat.model && d.provider === state.chat.provider;
+  function renderDirectorState() {
+    const open = $('directorOpen');
+    if (!open) return;
+    open.hidden = !canDirect();
+    const active = !!state.chat?.team_assist;
+    open.dataset.enabled = String(active);
+    open.setAttribute('aria-label', active ? '总监协作已开启，查看设置' : '总监协作已关闭，查看设置');
+    open.disabled = state.busy || !state.connected || !state.chatReady;
+    if (!director) return;
+    const busy = open.disabled || director.saving || !!pendingRequest() || !directorCurrent(director);
+    $('directorToggle').checked = active;
+    $('directorToggle').disabled = busy || isRunning();
+    $('directorSave').disabled = busy || !director.data;
+    $('directorClose').disabled = !!director.saving;
+    $('directorReload').disabled = !!director.saving || !state.connected;
+    $('directorFields').inert = !!director.saving;
+    $('directorState').textContent = !directorCurrent(director) ? '会话或模型已变化，请关闭并重新打开。'
+      : pendingRequest() ? '请先返回会话核对上次提交结果。'
+      : isRunning() ? '本轮已开始。模板修改下轮使用，结束后可以切换开关。'
+      : active ? '已开启。发送时提供分工建议，不自动派单或限制费用。'
+      : '开关已关闭。仅保存模板不会开启协作。';
+  }
+  async function setDirector(id,enabled) {
+    const result = await api('api/chat/update',{id,team_assist:enabled});
+    if (result.chat?.id !== id || result.chat.team_assist !== enabled) throw new Error('未能确认开关状态，请先同步。');
+    return result.chat;
+  }
+  const directorCopy = value => JSON.parse(JSON.stringify(value));
+  const directorChanged = d => !!d?.draft && JSON.stringify(d.draft) !== d.initial;
+  const allowDirectorClose = () => !director?.saving && (!directorChanged(director) || confirm('放弃未保存的模板修改？'));
+  function directorMessage(text, retry = false) {
+    $('directorStatus').textContent = text;
+    $('directorReload').hidden = !retry;
+  }
+  function directorAction(label,fn,cls='') {
+    const button = element('button',cls,label);
+    button.type = 'button'; button.onclick = fn;
+    return button;
+  }
+  function directorSelect(container,label,id,options,value,change) {
+    const box = element('label','director-field',label), select = element('select');
+    if (id) select.id = id;
+    for (const [key,name,disabled] of options) {
+      const option = new Option(name,key); option.disabled = !!disabled;
+      select.add(option);
+    }
+    select.value = value; select.onchange = () => change(select.value);
+    box.append(select); container.append(box);
+    return select;
+  }
+  function directorMembers(d,box,expanded=-1) {
+    const {members} = d.draft, routes = d.data.routes;
+    const byId = new Map(routes.map(r => [r.route_id,r]));
+    const available = m => {
+      const route = byId.get(m.route_id);
+      return route?.available && (!m.effort || route.efforts.includes(m.effort));
+    };
+    const used = new Set(members.map(m => m.route_id));
+    const free = routes.filter(r => r.available && !used.has(r.route_id));
+    const heading = element('h3'), rows = element('div'), hint = element('p','hint');
+    const count = () => {
+      const n = members.filter(m => m.enabled && available(m)).length;
+      heading.textContent = '调度成员 · ' + n + '/' + members.length;
+      hint.textContent = n ? '按优先顺序排列。点开成员可更换模型、移动或停用。' : '没有可用成员，可添加模型或选择共同执行。';
+    };
+    count(); box.replaceChildren(heading,hint,rows);
+    const redraw = index => {
+      directorMembers(d,box,index);
+      const target = box.querySelector('.director-member[open]>summary') || box.querySelector('#directorAdd');
+      target?.focus({preventScroll:true}); target?.scrollIntoView({block:'nearest'});
+    };
+    const routeLabel = r => {
+      const alias = r.provider === 'qoder_cli' && ({kmodel_latest:'Kimi',mmodel_latest:'MiniMax'})[r.model];
+      return (r.provider_label || r.provider) + ' · ' + (alias ? alias+' ('+r.model+')' : r.model);
+    };
+    for (const [index,m] of members.entries()) {
+      const row = element('details','director-member'), title = element('summary'), r = byId.get(m.route_id);
+      const mark = () => {
+        const name = r ? routeLabel(r) : m.route_id;
+        title.replaceChildren(element('span','', (index+1)+'  '+name),
+          element('small','',!m.enabled ? '已停用' : !available(m) ? '不可用' : EFFORT_LABELS[m.effort] || m.effort));
+      };
+      mark(); row.open = index === expanded; row.append(title); rows.append(row);
+      if (!row.open) row.ontoggle = () => { if (row.open && row.childElementCount === 1) populate(); };
+      else populate();
+      function populate() {
+        const controls = element('div','director-card');
+        const enabled = element('label','switch-row','启用成员'), toggle = element('input');
+        toggle.type = 'checkbox'; toggle.setAttribute('role','switch'); toggle.checked = m.enabled;
+        toggle.onchange = () => { m.enabled = toggle.checked; mark(); count(); };
+        enabled.append(toggle); controls.append(enabled);
+        const choices = [[m.route_id,r ? routeLabel(r) : m.route_id], ...free.map(item => [item.route_id,routeLabel(item)])];
+        directorSelect(controls,'来源和模型','',choices,m.route_id,value => {
+          m.route_id = value; m.effort = ''; redraw(index);
+        });
+        const levels = [...new Set([...(r?.efforts || []),m.effort])].filter(Boolean);
+        directorSelect(controls,'推理强度','',[['','来源默认'],...levels.map(v => [v,EFFORT_LABELS[v] || v,!r?.efforts.includes(v)])],
+          m.effort,value => { m.effort = value; mark(); count(); }).disabled = !levels.length;
+        const actions = element('div','director-actions');
+        for (const [label,delta] of [['上移',-1],['下移',1]]) {
+          const move = directorAction(label,() => {
+            members.splice(index,1); members.splice(index+delta,0,m); redraw(index+delta);
+          });
+          move.disabled = index+delta < 0 || index+delta >= members.length; actions.append(move);
+        }
+        actions.append(directorAction('移除',() => { members.splice(index,1); redraw(-1); }));
+        controls.append(actions); row.append(controls);
+      }
+    }
+    if (free.length) directorSelect(box,'添加成员','directorAdd',[['','选择来源和模型…'],...free.map(r => [r.route_id,routeLabel(r)])],'',route_id => {
+      if (route_id) { members.push({route_id,enabled:true,effort:''}); redraw(members.length-1); }
+    });
+  }
+  function paintDirector(d,scope='chat',reset=false) {
+    const data = d.data, root = $('directorFields'), grid = element('div','director-grid');
+    d.scope = scope;
+    const source = scope === 'chat' ? data.settings : data.global_settings;
+    d.initial = JSON.stringify(source);
+    const draft = d.draft = directorCopy(reset ? data.defaults : source);
+    root.replaceChildren();
+    const target = directorSelect(root,'保存范围','directorScope',[['chat',data.scope === 'chat' ? '仅本会话 · 已单独设置' : '仅本会话 · 当前跟随全局'],['global','全局 · 影响所有跟随的会话']],scope,value => {
+      if (!allowDirectorClose()) { target.value = scope; return; }
+      directorMessage(''); paintDirector(d,value);
+    });
+    const summary = element('p','director-summary'), guide = element('p');
+    const explain = () => {
+      const template = data.templates.find(t => t.id === draft.template);
+      const policy = {auto:data.agent_policy.reason,external:'优先调度名单中的其他来源。',allow:'可按需使用总监自己的子代理。'};
+      summary.textContent = [template?.description, draft.mode === 'coordinate' ? '总监调度和验收，成员执行。' : '总监也参与执行。',policy[draft.subagents]].join(' ');
+      guide.textContent = template?.guide || '';
+    };
+    for (const [key,label,items] of [
+      ['template','任务模板',data.templates.map(t => [t.id,t.name])],
+      ['mode','运行模式',[['coordinate','仅统筹'],['participate','共同执行']]],
+      ['budget','预算偏好',[['quality','完成度优先'],['balanced','平衡'],['save','节省优先']]],
+      ['subagents','子代理',[['auto','按来源'],['external','优先外部成员'],['allow','按需自开']]]
+    ]) directorSelect(grid,label,'director-'+key,items,draft[key],value => { draft[key] = value; explain(); });
+    explain(); root.append(grid,summary);
+    const note = element('label','director-field','补充偏好与预算'), input = element('textarea');
+    input.id = 'directorNote'; input.rows = 2; input.maxLength = 500; input.value = draft.note;
+    input.placeholder = '如关键结论独立复核，额外支出先问我';
+    input.oninput = () => { draft.note = input.value; }; note.append(input); root.append(note);
+    const members = element('section','director-members'); root.append(members); directorMembers(d,members);
+    const help = element('details','director-help');
+    help.append(element('summary','','协作方式与本轮建议'),
+      element('p','','直接发要求时按当前会话工作。打开总监后，每轮附加建议。需要跟踪派工、预算和交付时，在模型列表中选托管项目组。'),
+      guide,element('p','',data.guide),...data.tools.map(t => element('p','',t)));
+    if (data.scope === 'chat' && scope === 'chat') {
+      const follow = directorAction('跟随全局',() => {
+        if (confirm('移除本会话的单独模板，改用全局设置？')) saveDirector(d,null);
+      });
+      follow.id = 'directorFollow'; root.append(follow);
+    }
+    const resetButton = directorAction('恢复推荐',() => {
+      if (allowDirectorClose()) { paintDirector(d,scope,true); directorMessage('推荐值已填入，保存后生效。'); $('directorBody').scrollTop = 0; }
+    });
+    resetButton.id = 'directorReset'; root.append(resetButton,help);
+    $('directorSave').hidden = false;
+    $('directorSave').textContent = scope === 'chat' ? '保存到本会话' : '保存为全局';
+    renderDirectorState();
+  }
+  async function openDirector() {
+    if (!canDirect() || !state.chatReady || state.busy || !state.connected) return;
+    const {provider,model} = state.chat;
+    const params = {chat_id:state.selected,provider,model}, d = director = {...params};
+    $('directorOwner').textContent = [providerName(selectedProvider()) || provider,model].join(' · ');
+    $('directorFields').replaceChildren(); $('directorSave').hidden = true;
+    directorMessage('读取模板和模型目录，首次可能需要几秒…');
+    if (!$('directorDialog').open) { $('directorDialog').showModal(); pushLayer('dialog'); }
+    $('directorBody').scrollTop = 0;
+    renderDirectorState();
+    try {
+      const data = await api('api/team/director?' + new URLSearchParams(params));
+      if (!directorCurrent(d)) return;
+      d.data = data; paintDirector(d); directorMessage(''); $('directorBody').scrollTop = 0;
+    } catch (error) { if (director === d) directorMessage(errorText(error),true); }
+  }
+  async function saveDirector(d,settings) {
+    if (!directorCurrent(d) || !d.data || d.saving || state.busy || pendingRequest()) return;
+    const {chat_id,provider,model,scope} = d;
+    d.saving = true; renderDirectorState(); directorMessage('正在保存…');
+    try {
+      const data = await api('api/team/director',{chat_id,provider,model,scope,revision:d.data.revision,settings});
+      if (!directorCurrent(d)) return;
+      d.data = data; paintDirector(d,scope);
+      directorMessage(scope === 'global' ? (data.scope === 'chat' ? '已保存。此会话仍使用单独模板。' : '已保存全局模板。')
+        : settings ? '已保存到本会话。' : '已跟随全局。');
+      $('directorBody').scrollTop = 0;
+    } catch (error) { if (director === d) directorMessage(errorText(error),true); }
+    finally { d.saving = false; renderControls(); }
+  }
+  if ($('directorOpen')) {
+    $('directorOpen').onclick = openDirector;
+    $('directorClose').onclick = () => { if (allowDirectorClose()) $('directorDialog').close(); };
+    $('directorDialog').oncancel = event => { if (!allowDirectorClose()) event.preventDefault(); };
+    $('directorReload').onclick = () => { if (allowDirectorClose()) openDirector(); };
+    $('directorSave').onclick = () => saveDirector(director,director.draft);
+    $('directorToggle').onchange = async event => {
+      const d = director, enabled = event.target.checked;
+      if (!directorCurrent(d) || d.saving || state.busy || isRunning() || pendingRequest()) return renderDirectorState();
+      d.saving = true; renderDirectorState();
+      try {
+        const patch = await setDirector(d.chat_id,enabled);
+        if (directorCurrent(d)) {
+          state.chat = {...state.chat,...patch};
+          directorMessage(enabled ? '已开启，模板修改需另存。' : '已关闭，保留原有模板。');
+          $('directorBody').scrollTop = 0;
+          sync(true);
+        }
+      } catch (error) { if (director === d) directorMessage(errorText(error),true); }
+      finally { d.saving = false; renderControls(); }
+    };
+  }
   async function saveTeamSelection(chatId, team) {
     const result = await api('api/team/selection', {chat_id:chatId, selection:teamConfig(team)});
     return result.selection;
@@ -1875,7 +2542,7 @@ const mwQuota = (() => {
   const chatEffortKey = chat => chat ? chat.provider + '\n' + chat.model : '';
   async function refreshEffort() {
     const chat = state.chat, key = chatEffortKey(chat);
-    if (!chat?.provider || !chat?.model || !state.token || teamSelection(chat)) { effortCap = null; effortKey = ''; renderEffort(); return; }
+    if (isCodex() || !chat?.provider || !chat?.model || !state.token || teamSelection(chat)) { effortCap = null; effortKey = ''; renderEffort(); return; }
     if (key === effortKey && effortCap) { renderEffort(); return; }
     effortKey = key;
     if (effortCache.has(key)) { effortCap = effortCache.get(key); renderEffort(); return; }
@@ -1909,7 +2576,7 @@ const mwQuota = (() => {
   }
   async function changeEffort() {
     const select = $('effortSelect'), cap = effortCap, chat = state.chat;
-    if (!cap || !chat || state.busy || !state.connected) { renderEffort(); return; }
+    if (!cap || !chat || state.busy || !state.connected || isCodex()) { renderEffort(); return; }
     const id = chat.id; let body;
     if (cap.mode === 'variant') {
       const model = select.selectedOptions[0]?.dataset.model;
@@ -1923,14 +2590,14 @@ const mwQuota = (() => {
     finally { state.busy = false; renderControls(); }
   }
   function openChatSettings(expanded = false) {
-    if (!state.chat || state.busy) return;
+    if (!state.chat || state.busy || isCodex()) return;
     saveDraft(); state.editId = state.selected; $('editTitle').value = state.chat.title || '新对话';
     $('archiveChat').textContent = state.chat.archived ? '恢复会话' : '归档会话'; $('archiveChat').disabled = isRunning();
     $('editHint').textContent = isRunning() ? '会话正在执行，可改标题；模型和归档需等任务结束。' : '任务由电脑上的 MW 执行。';
     $('chatDialog').showModal(); pushLayer('dialog'); mountPicker(true, expanded);
   }
   async function updateChat(event, archive = false) {
-    event?.preventDefault(); if (state.busy || !state.connected || state.editId !== state.selected || !state.chat) return;
+    event?.preventDefault(); if (state.busy || !state.connected || state.editId !== state.selected || !state.chat || isCodex()) return;
     const id = state.editId, running = isRunning(); if (archive && running) return;
     const oldTeam = teamSelection(state.chat), team = picker.team;
     const editRoute = picker.dirty && !archive && !running && state.chat.origin !== 'delegation';
@@ -1943,10 +2610,16 @@ const mwQuota = (() => {
       if (Object.keys(fields).length) {
         const {chat} = await api('api/chat/update', {id,...fields});
         chatSaved = true;
-        if (state.selected === id) state.chat = {...chat,team_selection:oldTeam};
+        if (state.selected === id) state.chat = {...state.chat,...chat,team_selection:oldTeam};
       }
       const selection = editRoute && !sameTeam(oldTeam,team) ? await saveTeamSelection(id,team) : oldTeam;
-      if (state.selected === id && editRoute) state.chat = {...state.chat,team_selection:selection};
+      if (state.selected === id && editRoute) state.chat = {...state.chat,team_selection:selection,...(selection ? {team_assist:false} : {})};
+      if (!archive && !running && !selection && $('pickerAssistRow') && !$('pickerAssistRow').hidden &&
+          wantsDirector() !== picker.initialAssist) {
+        chatSaved = chatSaved || editRoute;
+        const result = await setDirector(id,wantsDirector());
+        if (state.selected === id) state.chat = {...state.chat,...result};
+      }
       $('chatDialog').close(); renderChat(); sync(true);
     }
     catch (error) {
@@ -1955,18 +2628,109 @@ const mwQuota = (() => {
     }
     finally { state.busy = false; $('saveChat').disabled = false; $('archiveChat').disabled = isRunning(); renderControls(); }
   }
+  // 新脚本可能先于缓存里的入口页更新。操作按钮和事件绑定一起安装。
+  for (const [id, anchor, label] of [['moreCodex','openFiles','更早消息'], ['openCodex','attach','在电脑打开']]) {
+    const button = element('button','secondary compact-button',label);
+    button.id = id; button.type = 'button'; button.hidden = true; $(anchor).before(button);
+  }
+  $('openCodex').title = '在电脑 Codex 打开此会话，不会重复提交消息';
+  if (unified) {
+    // The Android shell supplies the workspace switcher. Reuse the original
+    // controls so that busy state, permissions and event handlers stay intact.
+    document.documentElement.classList.add('unified');
+    document.title = 'MW · Workstation';
+    $('newChat').before($('connection'));
+    $('listMore').hidden = $('chatMore').hidden = false;
+    const menu = $('remoteActions');
+    for (const [id,group,label] of [
+      ['chatOptions','conversationActions','会话设置'],['openFiles','conversationActions','查看电脑文件'],
+      ['sync','computerActions','同步会话'],['settings','computerActions','电脑端设置']
+    ]) {
+      const button = $(id);
+      if (id === 'chatOptions') button.replaceChildren(icon('chat'));
+      button.classList.remove('icon-button');
+      button.append(document.createTextNode(label));
+      $(group).append(button);
+    }
+    function openActions(forChat) {
+      menu.chatId = state.selected;
+      $('conversationActions').hidden = !forChat || !state.chat;
+      const shared = document.documentElement.classList.contains('shared-menu');
+      $('remoteActionsTitle').textContent = shared ? 'Workstation 工具'
+        : forChat && state.chat ? $('chatTitle').textContent : '电脑端';
+      pair.hidden = !shared || !!state.token;
+      $('sync').hidden = !pair.hidden;
+      $('remoteActionsInfo').textContent = [forChat && state.chat && $('chatMeta').textContent, $('syncTime').textContent].filter(Boolean).join(' · ');
+      menu.showModal();
+    }
+    $('listMore').onclick = () => openActions(false);
+    $('chatMore').onclick = () => openActions(true);
+    // New shells supply one native overflow button. Keep the web buttons in
+    // older builds and until the host has positively detected this handler.
+    const updates=element('button','workspace-updates','检查更新');
+    updates.type='button';updates.prepend(icon('sync'));updates.onclick=()=>showSettings('updates');
+    const pair=element('button','','连接电脑');
+    pair.hidden=true;pair.type='button';pair.prepend(icon('gear'));pair.onclick=()=>showSettings('connection');
+    $('computerActions').append(updates,pair);
+    window.mwWorkspaceMenu=(action='')=>{
+      if (!['','settings','update','history','new'].includes(action)) return false;
+      if (!action && menu.open) { menu.close(); return true; }
+      if (state.busy || state.updateBusy || document.querySelector('dialog[open]') || !$('fileViewer').hidden ||
+          (state.view === 'settings' && $('token').value)) {
+        toast('请先完成当前操作'); return false;
+      }
+      if (action === 'new' && (!state.connected || !state.bootstrap)) {
+        toast(state.token ? '请先连接电脑' : '请先配置连接口令'); return false;
+      }
+      if (action === 'history' && !state.token) { toast('请先连接电脑'); return false; }
+      saveDraft();
+      if (action === 'settings' || action === 'update') {
+        showSettings(action === 'update' ? 'updates' : 'connection');
+        return true;
+      }
+      if (state.view === 'settings') closeSettings();
+      const inChat = $('workspace').classList.contains('show-chat');
+      if (action === 'new') openNew();
+      else if (action === 'history') {
+        if (inChat && narrow()) showList();
+        else $('search').focus();
+      } else openActions(!!state.token && (!narrow() || inChat));
+      return true;
+    };
+    window.mwWorkspaceMenu.shared=true;
+    // Android's mwBack closes this transient sheet directly. Do not push it
+    // onto WebView history over the dialogs that its buttons open.
+    menu.addEventListener('click', event => {
+      if (event.target.closest('button')) menu.close();
+    },true);
+    document.querySelector('.welcome-lead').textContent = '首次连接请输入电脑端的独立连接口令。对话和任务在电脑上运行。';
+  }
   const alternateButton = element('button','alternate-delivery'); alternateButton.id = 'alternateDelivery'; alternateButton.type = 'button'; alternateButton.hidden = true;
   $('send').before(alternateButton); alternateButton.onclick = e => send(e,true);
   const rebindButton = element('button','rebind-draft','用于当前输入'); rebindButton.id = 'rebindDraft'; rebindButton.type = 'button'; rebindButton.hidden = true;
   $('composerHint').after(rebindButton); rebindButton.onclick = () => { bindDraft(); renderControls(); };
   $('composer').addEventListener('submit', send);
+  $('openCodex').addEventListener('click', async () => {
+    const chatId = state.selected;
+    if (!isCodex(chatId) || !codexReady() || !state.connected || state.busy || pendingRequest() ||
+        state.chat.can_open !== true || !(state.chat.queue_count > 0)) return;
+    state.busy = true; renderControls();
+    try {
+      await api('api/codex/open', {chat_id:chatId});
+      if (state.selected === chatId) { codex.detail = null; toast('已请求电脑打开原会话，等待 Codex 接收'); }
+      sync();
+    } catch (error) { notice(errorText(error)); }
+    finally { state.busy = false; renderControls(); }
+  });
   $('retryPending').addEventListener('click', async () => {
     const entry = pendingRequest(); if (!entry || state.busy || !state.connected) return;
     const [key] = entry, [path, body] = JSON.parse(key), chatId = state.selected;
+    if (isCodex(chatId) ? !codexReady() || !['api/codex/queue','api/codex/open'].includes(path) || body.chat_id !== chatId : path.startsWith('api/codex/')) return;
     state.busy = true; renderControls();
     try {
       await api(path, body);
-      if (body.text && state.drafts[chatId]?.trim() === body.text) { delete state.drafts[chatId]; storage.write('drafts', state.drafts); if (state.selected === chatId && $('prompt').value.trim() === body.text) $('prompt').value = ''; }
+      if (isCodex(chatId) && state.selected === chatId) codex.detail = null;
+      if (path !== 'api/codex/open' && body.text && state.drafts[chatId]?.trim() === body.text) { delete state.drafts[chatId]; delete state.answerDrafts[chatId]; storage.write('answerDrafts',state.answerDrafts); storage.write('drafts', state.drafts); if (state.selected === chatId && $('prompt').value.trim() === body.text) $('prompt').value = ''; }
       notice('已确认提交结果，正在同步。'); sync();
     } catch (error) { notice(errorText(error)); }
     finally { state.busy = false; renderControls(); }
@@ -1983,7 +2747,12 @@ const mwQuota = (() => {
     } });
   $('back').addEventListener('click', () => showList());
   window.addEventListener('popstate', () => { if (skipPop) { skipPop--; afterPop.splice(0).forEach(fn => fn()); return; } closeTop(); });
-  for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('close', () => popLayer('dialog'));
+  for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('close', () => {
+    if (dialog === $('remoteActions')) return;
+    if (dialog === $('directorDialog')) director = null;
+    if (!dialog._popped) popLayer('dialog');
+    dialog._popped = false;
+  });
   $('sync').addEventListener('click', () => sync(true, { visual: true }));
   $('newChat').addEventListener('click', openNew);
   $('newProject').addEventListener('change', () => {
@@ -2018,6 +2787,7 @@ const mwQuota = (() => {
   $('checkUpdate').addEventListener('click', checkUpdate);
   $('refreshInterface').addEventListener('click', refreshInterface);
   $('chatOptions').addEventListener('click', () => openChatSettings());
+  $('moreCodex').addEventListener('click', () => { if (state.connected && codexReady() && state.chat.has_more) loadCodexChat(true); });
   $('chatMeta').addEventListener('click', () => openChatSettings(true));
   $('effortSelect').addEventListener('change', changeEffort);
   $('openFiles').addEventListener('click', openFilesDialog);
@@ -2084,21 +2854,41 @@ const mwQuota = (() => {
   let searchTimer;
   $('search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.query = $('search').value.trim(); state.limit = 40; state.generation++; sync(); }, 250); });
   $('moreChats').addEventListener('click', () => { state.limit += 40; state.generation++; sync(); });
-  function resume() { if (visible()) { sync(true); if (state.view === 'settings' && state.settingsTab === 'processes') loadProcesses(); if (state.view === 'settings' && state.settingsTab === 'quota') loadQuota(false); } }
-  document.addEventListener('visibilitychange', () => {
-    if (visible()) resume(); else { saveDraft(); clearTimeout(state.timer); state.again = false; for (const controller of state.controllers) controller.abort(); }
-  });
-  window.addEventListener('pageshow', resume); window.addEventListener('online', resume);
+  function resume() {
+    if (!visible()) return;
+    const waking = suspended;
+    suspended = false;
+    if (!waking && state.syncing) return;
+    sync(true);
+    if (state.view === 'settings' && state.settingsTab === 'processes') loadProcesses();
+    if (state.view === 'settings' && state.settingsTab === 'quota') loadQuota(false);
+  }
+  function pauseSync() {
+    suspended = true;
+    saveDraft();
+    clearTimeout(state.timer); state.again = false;
+    clearInterval(state.quotaPoll); state.quotaPoll = null;
+    // Only read requests are abortable. In-flight sends and uploads retain
+    // their original request IDs and can finish without being submitted again.
+    for (const controller of state.controllers) controller.abort();
+  }
+  document.addEventListener('visibilitychange', () => { if (visible()) resume(); else pauseSync(); });
+  window.addEventListener('pageshow', e => { if (e.persisted || suspended) resume(); });
+  window.addEventListener('online', () => { offline = false; retryDelay = 0; resume(); });
   window.addEventListener('mw-resume', () => { state.paused = false; resume(); });
-  window.addEventListener('mw-pause', () => { state.paused = true; saveDraft(); clearTimeout(state.timer); state.again = false; for (const controller of state.controllers) controller.abort(); });
-  window.addEventListener('offline', () => { state.connected = false; notice('手机已离线。缓存仍可查看，草稿不会自动发送。'); renderControls(); });
-  window.addEventListener('pagehide', () => { saveDraft(); clearTimeout(state.timer); });
+  window.addEventListener('mw-pause', () => { state.paused = true; pauseSync(); });
+  window.addEventListener('offline', () => {
+    offline = true;
+    clearTimeout(state.timer); clearInterval(state.quotaPoll); state.quotaPoll = null;
+    if (state.token) { markDisconnected({offline:true}); renderControls(); }
+  });
+  window.addEventListener('pagehide', pauseSync);
   const fragmentToken = new URLSearchParams(location.hash.slice(1)).get('token');
   if (fragmentToken) { history.replaceState(null, '', location.pathname + location.search); if (fragmentToken !== state.token) resetConnection(fragmentToken); }
   if (state.token && state.cached) {
     state.bootstrap = state.cached.bootstrap; state.chats = state.cached.chats || []; state.lastSync = state.cached.time || 0;
     state.project = state.cached.project || ''; state.query = state.cached.query || ''; state.archived = !!state.cached.archived; $('search').value = state.query; $('archiveFilter').value = String(state.archived);
-    state.chat = state.cached.chatData?.[state.selected] || null; $('prompt').value = state.drafts[state.selected] || '';
+    state.chat = isCodex() ? {id:state.selected, title:'桌面 Codex', messages:[]} : state.cached.chatData?.[state.selected] || null; $('prompt').value = state.drafts[state.selected] || '';
     if (state.chat) $('workspace').classList.add('show-chat');
   }
   try { history.replaceState({ mwLayer: 'base' }, ''); } catch {}
@@ -2124,7 +2914,9 @@ const mwQuota = (() => {
   window.addEventListener('mw-native-ready', () => {
     native = window.MWNative || null;
     try { native?.setToken?.(state.token || ''); } catch {}
-    announceRuns();
+    // During startup the page may not yet have received an authoritative
+    // active list. Do not wipe pending native reminders with a synthetic [].
+    if (visible() && state.knownActive !== null) announceRuns();
     renderNotify();
     if (viewerData && !$('fileViewer').hidden) showView($('viewerTabs').querySelector('[aria-selected="true"]')?.dataset.view || 'preview');
   });

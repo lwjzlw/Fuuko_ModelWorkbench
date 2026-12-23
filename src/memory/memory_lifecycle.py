@@ -5,6 +5,8 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import memory_settings
+
 STATUSES = {'candidate', 'active', 'superseded', 'stale', 'retracted'}
 FIELDS = {'memory_type', 'subject', 'assertion_type', 'valid_from', 'valid_until',
           'review_after', 'supersedes', 'conflicts_with', 'related_revisions'}
@@ -305,7 +307,8 @@ def transition(memory, project_id, provider, model, identity, action, expected_r
     return result
 
 
-# Notes written by a model (memory_note_write) or the background job take effect without a user click:
+# Unless shared notes require confirmation, notes written by a model or the background job
+# take effect without a user click:
 # settle() runs the same checks as the panel's 「采用」. A note that fails them (e.g. it conflicts with
 # another active note on the same subject) stays a candidate; after AUTO_SETTLE_HOURS settle_backlog()
 # adopts it if the checks pass by then and otherwise withdraws it. Every step is a revision with
@@ -313,6 +316,13 @@ def transition(memory, project_id, provider, model, identity, action, expected_r
 # replacement is withdrawn.
 AUTOMATED = ('auto', 'model')
 AUTO_SETTLE_HOURS = 72
+CONFIRM_REASON = '等待用户在「跨会话记忆 → 暂缓生效」中采用或撤回。'
+
+
+def requires_confirmation(memory, row):
+    """Use the current policy, including for notes already pending when the switch changed."""
+    return (row['scope'] in ('global', 'project')
+            and memory_settings.read(memory.store.data_dir)['confirm_shared_notes'])
 
 
 def _automated_candidate(db, identity):
@@ -329,6 +339,9 @@ def settle(memory, identity, actor='auto'):
             row, eligible = _automated_candidate(db, identity)
             if not eligible:
                 return {'id': identity, 'status': row['lifecycle_status'] if row is not None else '', 'pending_reason': ''}
+            if requires_confirmation(memory, row):
+                return {'id': identity, 'status': 'candidate', 'pending_reason': CONFIRM_REASON,
+                        'requires_confirmation': True}
             final_row = _apply(db, row, 'accept', metadata(None, row), actor, '自动生效')
             return {'id': identity, 'status': final_row['lifecycle_status'], 'pending_reason': ''}
     except ValueError as exc:
@@ -340,7 +353,7 @@ def _withdraw(memory, identity, reason):
         with memory.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
             row, eligible = _automated_candidate(db, identity)
-            if not eligible: return False
+            if not eligible or requires_confirmation(memory, row): return False
             _apply(db, row, 'retract', metadata(None, row), 'auto', '自动撤回',
                    '超过'+str(AUTO_SETTLE_HOURS)+'小时仍未能生效：'+reason[:160])
             return True
@@ -356,22 +369,29 @@ def settle_backlog(memory, older_than_hours=AUTO_SETTLE_HOURS, limit=200):
     with memory.store._connection() as db:
         if 'managed_by' not in {row['name'] for row in db.execute('PRAGMA table_info(recall_documents)')}:
             return {'adopted': 0, 'withdrawn': 0, 'pending': 0}
+        # Held notes must not fill the batch and starve older private candidates.
+        confirm = memory_settings.read(memory.store.data_dir)['confirm_shared_notes']
+        held = pending_count(db, shared_only=True) if confirm else 0
         rows = db.execute("SELECT id,updated_at FROM recall_documents WHERE kind='note' AND lifecycle_status='candidate'"
-                          " AND managed_by IN ('auto','model') ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
-    result = {'adopted': 0, 'withdrawn': 0, 'pending': 0}
+                          " AND managed_by IN ('auto','model') AND (?=0 OR scope='model')"
+                          " ORDER BY updated_at DESC LIMIT ?", (confirm, limit)).fetchall()
+    result = {'adopted': 0, 'withdrawn': 0, 'pending': held}
     for row in rows:
         settled = settle(memory, row['id'])
         if settled['status'] == 'active':
             result['adopted'] += 1
         elif settled['status'] == 'candidate' and settled['pending_reason']:
-            if row['updated_at'] <= cutoff and _withdraw(memory, row['id'], settled['pending_reason']):
+            if (not settled.get('requires_confirmation') and row['updated_at'] <= cutoff
+                    and _withdraw(memory, row['id'], settled['pending_reason'])):
                 result['withdrawn'] += 1
             else:
                 result['pending'] += 1
     return result
 
 
-def pending_count(db):
-    """Automated candidates still waiting (conflicts inside the grace period)."""
+def pending_count(db, *, shared_only=False):
+    """Automated candidates waiting for validation or manual confirmation, across all projects."""
     if 'managed_by' not in {row['name'] for row in db.execute('PRAGMA table_info(recall_documents)')}: return 0
-    return db.execute("SELECT count(*) FROM recall_documents WHERE kind='note' AND lifecycle_status='candidate' AND managed_by IN ('auto','model')").fetchone()[0]
+    return db.execute("SELECT count(*) FROM recall_documents WHERE kind='note' AND lifecycle_status='candidate'"
+                      " AND managed_by IN ('auto','model') AND (?=0 OR scope IN ('project','global'))",
+                      (shared_only,)).fetchone()[0]

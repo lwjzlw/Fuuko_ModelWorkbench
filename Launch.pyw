@@ -7,6 +7,7 @@ Options (all optional):
   --data-dir PATH      override the data directory from local_settings.json
 """
 import argparse
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -58,6 +59,8 @@ def read_session():
 
 def server_status(session):
     """Ping result of the running server, or None when it is not reachable with this session."""
+    if os.name == 'nt' and session.get('pid') and wait_exit(session['pid'], 0):
+        return None  # stale file from an ordinary shutdown
     try:
         result = _call(session, '/api/ping')
         return result if result.get('ok') and result.get('version') else None
@@ -127,20 +130,53 @@ def replace_outdated(session, status, confirm=ask):
     return None
 
 
-def start_server(runtime_files=()):
+def start_server(runtime_files=(), *, handover=None):
     python = Path(sys.executable).with_name('python.exe')
     if not python.exists():
         python = Path(sys.executable)
     extra = [part for path in runtime_files for part in ('--runtime-file', str(path))]
-    subprocess.Popen([str(python), str(ROOT / 'server.py'), '--data-dir', str(DATA), *extra], cwd=ROOT,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=NO_WINDOW)
+    if handover:
+        extra.append('--handover-stdin')
+    process = subprocess.Popen([str(python), str(ROOT / 'server.py'), '--data-dir', str(DATA),
+                                '--from-launcher', *extra], cwd=ROOT,
+                               stdin=subprocess.PIPE if handover else subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    if handover:
+        # Only the authenticated session we just replaced. No secret in argv or the environment.
+        try:
+            with process.stdin:
+                process.stdin.write(json.dumps({key: handover[key] for key in ('pid', 'port', 'token')}).encode())
+        except BrokenPipeError:
+            pass  # another server may already own server.lock
     for _ in range(80):
         time.sleep(.25)
-        session = active_session()
-        if session:
+        session = read_session()
+        # The former session file stays in place until the replacement publishes its own.
+        # Never probe the vacated port with the old token while waiting for that write.
+        if session and session != handover and server_status(session):
             return session
     return None
+
+
+@contextmanager
+def launcher_lock():
+    """Serialize Windows launchers across the entire check / shutdown / publication gap."""
+    if os.name != 'nt':
+        yield
+        return
+    import msvcrt
+    with (DATA / 'launcher.lock').open('a+b') as lock:
+        deadline = time.monotonic() + 50
+        while True:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('另一个工作台启动器仍在更新后台，请稍后再打开。') from None
+                time.sleep(.1)
+        yield  # closing the file releases the lock, including on an exception
 
 
 def parse_args(argv=None):
@@ -152,6 +188,27 @@ def parse_args(argv=None):
     return args
 
 
+def ensure_server(runtime_files):
+    session = read_session()
+    status = server_status(session) if session else None
+    handover = None
+    if status:
+        if status.get('handover') is True and status.get('pid') == session.get('pid') and session.get('pid'):
+            handover = session
+        session = replace_outdated(session, status)
+    else:
+        session = None
+    if not session:
+        session = start_server(runtime_files, handover=handover)
+    elif runtime_files:
+        # The backend was already running (e.g. opened from the desktop shortcut): announce it to Fuuko too.
+        for path in runtime_files:
+            _call(session, '/api/runtime-file', {'path': path}, timeout=5)
+    if not session:
+        raise RuntimeError('工作台启动未完成。请确认程序文件完整，并检查 ' + str(DATA) + ' 的写入权限。')
+    return session
+
+
 def main(argv=None):
     global DATA
     args = parse_args(argv)
@@ -159,20 +216,8 @@ def main(argv=None):
         DATA = Path(args.data_dir)
     runtime_files = [str(Path(path).resolve()) for path in args.runtime_file]
     DATA.mkdir(parents=True, exist_ok=True)
-    session = read_session()
-    status = server_status(session) if session else None
-    if status:
-        session = replace_outdated(session, status)
-    else:
-        session = None
-    if not session:
-        session = start_server(runtime_files)
-    elif runtime_files:
-        # The backend was already running (e.g. opened from the desktop shortcut): announce it to Fuuko too.
-        for path in runtime_files:
-            _call(session, '/api/runtime-file', {'path': path}, timeout=5)
-    if not session:
-        raise RuntimeError('工作台启动未完成。请确认程序文件完整，并检查 ' + str(DATA) + ' 的写入权限。')
+    with launcher_lock():
+        session = ensure_server(runtime_files)
     if args.serve:
         return
     url = 'http://127.0.0.1:' + str(session['port']) + '/#token=' + session['token']

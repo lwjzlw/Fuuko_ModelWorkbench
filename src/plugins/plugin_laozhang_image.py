@@ -51,6 +51,33 @@ def configured(data_dir):
         return False
 
 
+def save_key(data_dir, key, *, replace=False):
+    """Interactive local setup only. No request, tool arguments or plaintext files."""
+    if not isinstance(key, str) or not re.fullmatch(r'[!-~]{1,4096}', key):
+        raise ValueError('请提供 1 到 4096 个可见 ASCII 字符的生图密钥，不含空格。')
+    path = _credential_path(data_dir)
+    if path.exists() and not replace:
+        raise ValueError('已有生图凭据。如需更换，请显式加 --replace。')
+    raw = key.encode('ascii')
+    encrypted = services._crypt(raw, True)
+    if services._crypt(encrypted, False) != raw:
+        raise ValueError('无法验证本机加密结果，未保存。')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    stream = temporary.open('xb')
+    try:
+        with stream:
+            stream.write(encrypted)
+        services._safe_path(path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            # DPAPI is Windows only. On Windows rename refuses an existing destination.
+            os.rename(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _key(data_dir):
     try:
         with _credential_path(data_dir).open('rb') as stream:

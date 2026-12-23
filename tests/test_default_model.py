@@ -89,6 +89,28 @@ class DefaultModelTests(unittest.TestCase):
         self.assertEqual(default_model.effective(self.data, [source])['model'], 'gpt-6.2-sol')
         self.assertEqual(default_model.effective(self.data, [{**source, 'model':'gpt-4o-mini'}])['provider'], '')
 
+    def test_run_preferences_protect_default_and_reject_stale_windows(self):
+        old = default_model.preferences(self.data)
+        self.assertEqual(old, {'parallel_limit': None, 'exclude_auto_sources': []})
+        choice = default_model.save(self.data, {'provider':'beta', 'model':'beta-1'}, SOURCES)
+        patch = {'previous':old, 'parallel_limit':8, 'exclude_auto_sources':['beta']}
+        current = default_model.save_preferences(self.data, patch, SOURCES)
+        self.assertEqual(default_model.effective(self.data, SOURCES)['provider'], 'alpha')
+        self.assertEqual(default_model.effective(self.data, [dict(s, picker_filtered=True,
+            models=[{'id':s['model']}]) for s in SOURCES])['provider'], 'alpha')
+        with self.assertRaisesRegex(ValueError, '另一窗口'):
+            default_model.save_preferences(self.data, patch, SOURCES)
+        with self.assertRaisesRegex(ValueError, '排除'):
+            default_model.save(self.data, {'provider':'beta', 'model':'beta-1'}, SOURCES)
+        for limit in (0, False, -1, 1.5, '3'):
+            with self.assertRaises(ValueError):
+                default_model.save_preferences(self.data, {**patch,'previous':current,'parallel_limit':limit}, SOURCES)
+        all_off = default_model.save_preferences(self.data, {**patch, 'previous':current,
+            'exclude_auto_sources':['alpha','beta']}, SOURCES)
+        self.assertFalse(default_model.effective(self.data, SOURCES)['provider'])
+        self.assertEqual(default_model.save_preferences(self.data, {**old,'previous':all_off}, SOURCES), old)
+        self.assertEqual(default_model.effective(self.data, SOURCES), choice)
+
     def test_damaged_settings_file(self):
         (self.data / 'settings.json').write_text('{broken', encoding='utf-8')
         self.assertEqual(default_model.effective(self.data, SOURCES)['source'], 'auto')
