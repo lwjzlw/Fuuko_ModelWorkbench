@@ -15,7 +15,7 @@ by 风子 (Fuuko)
 
 ## 怎么用
 
-1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.6.79/ModelWorkbench-0.6.79.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
+1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.6.80/ModelWorkbench-0.6.80.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
 2. 新建项目，选一个文件夹和模型。点模型旁的「直接对话」，可切换到「总监建议」或「项目托管」。
 3. 说出你想要的结果，过程中可以随时补充要求。
 
@@ -25,7 +25,11 @@ by 风子 (Fuuko)
 
 对话记录、记忆和配置保存在本机。使用在线模型时，请求会发给你选择的服务。
 
-[配置技能](skills/workbench-setup/SKILL.md) · [手机遥控](mobile_remote/README.md) · [MIT 许可](LICENSE) · [第三方组件](NOTICE.md)
+## 在手机上使用
+
+[Android 应用](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile)有自己的源码、版本和[下载页](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile/releases/latest)。桌面与手机可以分别升级，无需配套安装。希望从手机操作电脑时，再按[自建 Workstation 说明](mobile_remote/README.md)配置网关和网页。
+
+[配置技能](skills/workbench-setup/SKILL.md) · [MIT 许可](LICENSE) · [第三方组件](NOTICE.md)
 
 ## 支持项目
 

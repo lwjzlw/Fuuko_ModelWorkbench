@@ -1,53 +1,30 @@
-# MW 工作台手机端与自建遥控
+# Workstation · 通过浏览器遥控电脑
 
-遥控工作区通过自建 HTTPS 服务器操作电脑上的模型工作台，电脑保存会话和模型配置。本机工作区在手机执行任务，另有独立的项目、会话和模型配置。网页只提供遥控。
+这个可选组件随 Windows 版 MW 发布。在手机浏览器中打开自己的 HTTPS 地址即可使用。电脑端保存会话、运行任务，网页只连接你部署的网关。桌面程序无需手机也能工作。
 
-源码用占位符代替域名、应用 ID 和服务器别名。部署前请用 `configure_remote.py` 填入自己的配置。如需让 AI 协助搭建或调试，可参考[部署指南](../skills/workbench-setup/references/mobile-remote.md)和[统一应用构建说明](android/README.md)。
+[Android 独立应用](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile)有自己的[下载页](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile/releases/latest)和构建说明。手机本机工作区可以独立使用。若要连接电脑，先部署以下网关。
 
-## 结构
+## 自建 HTTPS 入口
 
-```
-手机遥控工作区 ──HTTPS──> 你的服务器 nginx ──SSH 反向隧道──> 电脑上的网关 gateway.py ──> 工作台后台
-                                   └─ /mw/      静态网页界面（web/）
-                                   └─ /mw/api/  转发到 127.0.0.1:18767（隧道端口）
-```
+1. 在电脑启动 MW。服务器需要已配置 HTTPS 的 nginx、Python 3 和支持反向端口转发的 SSH 服务。请用独立域名托管遥控页，避免同源第三方脚本获取配对口令。
+2. 在电脑的 SSH 配置中设置 Host 别名 `mw-remote-server`。也可在程序目录 `local_settings.json` 中指定 `remote_ssh_host`。核对服务器身份并配置密钥认证，确认 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes mw-remote-server true` 成功。
+3. 仅将本目录中的 `web/` 及其子目录复制至服务器 `/var/www/mw-remote/web/`，保留相对路径。配置 [nginx.conf](nginx.conf) 中的路径，将其作为片段包含在对应的 HTTPS server 块内。该片段使用以下两个限流区域，可在 nginx 的 http 块内声明，已有同名区域时复用。
 
-- `gateway.py`：只监听 127.0.0.1:18767，按白名单转发少量接口；写操作带幂等请求编号（结果不确定时不会重放）；独立的连接口令。
-- `supervisor.py`：保持网关和 SSH 隧道运行（`Start-MWRemote.ps1` / `Stop-MWRemote.ps1`），不轮询会话。
-- `web/`：手机界面（也可以直接用浏览器打开 `https://<你的域名>/mw/`）。
-- `android/` 与 `../mobile_local/` 提供统一应用所需的 Java、前端和手机开发工具源码。打包前按[签名与构建说明](android/README.md)准备自己的签名。公开模板不含签名材料。
-- 状态目录：`<工作台数据目录的上一级>\ModelWorkbenchRemote`（`python mobile_remote/remote_paths.py state-dir` 可查），里面有连接口令 `access-token.txt`、请求回执、心跳和签名密钥。不要分享。
-
-## 准备
-
-1. 一台有 HTTPS 证书和 nginx 的服务器，电脑能用 SSH 密钥免密登录（`~/.ssh/config` 里写一个 Host 别名）。
-2. 换成你自己的值：
+   ```nginx
+   limit_req_zone $binary_remote_addr zone=mwremote_per_ip:10m rate=20r/s;
+   limit_conn_zone $binary_remote_addr zone=mwremote_conn_per_ip:10m;
    ```
-   python mobile_remote/configure_remote.py --host remote.你的域名 --app-id com.你的名字.mwremote --download-host 你的域名 --ssh-host 你的SSH别名
-   ```
-   先加 `--check` 看会改哪些文件。SSH 别名写进 `local_settings.json` 的 `remote_ssh_host`。需要 APK 时加 `--signer-sha256 你的证书指纹`。脚本同时为手机自带开发工具配置 Ubuntu 容器内的 mw 用户目录。
-3. 构建 APK（需要 Android SDK build-tools 34 与 JDK 17，在 `local_settings.json` 填 `android_sdk`、`android_jdk`，或设 `ANDROID_SDK_ROOT`、`JAVA_HOME`）：
-   ```
-   python mobile_remote/android/build.py
-   python mobile_remote/publish_release.py
-   ```
-   第二步按 `release-notes.json` 生成 `web/release.json`（版本、下载地址、SHA256）。
-4. 服务器：把 `nginx.conf` 的内容放进你的 HTTPS 站点（`deploy_nginx.py` 是插入现有站点的参考脚本，先读懂再用），把 `web/` 和 APK 放到对应目录（`deploy_assets.py` 会先核对线上旧文件、备份后替换）。
-5. 电脑：运行 `Start-MWRemote.ps1` 启动网关与隧道；想随登录启动，建一个“登录时运行该脚本”的计划任务。
-6. 手机安装 APK，首次在「连接」里填 `access-token.txt` 里的口令。
 
-## 更新
+4. 先备份站点，执行 `nginx -t`，通过后再重载。不要向公网开放 18767、MW 主服务或数据目录。服务器只需对外提供 HTTPS 和受限 SSH。
+5. 在电脑的 MW 根目录运行 `.\mobile_remote\Start-MWRemote.ps1`。它会启动网关和反向隧道，在本机和服务器分别使用回环地址的 18767 端口。停用时运行 `.\mobile_remote\Stop-MWRemote.ps1`。
+6. 打开 `https://你的域名/mw/`。电脑上用 `python mobile_remote/remote_paths.py state-dir` 查看状态目录。自行打开其中的 `access-token.txt`，仅在你的配对页输入。口令允许远程操作工作台，不要贴到聊天、网址、日志或代码库中。
 
-- 网页界面：改 `web/` 后升 `app.js` 里的 `WEB_VERSION`、`sw.js` 缓存名和 `index.html` 的版本号，更新 `release-notes.json`，用 `publish_release.py` 生成清单再部署；手机在「设置 → 更新」拉取，不用重装 APP。
-- 网关：改 `gateway.py` 后 `Stop-MWRemote.ps1` 再 `Start-MWRemote.ps1`。
-- APK：升 `AndroidManifest.xml` 的 `versionName` 与 `versionCode` 再构建；用同一个签名密钥才能覆盖安装。
+## 可选 USB 传送
 
-## 安全
+使用支持 USB 接收、且已与此电脑配对的 Android 公开版。电脑需有 Python、Tk、cryptography 和 adb。仅连接要接收的那台 USB 手机，在桌面 MW 已启动的情况下运行 `python mobile_remote/send_profiles.py`。在手机的 Mobile 设置中选择「从电脑接收」，核对设备与来源后，在电脑点「发送到手机」。
 
-- 工作台后台只听 127.0.0.1；外网只能经你的 nginx 和这条隧道访问网关，网关再按白名单转发，不暴露来源密钥、模型参数或电脑路径。
-- 遥控工作区不能结束电脑进程、改来源或读任意文件。电脑文件查看只限会话里出现过的文件，经一次性票据读取。
-- 口令泄露时删除 `access-token.txt` 并重启网关，会生成新口令。
+发送器会联网从手机仓库读取与已安装版本匹配的 SHA-256 校验文件，核对手机安装包和配对后才发送所选 API 配置及密钥。自签名构建不会通过这项校验。两端共用该来源的额度。传送后按需撤销 USB 调试授权。个人 CLI 登录态不随 API 迁移。
 
-## 测试
+## 更新与排错
 
-在工作台目录运行 `python -m unittest tests.test_mobile_remote tests.test_mobile_settings tests.test_mobile_files tests.test_mobile_release tests.test_mobile_supervisor`，界面用例 `node tests\test_mobile_ui.cjs`、`node tests\test_mobile_settings_ui.cjs`、`node tests\mobile_catchup_ui.cjs`（需要 Playwright 与 Edge）。
+升级桌面或更新网页时，保留原配置和网关状态目录。备份旧网页并完整替换为新版本的 `web/`，在浏览器中点「拉取界面更新」。Android 版本由手机仓库维护，网页不要求托管安装包。连接故障见[检查步骤](../skills/workbench-setup/references/mobile-remote.md)。

@@ -2264,35 +2264,7 @@ const mwQuota = (() => {
     if (!version) return false; const a = version.split('.').map(Number), b = minimum.split('.').map(Number);
     for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] > b[i]; } return true;
   }
-  function releaseDownload(release) {
-    if (!release || !/^\d+\.\d+\.\d+$/.test(release.version || '') || !/^[a-f0-9]{64}$/i.test(release.sha256 || '') || !(finite(release.size) > 0)) throw new Error('版本信息不完整，未启用下载。');
-    if (versionAtLeast(APP_VERSION, '1.3.2')) {
-      if (!/^download\/mw-remote-\d+\.\d+\.\d+\.apk$/.test(release.apk || '')) throw new Error('安装包地址不在允许的下载目录。');
-      const url = new URL(release.apk, BASE); if (url.origin !== BASE.origin || url.pathname !== BASE.pathname + release.apk || url.search || url.hash) throw new Error('安装包地址不可信。'); return url.href;
-    }
-    const url = new URL(release.browser_apk || '');
-    if (url.protocol !== 'https:' || url.host !== 'download.example.invalid' || !/^\/mw-download\/mw-remote-\d+\.\d+\.\d+\.apk$/.test(url.pathname) || url.username || url.password || url.search || url.hash) throw new Error('浏览器下载地址不在允许范围。');
-    return url.href;
-  }
-  async function checkUpdate() {
-    if (state.releaseBusy) return;
-    state.releaseBusy = true; $('checkUpdate').disabled = true; $('downloadApk').hidden = true; $('releaseInfo').hidden = true; $('updateStatus').textContent = '正在检查发布版本…';
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 15000);
-    try {
-      const response = await fetch(new URL('release.json', BASE), { cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal });
-      if (!response.ok) throw new Error('发布信息暂时不可用。');
-      const release = await response.json(), download = releaseDownload(release); state.release = release;
-      $('releaseInfo').hidden = false; $('releaseVersion').textContent = 'APP ' + release.version + ' · 界面 ' + (release.web_version || '未提供');
-      $('releaseDate').textContent = release.published_at ? '发布于 ' + date(release.published_at) : '';
-      $('releaseNotes').replaceChildren(); for (const note of Array.isArray(release.notes) ? release.notes : []) $('releaseNotes').append(element('li', '', note));
-      $('releaseSize').textContent = '安装包 ' + (Number(release.size) / 1024 / 1024).toFixed(2) + ' MiB'; $('releaseHash').textContent = release.sha256;
-      const alreadyInstalled = !!APP_VERSION && versionAtLeast(APP_VERSION, release.version);
-      const link = $('downloadApk'); if (alreadyInstalled) link.removeAttribute('href'); else link.href = download; link.hidden = alreadyInstalled; link.textContent = versionAtLeast(APP_VERSION, '1.3.2') ? '下载并安装 APP ' + release.version : '用浏览器下载 APP ' + release.version;
-      $('downloadHint').textContent = alreadyInstalled ? '无需重复安装 APP，仍可拉取界面更新。' : versionAtLeast(APP_VERSION, '1.3.2') ? '下载后由 Android 确认安装，安装完成才算 APP 已更新。' : '旧版 APP 的系统安装交接可能仍显示旧版本。请用浏览器下载并安装一次，保留原设置；新版之后可在 APP 内更新。';
-      $('updateStatus').textContent = !APP_VERSION ? '当前 APP 版本无法识别。可下载安装下面的已发布版本。' : alreadyInstalled ? 'APP 已是此版本或更高版本。' : '有可用 APP 更新。';
-    } catch (error) { state.release = null; $('downloadApk').removeAttribute('href'); $('updateStatus').textContent = '检查更新未完成：' + errorText(error); }
-    finally { clearTimeout(timeout); state.releaseBusy = false; $('checkUpdate').disabled = false; }
-  }
+  function checkUpdate() { return copyText($('mobileRelease').href); }
   async function refreshInterface() {
     if (state.updateBusy || state.busy || state.quotaBusy) { $('updateStatus').textContent = '请等待当前提交或查询结束，再更新界面。'; return; }
     state.updateBusy = true; $('refreshInterface').disabled = true; $('updateStatus').textContent = '正在拉取界面，草稿已保存…'; saveDraft(); persistCache();

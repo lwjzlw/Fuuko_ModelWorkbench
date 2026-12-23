@@ -28,7 +28,7 @@ import foreground
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.6.79'
+VERSION = '0.6.80'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).

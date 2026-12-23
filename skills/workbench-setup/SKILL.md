@@ -213,7 +213,7 @@ mw show CHAT -n 5 --tools
 
 ### 手机遥控
 
-见 `references/mobile-remote.md`：网关 `mobile_remote\gateway.py` 与隧道 `supervisor.py`、`Start/Stop-MWRemote.ps1`、`remote_paths.py`、APK 构建、网页发布。**任何对外部署都要先得到用户同意。**
+见 `references/mobile-remote.md`。桌面包提供浏览器遥控、网关、隧道和 USB 传送工具。手机应用在独立仓库发布。任何对外部署都要先得到用户同意。
 
 ### 发布打包（只在开发目录里有 `release\`）
 
@@ -223,7 +223,7 @@ python -B release\make_release.py            # 加 --skip-build 不重新编译�
 
 - 产物在 `dist\ModelWorkbench-<版本>\`、同名 `.zip` 和 `.receipt.json`（回执不随包发布）。不会上传任何东西。
 - 每个顶层文件都要在 `ROOT_FILES`/`ROOT_DIRS`/`ROOT_EXCLUDED` 里归类，否则构建停止。
-- 隐私扫描失败时不出 zip，回执 `scan_findings` 只写“文件: 规则”。个人标记在 `release\private_markers.txt`；手机遥控里的个人域名、应用 ID、服务器别名按 `release\mobile_rewrites.json` 换成占位符，发布包里由 `mobile_remote\configure_remote.py` 换回使用者自己的值。这两个文件不随包发布。
+- 公开发行包已移除本机站点、应用标识和签名材料。桌面端仅需按自建网关说明配置。
 - `vendor\ai_platform` 按清单逐字节校验，别用会改换行符的工具处理。
 
 ### 测试

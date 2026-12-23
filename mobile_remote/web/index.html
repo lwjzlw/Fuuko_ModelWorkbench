@@ -222,20 +222,11 @@
         <div><dt>当前界面</dt><dd id="updateInstalledWeb"></dd></div>
       </dl>
       <div class="settings-actions">
-        <button id="checkUpdate" class="primary" type="button">检查更新</button>
+        <button id="checkUpdate" class="primary" type="button">复制手机发布页地址</button>
         <button id="refreshInterface" type="button">拉取界面更新</button>
       </div>
-      <p id="updateStatus" class="settings-status" role="status">检查更新后可查看新版本及下载安装包。</p>
-      <article id="releaseInfo" class="release-info" hidden>
-        <h2 id="releaseVersion"></h2>
-        <p id="releaseDate" class="hint"></p>
-        <ul id="releaseNotes"></ul>
-        <p id="releaseSize" class="hint"></p>
-        <a id="downloadApk" class="button-link primary" href="#" hidden>下载安装包</a>
-        <p id="downloadHint" class="hint"></p>
-        <details><summary>安装包校验值</summary><code id="releaseHash"></code></details>
-      </article>
-      <p class="hint">界面更新会保留草稿和待核对提交。APP 更新需要完成 Android 安装。</p>
+      <p class="settings-status">手机版单独发布。<a id="mobileRelease" href="https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile/releases/latest" target="_blank" rel="noopener noreferrer">查看 Android 版本</a></p><p id="updateStatus" class="settings-status" role="status"></p>
+      <p class="hint">界面更新会保留草稿和待核对提交。若当前应用不能打开链接，请复制地址到浏览器。</p>
     </section>
     <section id="settings-processes" class="settings-panel" aria-label="进程状态" hidden>
       <div class="section-heading">
