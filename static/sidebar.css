@@ -1,0 +1,40 @@
+/* Active turns breathe. A finished reply waits quietly until it is actually seen. */
+:root{--mw-unread:#2563eb}
+:root[data-dark=true]{--mw-unread:#60a5fa}
+.sidebar-priority{margin:3px 0 10px;padding:3px 4px 7px;border-bottom:1px solid var(--line)}
+.priority-heading{display:flex;align-items:center;gap:7px;padding:4px 8px 5px;color:var(--muted);font-size:12px;font-weight:600}
+.priority-count,.project-unread{font-size:11px;font-variant-numeric:tabular-nums}
+.unread-group .priority-heading{color:var(--mw-unread)}
+.priority-count{padding:0 5px;border-radius:6px;background:color-mix(in srgb,currentColor 9%,transparent)}
+.sidebar-priority .chat-select{flex-direction:row!important;align-items:center;gap:8px}
+.sidebar-priority .chat-name-row{flex:1;min-width:0}
+.sidebar-priority .recent-project{max-width:36%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:1}
+.sidebar .chat-row.has-unread .chat-name{font-weight:600}
+.unread-dot{display:inline-block;flex:none;width:7px;height:7px;background:var(--mw-unread);border-radius:50%}
+.unread-dot.has-error{background:var(--danger,#c15c44)}
+.project-unread{color:var(--mw-unread);padding:0 4px;font-weight:600}
+.project-unread::before{content:'';display:inline-block;vertical-align:middle;width:5px;height:5px;border-radius:50%;margin:0 4px 2px 0;background:currentColor}
+.sidebar-pin{display:inline-flex;flex:none;color:var(--muted)}
+.sidebar-pin svg{width:12px;height:12px}
+.chat-row.is-waiting{box-shadow:inset 2px 0 var(--wait)}
+.chat-menu-popover{max-height:calc(100vh - 16px);overflow:auto;width:max-content;max-width:calc(100vw - 12px)}
+.chat-menu-popover button:disabled{opacity:.48;cursor:default}
+.chat-list .chat-row.is-dragging{opacity:.45}
+.chat-list.dragging-chat .project-tree-heading.drop-target{background:color-mix(in srgb,var(--accent) 13%,var(--bg))!important;outline:2px solid var(--accent);outline-offset:-2px}
+.sidebar-picker .dialog-heading{gap:10px}
+.sidebar-picker .dialog-heading h2{overflow-wrap:anywhere}
+.sidebar-choices{display:flex;flex-direction:column;gap:4px;max-height:55vh;overflow-y:auto;margin-top:12px}
+.agent-item{display:flex;align-items:center;gap:5px}
+.agent-item .secondary-button{flex:none;font-size:12px}
+.sidebar-choice{display:flex;flex:1 1 auto;min-width:0;min-height:fit-content;flex-direction:column;text-align:left;padding:10px;border-radius:8px;gap:4px}
+.sidebar-choice strong,.sidebar-choice small{display:block;max-width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.sidebar-choice strong{font-weight:550;font-size:14px}
+.sidebar-choice small{font-size:11px;color:var(--muted)}
+.sidebar-choice:is(:hover,:focus-visible){background:var(--hover)}
+@media (prefers-reduced-motion:no-preference){
+  .sidebar-priority{animation:mw-priority-in .16s ease-out}
+  @keyframes mw-priority-in{from{opacity:.45}to{opacity:1}}
+}
+@media (prefers-reduced-motion:reduce){
+  .chat-row .chat-run-dot,.running-heading-dot,.chat-run-chip::before,.run-status .running-dot{animation:none!important}
+}

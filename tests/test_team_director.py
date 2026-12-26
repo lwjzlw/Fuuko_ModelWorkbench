@@ -146,9 +146,18 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual([m['effort'] for m in settings['members'][:3]],['ultra','xhigh','max'])
         self.assertNotIn('kimi_code::k3.1-pro',routes)
         self.assertNotIn('local::kimi-k3.1-pro',routes)
+        shell = dict(row('third_party','glm-5.4',source='Kimi CLI'), protocol='cli_kimi',
+                     label='glm-5.4 · Kimi CLI', billing_kind='metered')
+        self.assertIn(shell['route_id'],team_director.catalog([shell]))
+        self.assertFalse(team_director.catalog([dict(shell,provider='kimi_cli'),
+                                                 dict(shell,billing_kind='subscription')]))
+        self.assertNotIn('deepseek::deepseek-v4-pro',routes)
+        self.assertFalse(team_director.catalog([row('qoder_cli','dmodel'),
+                                               row('local','vanchin/deepseek-v4-pro-0813')]))
         prompt = team_director.guidance(dict(routes=list(routes.values()),settings=settings),cli=True)
         self.assertNotIn('避免再开自己的子代理',prompt)
         self.assertNotIn('deepseek-v4-pro',prompt)
+        self.assertIn('DeepSeek 仅用 Flash',prompt)
 
     def test_owner_is_live_source_not_historical_name_or_budget(self):
         settings = team_director.defaults({})

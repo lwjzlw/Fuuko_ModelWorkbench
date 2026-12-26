@@ -298,7 +298,8 @@ class Director:
                 if selected_project.get('archived'):
                     raise DirectorError('project_archived', '请先在工作台恢复已归档项目。')
                 data = self.client.request('/api/chats', {'project_id': selected_project['id'],
-                                                       'provider': selected_provider, 'model': selected_model})
+                                                       'provider': selected_provider, 'model': selected_model,
+                                                       'subagent': project_kind == 'auxiliary'})
                 chat_id = data.get('chat', {}).get('id')
             if not chat_id:
                 raise DirectorError('chat_invalid', '工作台未返回有效的对话记录。')

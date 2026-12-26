@@ -627,3 +627,18 @@ body.resizing .sidebar,body.resizing .main-shell{transition:none!important}
 .work-images>.resource-image>span:last-child { color:var(--text-2);font-size:12px;line-height:1.45 }
 .work-images>.resource-more { padding:8px 6px }
 .work-images>.resource-more:hover { color:var(--fg);text-decoration:underline }
+
+#protectInput {
+  display:grid;place-items:center;width:28px;height:28px;
+  border:1px solid transparent;border-radius:8px;background:none;
+  color:var(--text-2);padding:0;cursor:pointer;
+}
+#protectInput svg { width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round }
+#protectInput[aria-pressed=false] .guard-check { display:none }
+@media(pointer:coarse) { #protectInput { width:44px;height:44px } }
+#protectInput:hover { background:color-mix(in srgb,var(--fg) 6%,transparent) }
+#protectInput[aria-pressed=true] {
+  color:var(--wait);background:var(--wait-soft);border-color:color-mix(in srgb,var(--wait) 25%,var(--bg));
+}
+.composer-caption .draft-status { white-space:normal;overflow-wrap:anywhere }
+.composer-right { flex-wrap:wrap;justify-content:flex-end }

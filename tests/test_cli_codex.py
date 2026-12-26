@@ -12,6 +12,20 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import cli_codex as cli
 
+class ConfiguredCLI(unittest.TestCase):
+    def test_local_path_selected_before_path_and_respects_disable(self):
+        with patch.object(cli, 'CODEX_COMMAND', None), patch.object(cli.local_settings, 'codex_cli_path', return_value=sys.executable), patch.dict(os.environ, MODELWORKBENCH_CODEX_CLI='1'), patch.object(cli.shutil, 'which', side_effect=AssertionError):
+            self.assertEqual(cli.find_codex(), [sys.executable])
+            os.environ['MODELWORKBENCH_CODEX_CLI']='0'
+            self.assertIsNone(cli.find_codex())
+
+    def test_invalid_path_never_runs_another_binary(self):
+        with patch.object(cli, 'CODEX_COMMAND', None), patch.dict(os.environ, MODELWORKBENCH_CODEX_CLI='1'), patch.object(cli.shutil, 'which', side_effect=AssertionError):
+            for wrong in ('codex.exe', str(ROOT/'missing-codex.exe')):
+                with patch.object(cli.local_settings, 'codex_cli_path', return_value=wrong):
+                    self.assertIsNone(cli.find_codex())
+
+
 FAKE = r'''
 import json, os, sys, time, threading
 scenario=os.environ.get('MW_TEST_CODEX_SCENARIO','ok')
@@ -342,6 +356,52 @@ class CodexTests(unittest.TestCase):
         self.assertIn('Beta',steer['input'][0]['text'])
         self.assertFalse(any('Gamma' in e.get('text','') for e in self.events))
         self.assertEqual(self.events[-1]['text'],'fixture answer')
+
+    def test_async_skip_dismisses_exactly_one_without_steer_and_hides_secret_fallback(self):
+        host = cli.cli_claude._Host(self.emit, Inbox(), 'full', {})
+        questions = cli.AsyncQuestions(self.emit, host)
+        questions.receive({'id': 'secret', 'questions': [{'title': 'Secret', 'isSecret': True}],
+                           'text': 'private fallback'}, {})
+        self.assertNotIn('private fallback', str(self.events))
+        self.assertFalse(questions.cards or questions.fallback)
+        item = {'id': 'request', 'questions': [{'title': 'First?', 'options': ['A', 'B']},
+                                               {'title': 'Second?'}]}
+        questions.receive(item, {})
+        questions.receive(item, {})
+        card = questions.cards[0]
+        self.assertFalse(card['arguments']['required'])
+        self.assertTrue(card['arguments']['allow_custom'])
+        note = {'id': 'skip1', 'question_id': card['call_id'], 'text': '', 'skipped': True}
+        self.assertIsNone(questions.take(note))
+        self.assertIsNone(questions.take(note))
+        self.assertEqual(len(questions.cards), 1)
+        self.assertIn('Second?', questions.cards[0]['arguments']['question'])
+        self.assertEqual([e['ids'] for e in self.events if e['type'] == 'input_ack'], [['skip1']])
+        self.assertTrue(next(e for e in self.events if e.get('status') == 'complete')['result']['result']['skipped'])
+
+    def test_sync_question_option_constraints_boundaries_and_skip(self):
+        inbox = Inbox(answers=[{'id': 'a', 'text': 'A, B, C', 'selections': ['A, B', 'C']},
+                               {'id': 'b', 'text': 'Other', 'custom': 'Other'},
+                               {'id': 'c', 'text': '', 'skipped': True}])
+        inbox.events = self.events
+        state = cli.Turn(self.emit, cli.cli_claude._Host(self.emit, inbox, 'full', {}, alive=lambda: False))
+        sent = []
+        process = type('Process', (), {'send': staticmethod(sent.append)})()
+        rpc = cli.RPC(process, state.notify, state.approval)
+        event = {'id': 'request-1', 'method': 'item/tool/requestUserInput', 'params': {'questions': [
+            {'id': 'x', 'question': 'Which?', 'multiSelect': True, 'isOther': False, 'options': [
+                {'label': 'A, B', 'description': 'Look at a.png'}, {'label': 'C'}]},
+            {'id': 'y', 'question': 'Notes?', 'isOther': False, 'options': None},
+            {'id': 'z', 'question': 'Optional?', 'required': False}]}}
+        rpc.dispatch(event)
+        rpc.dispatch(event)
+        self.assertEqual(sent, [{'id': 'request-1', 'result': {'answers': {
+            'x': {'answers': ['A, B', 'C']}, 'y': {'answers': ['Other']}, 'z': {'answers': []}}}}])
+        args, free, optional = [e['arguments'] for e in self.events if e.get('status') == 'waiting']
+        self.assertTrue(args['multi_select'] and args['required'] and not args['allow_custom'])
+        self.assertEqual(args['option_details'][0]['description'], 'Look at a.png')
+        self.assertTrue(free['allow_custom'])
+        self.assertFalse(optional['required'])
 
     def test_async_unanswered_never_defaults_or_blocks_completion(self):
         with patch.dict(os.environ,{'MW_TEST_CODEX_SCENARIO':'async-expire'}):

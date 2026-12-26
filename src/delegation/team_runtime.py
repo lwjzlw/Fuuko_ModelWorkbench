@@ -26,7 +26,7 @@ class TeamRuntimeMixin:
             stop_task=lambda handle: self.cancel(handle['run_id']) if handle.get('run_id') in self.runs else None,
             inspect_run=self._inspect_team_run, route_catalog=self._team_route_catalog,
             verify_evidence=self._team_evidence, verify_artifacts=self._team_artifacts,
-            select_route=lambda team, task, routes: self.team_routes.recommend(task, routes))
+            select_route=self._economic_routes)
         from team_collection import collect_member_delivery
         self.teams.collect_delivery = collect_member_delivery
         self.teams.dispatch_guard = self._team_dispatch_guard
@@ -35,6 +35,14 @@ class TeamRuntimeMixin:
             team_director.initialize(db)
             db.execute('CREATE TABLE IF NOT EXISTS team_runtime_cursor (team_id TEXT PRIMARY KEY, event_id INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS team_chat_selection (chat_id TEXT PRIMARY KEY, selection TEXT NOT NULL)')
+
+    def _economic_routes(self, team, task, routes):
+        from economy import task_type, account_project
+        rows = [dict(r) for r in routes]
+        for r in rows:
+            r['effort'] = r.pop('_planned_effort',r.get('effort',''))
+        self.economy.annotate(account_project(self.store,team['project_id']),task_type(task),rows)
+        return self.team_routes.recommend(task,rows)
 
     def team_choice(self, chat_id):
         # One persisted choice makes assisted and managed chats mutually exclusive.
@@ -106,6 +114,9 @@ class TeamRuntimeMixin:
         routes = self.team_routes.catalog(chat['project_id'], settings=settings, only_route_id=only)
         row = next((r for r in routes if r['route_id'] == identity), None)
         task = {'role': 'coordinator', 'goal': body.get('text', '')}
+        if hasattr(self,'economy'):  # standalone catalog clients have no dispatch ledger
+            from economy import account_project,task_type
+            self.economy.annotate(account_project(self.store,chat['project_id']),task_type(task),routes)
         pool = [r for r in routes if r['route_id'] in allowed and r['available']]
         if not fixed:
             # A working hand-entered model can be absent from the regular picker.
@@ -290,7 +301,9 @@ class TeamRuntimeMixin:
         for row in routes:
             row['allowed'] = row['route_id'] in allowed
         available = [r for r in routes if r['allowed'] and r['available']]
-        return available if only_route_id else self.team_routes.recommend({}, available)
+        # Dispatch resolves explicit task/role bindings from this same pool.
+        # The automatic branch filters it before preferring a past collaborator.
+        return available if only_route_id else self.team_routes.recommend({}, available, include_explicit=True)
 
     def _team_retry_notice(self, team, settings, text):
         """Recover a failed team directive for a bare retry, without replaying a turn."""
@@ -374,6 +387,11 @@ class TeamRuntimeMixin:
             for key in ('turn_context', 'workspace_context'):
                 request[key] = request.get(key, '') + '\n' + retry_notice
         self._bind_team_prompt(request, settings)
+        schedule = ('按依赖批量派发独立任务。成员执行中优先做其他工作，无需反复 overview。'
+                    '用 wait(after_event=上次 last_event) 等待新进展。成果可独立复核时先派发已授权审查，再并行自查，合并反馈。'
+                    '费用按项目预留，实际与预估分开，超预算时调整分工，勿反复重派。')
+        for key in ('turn_context','workspace_context'):
+            request[key] = request.get(key,'') + '\n' + schedule
         team = self.teams.ensure(run['chat_id'], request['project_id'], summary, settings, coordinator)
         context = self.teams.context_for_chat(run['chat_id'], run['id'])
         self.teams.reopen_for_user(context)
@@ -440,7 +458,17 @@ class TeamRuntimeMixin:
         project = next((p for p in self.store.projects() if p['id'] == team['project_id']), None)
         if project is None or not Path(project['path']).is_dir():
             raise ValueError('项目目录不存在，未派发成员。')
+        from economy import task_type
+        run_id = uuid.uuid4().hex
+        with self.economy.launch(run_id):
+            self.economy.reserve(project.get('parent_project_id') or team['project_id'],run_id,
+                provider,model,effort,task_type(task),route=route,team_id=team['id'],
+                team_cap=team['settings'].get('max_cash'),currency=team['settings'].get('cash_currency','CNY'))
+            return self._launch_team_member(team,task,route,package,project,run_id,fallback)
+
+    def _launch_team_member(self,team,task,route,package,project,run_id,fallback):
         from team_member_chat import prepare_member_chat
+        provider,model = route['provider'],route['model']
         fingerprint = self._source_fingerprint(provider, model)
         chat, package, history, binding, continuation = prepare_member_chat(
             self, team, task, route, project['path'], fingerprint, package)
@@ -449,7 +477,8 @@ class TeamRuntimeMixin:
                 title='项目组 · ' + task['title'][:70], origin='delegation')
         user = self.store.add_message(chat['id'], 'user', package, provider, model)
         answer = self.store.add_message(chat['id'], 'assistant', '', provider, model, status='pending')
-        run = {'id': uuid.uuid4().hex, 'chat_id': chat['id'], 'message_id': answer['id'], 'status': 'running',
+        self.economy.bind(run_id,answer['id'])
+        run = {'id': run_id, 'chat_id': chat['id'], 'message_id': answer['id'], 'status': 'running',
                'events': [], 'process': None, 'group': None, 'text': '', 'cancel': False, 'agent': True,
                'tools': [], 'inputs': [], 'waiting': None, 'mode': 'full', 'project_id': team['project_id'],
                'provider': provider, 'team_id': team['id'], 'team_task_id': task['id']}
@@ -665,6 +694,10 @@ class TeamRuntimeMixin:
                         envelope['result']['cost'] = {k: costs.get(k) for k in (
                             'cash', 'subscriptions', 'wall_seconds', 'steps', 'known_steps', 'unknown_requests', 'run_count',
                             'metered_unknown_requests', 'metered_runs_without_usage', 'dispatch_paused', 'dispatch_pause_reason')}
+                        if not context.get('task_id'):
+                            from economy import account_project
+                            totals = self.economy.snapshot(account_project(self.store,state['project_id']))['totals']
+                            envelope['result']['cost']['project_budget'] = totals
             except Exception as error:
                 envelope['error'] = str(error)[:1600]
             try:
@@ -840,6 +873,10 @@ class TeamRuntimeMixin:
             request['effort'] = effort
             if self.httpd: request['plugin_broker'] = {'port': self.httpd.server_port, 'token': self.token}
             try:
+                from economy import task_type,account_project
+                self.economy.reserve(account_project(self.store,state['project_id']),run['id'],provider,model,
+                    effort,task_type(user['content']),route=route,team_id=team_id,message_id=answer['id'],
+                    team_cap=settings.get('max_cash'),currency=settings.get('cash_currency','CNY'))
                 settings.update(workspace=request['workspace'], source_message_id=user['id'])
                 settings['coordinator_source_fingerprint'] = fingerprint
                 settings['coordinator_effort'] = effort
@@ -863,6 +900,7 @@ class TeamRuntimeMixin:
                 threading.Thread(target=self.execute, args=(run, request), daemon=True, name='team-resume-' + team_id[:12]).start()
                 return run['id']
             except Exception:
+                self.economy.abort(run['id'])
                 run['status'] = 'error'
                 self.store.update_message(answer['id'], status='error', content='项目组接续未能启动；已有产物保留。')
                 raise

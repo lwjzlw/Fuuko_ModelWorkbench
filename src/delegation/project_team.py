@@ -20,7 +20,7 @@ import time
 import uuid
 
 from reasoning_effort import label as effort_label
-from team_routes import (EFFORTS, ROLES, upstream_key, normalize_role, route_id, configuration_fingerprint,
+from team_routes import (EFFORTS, ROLES, upstream_key, normalize_role, route_id, configuration_fingerprint, automatic_member,
                          budget_unlimited, catalog_priority, resolve_effort, route_with_effort)
 from team_scores import init_schema, failure_kind
 import team_collaboration as collaboration
@@ -1141,7 +1141,7 @@ class ProjectTeam:
                 reasons = ['沿用项目组为该岗位指定的模型。']
         else:
             # Prefer an applicable effort within the best available catalog tier.
-            available = [r for r in routes if r.get('available') is not False]
+            available = [r for r in routes if r.get('available') is not False and automatic_member(r)]
             if not available:
                 return None, None
             if reviewed_routes:
@@ -1163,7 +1163,12 @@ class ProjectTeam:
             if selection:
                 source = 'continuation'
             else:
-                selection = self.select_route(team, task, candidates) if self.select_route else candidates
+                planned = []
+                for r in candidates:
+                    requested = self._requested_effort(binding,r,task,override)[1]
+                    level = resolve_effort(requested,r.get('effort_capability'),task,strategy)
+                    planned.append(dict(r,_planned_effort=level))
+                selection = self.select_route(team, task, planned) if self.select_route else candidates
             if isinstance(selection, list):
                 selection = next(iter(selection), None)
             selected_key = self._route_key(selection) if isinstance(selection, dict) else selection
@@ -1369,6 +1374,16 @@ class ProjectTeam:
                     if status == 'stopping' and self.stop_task is not None:
                         self.stop_task(handle)
                 except Exception as exc:
+                    from economy import BudgetHold
+                    if isinstance(exc,BudgetHold):
+                        with self._db(True) as db:
+                            db.execute("DELETE FROM team_attempts WHERE id=? AND status='starting'",(attempt_id,))
+                            db.execute("UPDATE team_tasks SET status=?,updated_at=? WHERE id=? AND status='starting'",
+                                       (task['status'],now(),identity))
+                            self._event(db,team['id'],'budget_hold',{'task_id':identity,'reason':str(exc)})
+                        waiting.append({'task_id':identity,'reason':str(exc)})
+                        self._notify()
+                        continue
                     with self._db(True) as db:
                         db.execute("UPDATE team_attempts SET status='interrupted',handle=?,result=?,updated_at=? WHERE id=?",
                                    (encoded(handle or {}), encoded({'error': str(exc)[:1500], 'unknown_effect': True}), now(), attempt_id))

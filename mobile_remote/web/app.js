@@ -3,7 +3,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const BASE = new URL('./', location.href);
-  const WEB_VERSION = '1.19.1';
+  const WEB_VERSION = '1.20.1';
   let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
   const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
   // An older cached HTML document can briefly coexist with a new script.
@@ -37,6 +37,7 @@
     selected: storage.read('selected', ''), project: '', query: '', archived: false, next: null, limit: 40,
     connected: false, chatReady: false, lastSync: 0, busy: false, syncing: false, syncVisual: false, again: false, againVisual: false, generation: 0, timer: 0, paused: false,
     drafts: storage.read('drafts', {}), requests: storage.read('requests', {}), cached: storage.read('cache', null),
+    questionAnswers: storage.read('questionAnswers', {}), draftModels: storage.read('draftModels', {}),
     rendered: '', bootstrapAt: 0, controllers: new Set(), answerDrafts: storage.read('answerDrafts', {}),
     view: 'chat', settingsTab: 'connection', modes: storage.read('modes', {}), settingsScroll: 0, messageScroll: 0,
     processData: null, processBusy: false, quotaData: null, quotaBusy: false, quotaPending: new Set(), quotaCollapsed: new Set(), quotaAll: false, quotaLoading: false, quotaFolding: 0, quotaPoll: null, release: null, releaseBusy: false, updateBusy: false, editId: null,
@@ -195,18 +196,24 @@
   // Only a complete live response can be reused. The offline cache has 100
   // messages at most, and editing chat settings creates a different object.
   let syncedChat = null;
+  const draftOverlays = new WeakMap();
   async function api(path, body) {
     const controller = new AbortController(), mutation = body !== undefined;
     if (!mutation) state.controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), mutation ? (path === 'api/quota' ? 130000 : 60000) : 35000);
     const headers = { Authorization: 'Bearer ' + state.token, Accept: 'application/json' };
     if (!mutation && /^api\/(chat|run)\?/.test(path)) headers['X-MW-Tool-Preview'] = '1';
-    const prior = !mutation && path.startsWith('api/chat?') && syncedChat && syncedChat === state.chat &&
+    const prior = !mutation && path.startsWith('api/chat?') && syncedChat &&
+      (syncedChat === state.chat || draftOverlays.get(state.chat) === syncedChat) &&
       syncedChat.id === new URL(path,BASE).searchParams.get('id') && /^[a-f0-9]{64}$/i.test(syncedChat.remote_revision)
       ? syncedChat : null;
     if (prior) headers['X-MW-Chat-Revision'] = prior.remote_revision;
     let key;
-    if (mutation) {
+    // Autosave must never become a pending send or block a real answer.
+    if (mutation && path === 'api/question/draft') {
+      headers['Content-Type'] = 'application/json';
+      headers['X-Request-ID'] = uuid();
+    } else if (mutation) {
       headers['Content-Type'] = 'application/json';
       key = JSON.stringify([path, body]);
       const previous = state.requests[key];
@@ -245,10 +252,53 @@
       return data;
     } finally { clearTimeout(timeout); state.controllers.delete(controller); }
   }
+  // Keep text compatible with the Android handoff bridge. Settings are keyed by the same chat ID.
+  function saveDraftModel(explicit = false) {
+    const id = state.selected, c = state.chat;
+    if (!id || isCodex(id) || !c || c.id !== id) return;
+    const old = state.draftModels[id];
+    if (!$('prompt').value && !draftFiles().length) {
+      if (!old) return;
+      delete state.draftModels[id];
+    } else {
+      if ((old && !explicit) || !c.provider || !c.model) return;
+      state.draftModels[id] = {provider:c.provider, model:c.model, effort:c.effort || '',
+        team_selection:teamSelection(c), ...(typeof c.team_assist === 'boolean' ? {team_assist:c.team_assist} : {})};
+    }
+    if (!storage.write('draftModels', state.draftModels)) toast('草稿设置保存失败，请检查设备空间。');
+  }
+  function withDraftModel(chat) {
+    const model = state.draftModels[chat?.id];
+    if (!chat || !model || isCodex(chat.id) || (!state.drafts[chat.id] && !draftFiles(chat.id).length)) return chat;
+    if (Object.entries(model).every(([k,v]) => sameData(chat[k],v))) return chat;
+    // Do not mutate the full-response cache, which is validated using the server revision.
+    const overlay = {...chat,...model};
+    draftOverlays.set(overlay,chat);
+    return overlay;
+  }
+  function draftModelIssue() {
+    if (!state.chat || isRunning() || isCodex() || !state.chatReady || teamSelection(state.chat)) return '';
+    const p = selectedProvider();
+    if (!p || p.configured === false || p.picker_unavailable)
+      return '来源「' + (p?.label || state.chat.provider) + '」不可用，点上方模型重新选择。';
+    if (state.draftModels[state.chat.id] && p.models_loaded === true && p.models?.length &&
+        !p.models.some(m => displaysModel(m,state.chat.model)))
+      return '草稿模型「' + state.chat.model + '」已不在来源目录，请点上方模型重新选择。';
+    if (state.chat.effort && effortKey === chatEffortKey(state.chat) && effortCap?.mode === 'level' && !currentEffort())
+      return '草稿推理强度「' + state.chat.effort + '」不可用，请重新选择。';
+    return '';
+  }
+  function clearSentDraft(id, original) {
+    if (state.drafts[id] !== original) return;
+    delete state.drafts[id]; delete state.answerDrafts[id]; delete state.draftModels[id];
+    storage.write('answerDrafts',state.answerDrafts); storage.write('drafts',state.drafts); storage.write('draftModels',state.draftModels);
+    if (state.selected === id && $('prompt').value === original) $('prompt').value = '';
+  }
   function saveDraft() {
     if (!state.selected) return;
     state.drafts[state.selected] = $('prompt').value;
-    storage.write('drafts', state.drafts);
+    if (!storage.write('drafts', state.drafts)) toast('草稿保存失败，请检查设备空间。');
+    saveDraftModel();
   }
   function selectedProvider() { return state.bootstrap?.providers?.find(p => p.id === state.chat?.provider); }
   // 运行中补充怎样送达：Kimi 等可「立即发送」的会打断当前轮次马上发出；不能插话的 CLI 等本轮结束再送达。
@@ -286,7 +336,7 @@
   function pendingRequest() { return Object.entries(state.requests).find(([key, value]) => value.chatId === state.selected && !['api/chats', 'api/quota'].includes(JSON.parse(key)[0])); }
   // 输入框随内容增高，最多约三分之一屏，之后在框内滚动。
   function fitPrompt() {
-    const box = $('prompt'); box.style.height = 'auto';
+    const box = structuredQuestion() ? $('questionCustom') : $('prompt'); box.style.height = 'auto';
     box.style.height = Math.min(box.scrollHeight + 2, Math.round(innerHeight * 0.34)) + 'px';
   }
   function renderControls() {
@@ -322,18 +372,23 @@
       else if (provider.default_send_now === false) sendLabel = '排队';
       else sendLabel = provider.send_now_mode === 'interrupt' ? '打断并发送' : '立即补充';
     }
-    $('send').textContent = sendLabel;
+    const q = structuredQuestion(), modelIssue = draftModelIssue();
+    $('prompt').hidden = !!q; $('questionCustom').hidden = !q?.allowCustom;
+    $('questionCustom').disabled = !!q?.submitted || state.busy || !!pendingRequest();
+    if (q?.submitted) $('questionCustom').value = q.custom;
+    $('composer').classList.toggle('answering-question',!!q);
+    $('send').textContent = q?.multi && q.selected.length ? '提交 ' + q.selected.length + ' 项' : sendLabel;
     const pending = pendingRequest();
     $('openCodex').hidden = !desktop || state.chat?.can_open !== true || !(state.chat?.queue_count > 0);
     $('openCodex').disabled = !state.connected || !codexReady() || state.busy || !!pending;
     const files = draftFiles(), readyFiles = (!isRunning() || followupFiles()) && files.some(a => a.status === 'ready');
-    const staleDraft = !!$('prompt').value && !draftMatchesTarget();
+    const staleDraft = !q && !!$('prompt').value && !draftMatchesTarget();
     // Expose the visible conversation identity, never an API token or the session store.
     $('prompt').dataset.handoffId = state.chatReady && state.chat?.id === state.selected &&
       state.rendered === state.selected && (!desktop || codexReady()) ? state.selected : '';
     $('prompt').dataset.handoffReady = String(!!(state.connected && !state.busy && !pending && !isRunning() &&
       !state.run?.waiting && state.chat?.origin !== 'delegation' && !staleDraft && !state.chat?.archived && !files.length));
-    $('send').disabled = !state.connected || !state.chatReady || !state.chat || (desktop && !codexReady()) || state.busy || !!pending || staleDraft || state.run?.waiting?.submitted || (!$('prompt').value.trim() && !readyFiles) || files.some(a => a.status === 'uploading') || (isRunning() && !supportsInput()) || state.chat.origin === 'delegation';
+    $('send').disabled = !state.connected || !state.chatReady || !state.chat || (desktop && !codexReady()) || state.busy || !!pending || !!modelIssue || staleDraft || state.run?.waiting?.submitted || (q ? !q.selected.length && !q.custom.trim() : (!$('prompt').value.trim() && !readyFiles) || files.some(a => a.status === 'uploading')) || (isRunning() && !supportsInput()) || state.chat.origin === 'delegation';
     $('alternateDelivery').hidden = !alternateDelivery();
     $('alternateDelivery').textContent = selectedProvider()?.default_send_now === false ? '立即发送' : '排队';
     $('alternateDelivery').title = selectedProvider()?.default_send_now === false && selectedProvider()?.send_now_mode === 'interrupt' ? '打断当前轮次并立即发送' : $('alternateDelivery').textContent;
@@ -345,14 +400,14 @@
     $('logout').disabled = state.busy;
     $('pendingPanel').hidden = !pending || state.busy;
     $('pendingText').textContent = pending ? '上次提交待核对，请先同步查看。' : '';
-    $('retryPending').disabled = !state.connected || state.busy || (desktop && !codexReady());
+    $('retryPending').disabled = !state.connected || state.busy || !!state.run?.replaying || (desktop && !codexReady());
     $('dismissPending').disabled = state.busy;
     // 平时不占空间；只有离线或不能补充时才提示。
     const hint = !state.token || !state.chat || !state.connected ? '' : isRunning() && !supportsInput() ? '此 CLI 不支持运行中补充，可先写草稿。' : state.chat.origin === 'delegation' ? '子任务会话只读。' : '';
     const queueCount = state.chat?.queue_count || 0;
     const desktopHint = codex.detailError || (queueCount ? '已排队 ' + queueCount + ' 条。若长时间未开始，请' + (state.chat.can_open ? '点「在电脑打开」。' : '在电脑 Codex 打开此会话。') : '');
     const draftHint = staleDraft ? (unified ? '任务或提问已变，草稿已保留。' : '运行或提问已变化。草稿已保留，点「用于当前输入」后再提交。') : hint || (desktop && state.connected ? desktopHint : '');
-    $('composerHint').textContent = draftHint; $('composerHint').hidden = !draftHint;
+    $('composerHint').textContent = modelIssue || draftHint; $('composerHint').hidden = !modelIssue && !draftHint;
     $('rebindDraft').hidden = !staleDraft || !state.chatReady || !state.connected;
     $('effortSelect').disabled = !state.chat || !state.chatReady || state.busy || !state.connected;
     $('prompt').placeholder = desktop ? '下一轮发给电脑上的 Codex…' : isRunning() ? (state.run.waiting ? '输入你的回答…' : supportsInput() ? followupHint() : '下一轮消息草稿…') : '输入消息…';
@@ -511,7 +566,9 @@
         row.append(element('strong','',note.args.summary));
         if (note.args.next) row.append(element('p','','下一步：' + note.args.next));
       } else if (note.kind === 'ask') {
-        row.append(element('strong','',note.permission ? '权限决定' : '提问与回答'),element('p','',note.question),element('p','',note.answer || (note.status === 'cancelled' ? '已停止' : '未记录回答')));
+        row.append(element('strong','',note.permission ? '权限决定' : '提问与回答'),element('p','',note.question));
+        appendQuestionFiles(row,note,liveRun?.id,'all');
+        row.append(element('p','',note.skipped ? '已跳过' : note.answer || (note.status === 'cancelled' ? '已停止' : '未记录回答')));
       } else {
         row.append(element('strong','',note.status === 'complete' ? '补充 · CLI 已接收' : note.status === 'cancelled' ? '补充 · 未送达' : note.sendNow ? '补充 · 等待 CLI 接收' : '补充 · 已排队'));
         if (note.text) row.append(element('p','',note.text));
@@ -932,30 +989,128 @@
     $('jumpLatest').hidden = !away || !state.chat; $('jumpLatest').classList.toggle('has-new', !!state.newContent);
     $('jumpLabel').textContent = state.newContent ? '有新内容' : '回到最新';
   }
+  const answerKey = (chatId,runId,callId) => JSON.stringify([chatId,runId,callId]);
+  function forgetAnswer(key) {
+    if (!Object.hasOwn(state.questionAnswers,key)) return;
+    delete state.questionAnswers[key]; storage.write('questionAnswers',state.questionAnswers);
+  }
+  function structuredQuestion() {
+    const q = state.run?.waiting;
+    return isRunning() && q?.structured ? q : null;
+  }
+  function scheduleAnswerSave(q) {
+    const token = state.token, run = state.run;
+    clearTimeout(q.saveTimer);
+    q.saveTimer = setTimeout(() => {
+      const save = async () => {
+        if (token !== state.token || q !== structuredQuestion() || q.submitted || !q.dirty) return;
+        if (!state.connected || run.replaying) { q.retryOnSync = true; return; }
+        const editing = q.dirty;
+        try {
+          await api('api/question/draft',{run_id:run.id,question_id:q.call_id,selections:q.selected,custom:q.custom});
+          if (q.dirty === editing) {
+            q.dirty = null;
+            if (state.questionAnswers[q.key] === editing) {
+              editing.unsynced = false;
+              storage.write('questionAnswers',state.questionAnswers);
+            }
+          }
+        } catch {
+          if (q === structuredQuestion() && !q.submitted && !q.warned) {
+            q.warned = q.retryOnSync = true; toast('回答暂存在手机，连接恢复后可继续。');
+          }
+        }
+      };
+      q.saving = (q.saving || Promise.resolve()).then(save,save);
+    },240);
+  }
+  function updateAnswer(q) {
+    if (q !== structuredQuestion() || q.submitted) return;
+    q.dirty = state.questionAnswers[q.key] = {selected:q.selected,custom:q.custom,unsynced:true};
+    scheduleAnswerSave(q);
+    if (!storage.write('questionAnswers',state.questionAnswers)) toast('选项保存失败，请检查设备空间。');
+    renderControls(); renderRun();
+  }
+  function makeWaiting(run,tool) {
+    const args = tool.arguments || {}, key = answerKey(state.selected,run.id,tool.call_id);
+    const q = {call_id:tool.call_id,question:args.question || '模型在等你回答',
+      options:Array.isArray(args.options) ? args.options.filter(s => typeof s === 'string') : [],
+      kind:args.interaction_kind, question_files:args.question_files, option_details:args.option_details, key,
+      agent:tool.agent_id || tool.agent_label ? window.MWReceipts.cliAgentOwner(tool) : '',
+      submitted:[...run.inputs.values()].some(n=>n.kind==='answer' && n.question_id===tool.call_id)};
+    if (q.kind !== 'permission' && versionAtLeast(state.bootstrap?.remote_version,'1.11.0') && versionAtLeast(state.bootstrap?.version,'0.7.3') &&
+        ['multi_select','allow_custom','required'].some(k=>typeof args[k]==='boolean')) {
+      const remote = run.initialDraft?.question_id === tool.call_id ? run.initialDraft : null;
+      const local = state.questionAnswers[key];
+      const old = local?.unsynced || !remote ? local : {selected:remote.selections,custom:remote.custom};
+      if (local?.unsynced) { q.dirty = local; q.retryOnSync = true; }
+      q.structured = true; q.multi = args.multi_select === true; q.optional = args.required === false;
+      q.allowCustom = args.allow_custom !== false;
+      q.selected = q.options.filter(label=>Array.isArray(old?.selected) && old.selected.includes(label));
+      q.custom = q.allowCustom && typeof old?.custom === 'string' ? old.custom : '';
+      if (!q.multi) q.selected = q.custom.trim() ? [] : q.selected.slice(0,1);
+    }
+    return q;
+  }
+  function appendQuestionFiles(parent,q,runId,index) {
+    if (!q.call_id || !Array.isArray(q.question_files) || !versionAtLeast(state.bootstrap?.remote_version,'1.11.0')) return;
+    const id = state.selected;
+    for (const file of q.question_files) {
+      if (!file?.path || (index !== 'all' && file.option_index !== index)) continue;
+      const button = element('button','question-file',(file.image ? '看图 · ' : '查看 · ') + (file.name || file.path));
+      button.type = 'button'; button.title = file.path;
+      button.onclick = () => { if (state.selected === id) openFile(file.path, {question_id:q.call_id,...(runId ? {run_id:runId} : {})}); };
+      parent.append(button);
+    }
+  }
   function renderRun() {
     $('runPanel').hidden = !state.run;
     $('runStatus').textContent = state.run?.statusText || labels[state.run?.status] || '';
     const run = state.run, waiting = run?.waiting; $('question').hidden = !waiting; $('question').textContent = waiting?.question || '';
     if (waiting) {
       const label = waiting.submitted ? '已提交，等待 CLI 接收' : waiting.kind === 'permission' ? '等待你审批工具权限' : '模型在等你回答';
-      $('runStatus').textContent = waiting.agent ? label + ' · ' + waiting.agent : label;
+      const type = waiting.structured && !waiting.submitted ? ' · ' +
+        (waiting.options.length ? (waiting.multi ? '多选' : '单选') : '自由输入') + (waiting.optional ? '（可跳过）' : '（必答）') : '';
+      $('runStatus').textContent = (waiting.agent ? label + ' · ' + waiting.agent : label) + type;
     }
+    if (run?.replaying) $('runStatus').textContent = '正在恢复任务进度…';
     $('runPanel').classList.toggle('waiting', !!waiting); $('runPanel').classList.toggle('done', !!state.run && state.run.status !== 'running');
     const choices = $('choices');
     if (choices._waiting !== waiting || choices._run !== run) {
       choices.replaceChildren(); choices._waiting = waiting; choices._run = run;
-      for (const text of waiting?.options || []) {
-        const button = element('button','',text); button.type = 'button';
+      choices.classList.toggle('structured',!!waiting?.structured);
+      choices.classList.toggle('multi',!!waiting?.multi);
+      if (waiting) appendQuestionFiles(choices,waiting,run.id);
+      for (const [index,text] of (waiting?.options || []).entries()) {
+        const button = element('button','question-option',text); button.type = 'button'; button.dataset.index = index;
         button.onclick = () => {
           if (!isRunning() || state.run !== run || run.waiting !== waiting || waiting.submitted) return;
-          $('prompt').value = String(text); bindDraft(); saveDraft(); renderControls(); renderRun();
+          if (!waiting.structured) {
+            $('prompt').value = text; bindDraft(); saveDraft(); renderControls(); renderRun(); return;
+          }
+          if (!waiting.multi) { waiting.selected = [text]; waiting.custom = ''; $('questionCustom').value = ''; }
+          else waiting.selected = waiting.options.filter(label=>label === text ? !waiting.selected.includes(label) : waiting.selected.includes(label));
+          updateAnswer(waiting);
         };
+        const detail = waiting.option_details?.[index];
+        for (const value of [detail?.description,detail?.preview])
+          if (typeof value === 'string' && value) button.append(element('small','',value));
         choices.append(button);
+        appendQuestionFiles(choices,waiting,run.id,index);
       }
+      if (waiting?.optional) {
+        const skip = element('button','question-skip','跳过此题');
+        skip.type = 'button'; skip.onclick = event => { if (waiting === structuredQuestion()) send(event,false,true); };
+        choices.append(skip);
+      }
+      $('questionCustom').value = waiting?.custom || '';
+      $('questionCustom').placeholder = waiting?.options?.length ? (waiting.multi ? '也可补充其他答案…' : '或输入其他答案…') : '输入你的回答…';
     }
-    for (const button of choices.children) {
-      button.disabled = state.busy || !state.connected || !supportsInput() || !!waiting?.submitted;
-      button.setAttribute('aria-pressed',String(draftMatchesTarget() && $('prompt').value.trim() === button.textContent));
+    for (const button of choices.querySelectorAll('.question-option,.question-skip')) {
+      button.disabled = state.busy || !state.connected || !supportsInput() || !!waiting?.submitted || !!pendingRequest();
+      if (!button.hasAttribute('data-index')) continue;
+      const label = waiting.options[button.dataset.index];
+      button.setAttribute('aria-pressed',String(waiting.structured ? waiting.selected.includes(label) : draftMatchesTarget() && $('prompt').value.trim() === label));
     }
   }
   function updateReceipt(run,event) {
@@ -968,7 +1123,12 @@
     if (!event.id) return;
     const note = {...run.inputs.get(event.id),...event}; run.inputs.set(note.id,note);
     if (note.kind === 'answer') {
-      if (note.question_id && run.waiting?.call_id === note.question_id) run.waiting.submitted = true;
+      if (note.question_id && run.waiting?.call_id === note.question_id) {
+        run.waiting.submitted = true; forgetAnswer(run.waiting.key);
+        if (run.waiting.structured && Array.isArray(note.selections)) {
+          run.waiting.selected = note.selections; run.waiting.custom = note.custom || '';
+        }
+      }
       run.statusText = '回答已提交，等待 CLI 接收'; return;
     }
     if (note.kind !== 'note') return;
@@ -977,9 +1137,7 @@
     run.statusText = note.consumed ? 'CLI 已接收补充' : note.send_now ? '补充已提交，等待 CLI 接收' : '补充已排队，等待 CLI 接收';
   }
   function processEvents(run, events) {
-    let position = run.after;
     for (const event of events || []) {
-      position++;
       const child = event.agent_id || event.agent_label || event.parent_call_id ||
         event.segment?.agent_id || event.segment?.agent_label || event.segment?.parent_call_id;
       if (child && (event.type === 'delta' || event.type === 'result')) continue;
@@ -999,8 +1157,10 @@
       else if (event.type === 'result') { run.output = event.text || ''; run.draft = ''; run.statusText = '正在保存回复…'; }
       else if (event.type === 'status' || event.type === 'error') {
         if (!child) run.statusText = event.text || '';
-        if ((event.returned_inputs?.length || event.returned_attachments?.length) && run.restoredAt !== position) {
-          run.restoredAt = position;
+        if (event.returned_inputs?.length || event.returned_attachments?.length) {
+          const returned = JSON.stringify([event.returned_inputs,event.returned_attachments?.map(file=>file.id)]);
+          if (run.returned === returned) continue;
+          run.returned = returned;
           const id = state.selected, texts = event.returned_inputs || [];
           if (texts.length) { $('prompt').value = [state.drafts[id],...texts].filter(Boolean).join('\n\n'); delete state.answerDrafts[id]; storage.write('answerDrafts',state.answerDrafts); saveDraft(); }
           for (const file of event.returned_attachments || []) {
@@ -1014,10 +1174,9 @@
         updateReceipt(run,event);
         const tool = run.byCall.get(event.call_id) || event;
         if (event.status === 'waiting' && event.call_id) {
-          if (run.waiting?.call_id !== event.call_id) run.waiting = {call_id:event.call_id,question:tool.arguments?.question || '模型在等你回答',options:tool.arguments?.options || [],kind:tool.arguments?.interaction_kind,
-            agent:tool.agent_id || tool.agent_label ? window.MWReceipts.cliAgentOwner(tool) : ''};
+          if (run.waiting?.call_id !== event.call_id) run.waiting = makeWaiting(run,tool);
         }
-        else if (run.waiting?.call_id === event.call_id) { run.waiting = null; run.statusText = '正在执行…'; }
+        else if (run.waiting?.call_id === event.call_id) { forgetAnswer(run.waiting.key); run.waiting = null; run.statusText = '正在执行…'; }
         if (!tool.agent_id && !tool.agent_label && !tool.parent_call_id && !agentLaunch(tool) && tool.name !== 'codex_subAgentActivity')
           run.statusText = window.MWReceipts.toolStatusText(tool,run);
       } else if (event.type === 'input') applyInput(run,event);
@@ -1166,6 +1325,31 @@
       : status.mode === 'always' ? '已开启：APP 在后台时持续关注电脑任务（约每分钟检查，有任务时每 15 秒）。' : '已开启：APP 退到后台且有任务进行时检查，任务都结束后自动停止。';
   }
   function openFromToast(id) { closeViewer(); if (state.view === 'settings') closeSettings(); chooseChat(id); }
+  // Event offsets belong to one backend instance. A replacement can replay the same
+  // worker journal into a shorter list. Preserve local drafts and accepted inputs.
+  async function syncRun(run,generation) {
+    const read = after => api('api/run?' + new URLSearchParams({id:run.id,after:String(after)}));
+    const current = () => generation === state.generation && visible() && state.run === run;
+    const rebuilding = () => { run.replaying = true; state.chatReady = false; renderControls(); renderRun(); };
+    let data = await read(run.after);
+    if (!current()) return;
+    if (data.replaying) { rebuilding(); return; }
+    if (run.after > 0 && (run.replaying || (data.instance_id && data.instance_id !== run.instanceId) || data.next < run.after)) {
+      rebuilding();
+      data = await read(0);
+      if (!current() || data.replaying) return;
+      Object.assign(run,{after:0,output:'',draft:'',waiting:null,tools:[],byCall:new Map(),process:new Map(),
+        toolRevision:run.toolRevision+1,processRevision:run.processRevision+1,statusText:'正在执行…'});
+      for (const note of run.inputs.values()) if (note.kind === 'note') applyInput(run,note);
+    }
+    run.replaying = false; run.instanceId = data.instance_id;
+    if (!run.after) run.initialDraft = data.question_draft;
+    processEvents(run,data.events); run.after = data.next; run.status = data.status;
+    run.initialDraft = null;
+    if (run.waiting?.dirty && run.waiting.retryOnSync) {
+      run.waiting.retryOnSync = false; scheduleAnswerSave(run.waiting);
+    }
+  }
   async function sync(force = false, options = {}) {
     const visual = !!options.visual || !state.lastSync;
     if (!state.token || !visible() || suspended) return;
@@ -1195,9 +1379,8 @@
         if (detail.active_run_id) {
           if (state.run?.id !== detail.active_run_id) state.run = { id: detail.active_run_id, status: 'running', after: 0, output: '', draft: '', waiting: null, inputs:new Map(), tools:[], byCall:new Map(), toolRevision:0, process:new Map(), processRevision:0, statusText: '正在执行…' };
           const run = state.run;
-          const update = await api('api/run?' + new URLSearchParams({ id: run.id, after: String(run.after) }));
+          await syncRun(run,generation);
           if (generation !== state.generation || !visible()) return;
-          processEvents(run, update.events); run.after = update.next; run.status = update.status;
           if (run.status !== 'running') {
             effortCache.delete(chatEffortKey(state.chat)); effortKey = ''; effortCap = null;
             const saved = await api('api/chat?' + new URLSearchParams({ id: selected }));
@@ -1210,9 +1393,8 @@
           const old = state.run;
           if (old?.status === 'running') {
             try {
-              const final = await api('api/run?' + new URLSearchParams({id:old.id,after:String(old.after)}));
-              if (generation !== state.generation || !visible()) return;
-              processEvents(old,final.events);
+              await syncRun(old,generation);
+              if (generation !== state.generation || !visible() || old.replaying) return;
             } catch (error) {
               if (generation !== state.generation || !visible()) return;
               if (![400,404,410].includes(error.status)) throw error;
@@ -1220,7 +1402,8 @@
           }
           state.run = null;
         }
-        state.chatReady = true;
+        if (!isRunning()) state.chat = withDraftModel(state.chat);
+        state.chatReady = !state.run?.replaying;
       }
       retryDelay = 0; offline = false; state.linkIssue = null;
       notice(); renderProjects(); syncCodex(); renderList(); renderChat(); persistCache();
@@ -1292,7 +1475,7 @@
   }
   function fileSize(bytes) { return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(2) + ' MB'; }
   // 查看器：预览（Markdown/HTML 渲染、图片、音视频、PDF 交给 APP 阅读器）/ 文字 / 源码，另可交给其他应用。
-  let viewerData = null, viewerTicket = null, viewerPath = '';
+  let viewerData = null, viewerTicket = null, viewerQuery = null;
   const canNative = name => typeof native?.[name] === 'function';
   const restrictedHtml = () => (!!APP_VERSION || !!native) && nativeStatus()?.bridge_guarded !== true;
   const restrictedFile = () => restrictedHtml() && (viewerData?.kind === 'html' || /^(text\/html|application\/xhtml\+xml|image\/svg\+xml)(?:;|$)/i.test(viewerData?.mime || ''));
@@ -1306,7 +1489,9 @@
   }
   async function fileTicket() {
     if (viewerTicket && viewerTicket.at > Date.now() - 10 * 60 * 1000) return viewerTicket;
-    const data = await api('api/file/ticket?' + new URLSearchParams({ chat_id: state.selected, path: viewerPath }));
+    const generation = viewerGeneration;
+    const data = await api('api/file/ticket?' + viewerQuery);
+    if (generation !== viewerGeneration) throw new Error('预览已切换。');
     viewerTicket = { ...data, href: new URL(data.url, BASE).href, at: Date.now() };
     return viewerTicket;
   }
@@ -1376,17 +1561,17 @@
     } else textView(data.text);
     $('viewerCopy').disabled = !viewerText;
   }
-  async function openFile(path) {
+  async function openFile(path,question = {}) {
     path = String(path || '').trim(); if (!path || !state.selected || isCodex()) return;
     if (!state.connected) { notice('电脑未连接，暂时不能打开文件。'); return; }
     const generation = ++viewerGeneration, body = $('viewerBody');
     if ($('fileViewer').hidden) { $('fileViewer').hidden = false; pushLayer('viewer'); }
-    viewerData = null; viewerTicket = null; viewerPath = path;
+    viewerData = null; viewerTicket = null; viewerQuery = new URLSearchParams({chat_id:state.selected,path,...question});
     $('viewerName').textContent = path.split(/[\\/]/).pop() || path; $('viewerMeta').textContent = '正在从电脑读取…';
     $('viewerNote').hidden = true; $('viewerCopy').disabled = true; $('viewerWrap').hidden = true; $('viewerTools').hidden = true; viewerText = '';
     body.classList.remove('framed'); body.replaceChildren(skeletonViewer());
     try {
-      const data = await api('api/file?' + new URLSearchParams({ chat_id: state.selected, path }));
+      const data = await api('api/file?' + viewerQuery);
       if (generation !== viewerGeneration || $('fileViewer').hidden) return;
       viewerData = data;
       $('viewerName').textContent = data.name; $('viewerMeta').textContent = [fileSize(data.size), date(data.modified) + ' 修改', data.path].join(' · ');
@@ -1429,6 +1614,7 @@
     codex.limit = 12; codex.detailError = ''; codex.detail = null;
     state.chat = isCodex(id) ? codex.rows.find(c => c.id === id) || {id, title:'桌面 Codex', messages:[]}
       : state.cached?.chatData?.[id] || state.chats.find(c => c.id === id) || { id, messages: [] };
+    state.chat = withDraftModel(state.chat);
     state.run = null; state.chatReady = false; state.rendered = ''; $('prompt').value = state.drafts[id] || ''; renderDraftFiles();
     $('workspace').classList.add('show-chat'); renderList(); renderChat(true); sync();
   }
@@ -1440,7 +1626,7 @@
     state.generation++; state.token = token; state.bootstrap = null; state.bootstrapAt = 0; state.chats = []; state.active = [];
     state.chat = null; state.run = null; state.selected = ''; state.project = ''; state.query = ''; state.archived = false; state.next = null;
     state.connected = false; state.syncVisual = false; state.againVisual = false; state.chatReady = false; state.lastSync = 0; state.drafts = {}; state.requests = {}; state.cached = null; state.rendered = ''; state.modes = {}; state.quotaData = null; clearInterval(state.quotaPoll); state.quotaPoll = null; state.quotaPending = new Set(); state.quotaCollapsed = new Set(); state.quotaAll = false; state.quotaLoading = false; state.quotaFolding = 0; state.quotaBusy = false; state.processData = null; state.knownActive = null; state.attachments = {}; previews.clear(); native?.setToken?.(token || '');
-    state.answerDrafts = {}; cacheChat = null;
+    state.answerDrafts = {}; state.questionAnswers = {}; state.draftModels = {}; guardEnabled = false; paintGuard(); cacheChat = null;
     Object.assign(codex, codexState());
     storage.clear(); if (token) storage.write('token', token);
     $('prompt').value = ''; $('search').value = ''; $('archiveFilter').value = 'false'; $('workspace').classList.remove('show-chat');
@@ -1450,7 +1636,7 @@
   // Save the selected files on the computer, then include their IDs when sending.
   const previews = new Map();
   function draftFiles(id = state.selected) { return state.attachments[id] || []; }
-  function saveAttachments() { storage.write('attachments', Object.fromEntries(Object.entries(state.attachments).filter(([, list]) => list.length).map(([key, list]) => [key, list.map(({ localId, name, size, kind, status, id, error, warning }) => ({ localId, name, size, kind, status: status === 'uploading' ? 'error' : status, id, warning, error: status === 'uploading' ? '上传被打断，请移除后重新添加。' : error }))]))); }
+  function saveAttachments() { saveDraftModel(); storage.write('attachments', Object.fromEntries(Object.entries(state.attachments).filter(([, list]) => list.length).map(([key, list]) => [key, list.map(({ localId, name, size, kind, status, id, error, warning }) => ({ localId, name, size, kind, status: status === 'uploading' ? 'error' : status, id, warning, error: status === 'uploading' ? '上传被打断，请移除后重新添加。' : error }))]))); }
   function renderDraftFiles() {
     const box = $('draftFiles'), list = draftFiles(); box.replaceChildren(); box.hidden = !list.length;
     for (const item of list) {
@@ -1514,24 +1700,36 @@
     } catch (error) { notice(errorText(error)); }
     finally { state.busy = false; renderControls(); }
   }
-  async function send(event, alternate = false) {
+  async function send(event, alternate = false, skip = false) {
     event?.preventDefault(); if (state.busy || pendingRequest() || !state.connected || !state.chatReady || !state.chat || state.chat.origin === 'delegation') return;
-    const text = $('prompt').value.trim(), files = isRunning() && !followupFiles() ? [] : draftFiles(), ready = files.filter(a => a.status === 'ready');
+    if (composing || event?.isComposing || event?.keyCode === 229 || draftModelIssue()) return;
+    const q = structuredQuestion();
+    if ((skip && !q?.optional) || (q && !skip && !q.selected.length && !q.custom.trim())) return;
+    const answer = q ? {selections:skip ? [] : q.selected.slice(),custom:skip ? '' : q.custom.trim(),...(skip ? {skipped:true} : {})} : null;
+    const text = q ? [...answer.selections,answer.custom].filter(Boolean).join(', ') : $('prompt').value.trim(), files = isRunning() && !followupFiles() ? [] : draftFiles(), ready = files.filter(a => a.status === 'ready');
     if (files.some(a => a.status === 'uploading')) { notice('附件还在上传，请稍候。'); return; }
-    if (!text && !ready.length) return;
+    if (!skip && !text && !ready.length) return;
+    if (q && text.length > 20000) { notice('回答请控制在 20000 字以内。'); return; }
     const id = state.selected, original = $('prompt').value, chat = state.chat, running = isRunning(), run = state.run;
     const desktop = isCodex(id);
     if (chat.id !== id || (desktop ? !codexReady() || !text || running || files.length : chat.native_codex)) return;
-    if ((text && !draftMatchesTarget()) || (running && (!supportsInput() || run.waiting?.submitted)) || (alternate && !alternateDelivery())) return;
-    saveDraft(); state.busy = true; renderControls(); renderRun(); notice();
+    if ((!q && text && !draftMatchesTarget()) || (running && (!supportsInput() || run.waiting?.submitted)) || (alternate && !alternateDelivery())) return;
+    if (guardEnabled && event?.type !== 'keydown' && !confirm(skip ? '确定跳过这道题？' : '发送保护已开启，确认发送当前内容？')) return;
+    if (!q) saveDraft();
+    state.busy = true; renderControls(); renderRun(); notice();
     const team = teamSelection(chat);
-    const route = team ? { mode: 'team', team_config: teamConfig(team) } : { mode: sendMode(chat), ...effortField(chat) };
+    const snapshot = state.draftModels[id];
+    const route = team ? { mode: 'team', team_config: teamConfig(team) } : { mode: sendMode(chat), ...effortField(chat),
+      ...(snapshot?.effort || (snapshot && syncedChat?.effort && !chat.effort) ? {effort:chat.effort || ''} : {}),
+      ...(supportsDirector() && typeof snapshot?.team_assist === 'boolean' && snapshot.team_assist !== syncedChat?.team_assist ?
+        {team_assist:snapshot.team_assist} : {}) };
     const waiting = running && run.waiting, now = selectedProvider()?.default_send_now !== false;
-    const body = desktop ? { chat_id: id, text } : running ? { run_id: run.id, text, ...(waiting ? {call_id:waiting.call_id} : {}),
+    const body = desktop ? { chat_id: id, text } : running ? { run_id: run.id, text, ...(waiting ? {call_id:waiting.call_id,...answer} : {}),
       ...(alternateDelivery() ? {send_now:alternate ? !now : now} : {}), ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) } : { chat_id: id, provider: chat.provider, model: chat.model, text, ...route, ...(ready.length ? { attachment_ids: ready.map(a => a.id) } : {}) };
     try {
       const sent = await api(desktop ? 'api/codex/queue' : running ? 'api/run/input' : 'api/send', body);
-      if (state.drafts[id] === original) { delete state.drafts[id]; delete state.answerDrafts[id]; storage.write('answerDrafts',state.answerDrafts); storage.write('drafts', state.drafts); if (state.selected === id && $('prompt').value === original) $('prompt').value = ''; }
+      if (q) { q.submitted = true; forgetAnswer(q.key); }
+      else clearSentDraft(id,original);
       if (ready.length) { state.attachments[id] = draftFiles(id).filter(a => !ready.includes(a)); for (const a of ready) previews.delete(a.localId); saveAttachments(); if (state.selected === id) renderDraftFiles(); }
       if (state.selected === id) {
         if (running && state.run === run) { applyInput(run,{text,attachments:ready,...sent}); renderChat(); }
@@ -1967,7 +2165,7 @@ const mwQuota = (() => {
     for (const account of accounts) {
       const item = reading(account), host = hostOf(account);
       const windowed = item.kind === 'windows' || WINDOW_ADAPTERS.includes(item.adapter);
-      const key = windowed || !host ? 'account|' + item.probeIds.join(',') : 'host|' + host;
+      const key = windowed || !host || item.adapter === 'laozhang_image' ? 'account|' + item.probeIds.join(',') : 'host|' + host;
       let group = groups[index[key]];
       if (!group) { index[key] = groups.length; group = {key, host, section: windowed ? 'windows' : 'wallets', readings: []}; groups.push(group); }
       const twin = group.readings.find(existing => mergeable(existing, item));
@@ -1983,7 +2181,8 @@ const mwQuota = (() => {
       group.checkedAt = group.readings.map(r => r.checkedAt).sort((a, b) => (time(b) || 0) - (time(a) || 0))[0] || '';
       for (const r of group.readings) {
         r.names = split.prefix ? r.labels.map(l => l.replace(split.prefix + ' · ', '')) : r.labels;
-        r.level = r.state === 'error' || r.state === 'unauthorized' ? 'error' : level(r.ratio);
+        const imageAlert = r.adapter === 'laozhang_image' && r.kind === 'balance' && r.result.low_balance === true;
+        r.level = r.state === 'error' || r.state === 'unauthorized' ? 'error' : imageAlert ? 'low' : level(r.ratio);
         counts.readings++;
         if (r.state === 'ok') counts.ok++; else if (r.state === 'unsupported') counts.unsupported++; else if (r.state === 'idle') counts.idle++; else counts.failed++;
         if (r.stale) counts.stale++;
@@ -1994,7 +2193,11 @@ const mwQuota = (() => {
       for (const r of group.readings) {
         const who = group.title + (group.readings.length > 1 ? ' · ' + r.names.join('、') : '');
         if (r.level === 'error') attention.push({level: 'error', key: group.key, text: who + (r.state === 'unauthorized' ? ' 需要重新登录或验证' : ' 查询失败')});
-        else if (r.level === 'low' || r.level === 'warn') {
+        else if (r.adapter === 'laozhang_image' && r.level === 'low') {
+          const n = num(r.result.remaining_images);
+          const label = n === null ? '账户余额不足' : '约还能生成 ' + n + ' 张';
+          attention.push({level: 'low', key: group.key, text: who + ' ' + label + (r.stale ? '（旧缓存）' : '')});
+        } else if (r.level === 'low' || r.level === 'warn') {
           const what = r.kind === 'windows' ? [r.worst.group, r.worst.name].filter(Boolean).join(' ') + ' 剩 ' : r.kind === 'estimate' ? '估算剩 ' : '余额剩 ';
           attention.push({level: r.level, key: group.key, text: who + ' ' + what + percent(r.ratio)});
         }
@@ -2495,7 +2698,7 @@ const mwQuota = (() => {
       try {
         const patch = await setDirector(d.chat_id,enabled);
         if (directorCurrent(d)) {
-          state.chat = {...state.chat,...patch};
+          state.chat = {...state.chat,team_assist:patch.team_assist}; saveDraftModel(true);
           directorMessage(enabled ? '已开启，模板修改需另存。' : '已关闭，保留原有模板。');
           $('directorBody').scrollTop = 0;
           sync(true);
@@ -2555,9 +2758,18 @@ const mwQuota = (() => {
       if (!model || model === chat.model) return;
       if (isRunning()) { notice('会话正在执行，结束后再切换模型档位。'); renderEffort(); return; }
       body = { id, provider: chat.provider, model };
-    } else body = { id, effort: select.value };
+    } else {
+      if (syncedChat?.id === id && chatEffortKey(syncedChat) !== chatEffortKey(chat)) {
+        // This draft has a different source from the latest desktop selection.
+        state.chat = {...chat, effort:select.value}; saveDraftModel(true); renderChat(); return;
+      }
+      body = { id, effort: select.value };
+    }
     state.busy = true; renderControls();
-    try { const data = await api('api/chat/update', body); if (state.selected === id) state.chat = data.chat; buzz(8); renderChat(); }
+    try { const data = await api('api/chat/update', body); if (state.selected === id) {
+      state.chat = body.provider ? data.chat : {...state.chat,effort:data.chat.effort || ''};
+      saveDraftModel(true);
+    } buzz(8); renderChat(); }
     catch (error) { notice(errorText(error)); renderEffort(); }
     finally { state.busy = false; renderControls(); }
   }
@@ -2582,7 +2794,7 @@ const mwQuota = (() => {
       if (Object.keys(fields).length) {
         const {chat} = await api('api/chat/update', {id,...fields});
         chatSaved = true;
-        if (state.selected === id) state.chat = {...state.chat,...chat,team_selection:oldTeam};
+        if (state.selected === id) state.chat = {...state.chat,...(routeChanged ? chat : withDraftModel(chat)),team_selection:oldTeam};
       }
       const selection = editRoute && !sameTeam(oldTeam,team) ? await saveTeamSelection(id,team) : oldTeam;
       if (state.selected === id && editRoute) state.chat = {...state.chat,team_selection:selection,...(selection ? {team_assist:false} : {})};
@@ -2590,8 +2802,9 @@ const mwQuota = (() => {
           wantsDirector() !== picker.initialAssist) {
         chatSaved = chatSaved || editRoute;
         const result = await setDirector(id,wantsDirector());
-        if (state.selected === id) state.chat = {...state.chat,...result};
+        if (state.selected === id) state.chat = {...state.chat,team_assist:result.team_assist};
       }
+      if (state.selected === id && !running && !archive) saveDraftModel(true);
       $('chatDialog').close(); renderChat(); sync(true);
     }
     catch (error) {
@@ -2695,14 +2908,18 @@ const mwQuota = (() => {
     finally { state.busy = false; renderControls(); }
   });
   $('retryPending').addEventListener('click', async () => {
-    const entry = pendingRequest(); if (!entry || state.busy || !state.connected) return;
+    const entry = pendingRequest(); if (!entry || state.busy || !state.connected || state.run?.replaying) return;
     const [key] = entry, [path, body] = JSON.parse(key), chatId = state.selected;
     if (isCodex(chatId) ? !codexReady() || !['api/codex/queue','api/codex/open'].includes(path) || body.chat_id !== chatId : path.startsWith('api/codex/')) return;
     state.busy = true; renderControls();
     try {
       await api(path, body);
       if (isCodex(chatId) && state.selected === chatId) codex.detail = null;
-      if (path !== 'api/codex/open' && body.text && state.drafts[chatId]?.trim() === body.text) { delete state.drafts[chatId]; delete state.answerDrafts[chatId]; storage.write('answerDrafts',state.answerDrafts); storage.write('drafts', state.drafts); if (state.selected === chatId && $('prompt').value.trim() === body.text) $('prompt').value = ''; }
+      if (body.call_id && Array.isArray(body.selections)) {
+        const key = answerKey(chatId,body.run_id,body.call_id);
+        if (structuredQuestion()?.key === key) structuredQuestion().submitted = true;
+        forgetAnswer(key);
+      } else if (path !== 'api/codex/open' && body.text && state.drafts[chatId]?.trim() === body.text) clearSentDraft(chatId,state.drafts[chatId]);
       notice('已确认提交结果，正在同步。'); sync();
     } catch (error) { notice(errorText(error)); }
     finally { state.busy = false; renderControls(); }
@@ -2713,10 +2930,44 @@ const mwQuota = (() => {
     notice('已解除待核对状态。草稿仍保留，请按已看到的电脑记录决定下一步。'); renderControls();
   });
   $('prompt').addEventListener('input', () => { bindDraft(); saveDraft(); renderControls(); });
-  $('prompt').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
-      if (!event.repeat) send(event, alternateDelivery() && selectedProvider().default_send_now === false);
-    } });
+  let guardEnabled = false, composing = false;
+  const guard = element('button'); guard.id = 'sendGuard'; guard.type = 'button';
+  const shield=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  const outline=document.createElementNS(shield.namespaceURI,'path');
+  shield.setAttribute('viewBox','0 0 24 24');shield.setAttribute('aria-hidden','true');
+  shield.classList.add('icon');shield.append(outline);guard.append(shield);
+  $('attach').after(guard);
+  function paintGuard() {
+    outline.setAttribute('d','M12 2 4 5v6c0 5 3.2 8.6 8 11 4.8-2.4 8-6 8-11V5z'+(guardEnabled?' M8.5 11.5l2.5 2.5 4.5-5':''));
+    guard.setAttribute('aria-pressed',String(guardEnabled));
+    guard.setAttribute('aria-label','临时发送保护');
+    guard.title = guardEnabled ? '点击发送前确认，Ctrl/⌘ + Enter 直接发送' : '开启临时发送保护';
+  }
+  guard.onclick = () => {
+    guardEnabled = !guardEnabled; paintGuard();
+    toast(guardEnabled ? '点击发送会先确认，Ctrl/⌘ + Enter 直接发送。' : '已关闭发送保护');
+  };
+  paintGuard();
+  const custom = element('textarea'); custom.id = 'questionCustom'; custom.rows = 1; custom.maxLength = 20000;
+  custom.setAttribute('aria-label','自定义回答'); custom.hidden = true; $('prompt').after(custom);
+  custom.oninput = () => {
+    const q = structuredQuestion();
+    if (!q?.allowCustom || q.submitted) return;
+    q.custom = custom.value;
+    if (q.custom && !q.multi) q.selected = [];
+    updateAnswer(q);
+  };
+  for (const input of [$('prompt'),custom]) {
+    input.addEventListener('compositionstart',()=> { composing = true; });
+    input.addEventListener('compositionend',()=> { composing = false; });
+    input.addEventListener('blur',()=> { composing = false; });
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !composing && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        if (!event.repeat) send(event, alternateDelivery() && selectedProvider().default_send_now === false);
+      }
+    });
+  }
   $('back').addEventListener('click', () => showList());
   window.addEventListener('popstate', () => { if (skipPop) { skipPop--; afterPop.splice(0).forEach(fn => fn()); return; } closeTop(); });
   for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('close', () => {
@@ -2861,6 +3112,7 @@ const mwQuota = (() => {
     state.bootstrap = state.cached.bootstrap; state.chats = state.cached.chats || []; state.lastSync = state.cached.time || 0;
     state.project = state.cached.project || ''; state.query = state.cached.query || ''; state.archived = !!state.cached.archived; $('search').value = state.query; $('archiveFilter').value = String(state.archived);
     state.chat = isCodex() ? {id:state.selected, title:'桌面 Codex', messages:[]} : state.cached.chatData?.[state.selected] || null; $('prompt').value = state.drafts[state.selected] || '';
+    state.chat = withDraftModel(state.chat);
     if (state.chat) $('workspace').classList.add('show-chat');
   }
   try { history.replaceState({ mwLayer: 'base' }, ''); } catch {}

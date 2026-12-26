@@ -318,6 +318,40 @@ def _selection(provider, model):
     return provider, model
 
 
+def _draft_settings(value):
+    """Store a choice, never the provider configuration or its credentials.
+
+    Validate identifiers, not availability. A disconnected source must stay
+    identifiable when the draft is reopened. Send still validates capabilities
+    and the actual team configuration against the current project.
+    """
+    if value is None:
+        return None
+    allowed = {'provider', 'model', 'effort', 'team_selection', 'team_effort',
+               'team_assist', 'team_assist_settings', 'question_id'}
+    if not isinstance(value, dict) or not value or not value.keys() <= allowed:
+        raise ValueError('草稿模型设置无效。')
+    if 'provider' in value or 'model' in value:
+        _selection(value.get('provider'), value.get('model'))
+    for field in ('effort', 'team_effort'):
+        if field in value:
+            _text(value[field], '草稿推理强度', 64, empty=True)
+    if 'question_id' in value:
+        _text(value['question_id'], '草稿提问编号', 2048)
+    if 'team_assist' in value and not isinstance(value['team_assist'], bool):
+        raise ValueError('草稿协作方式无效。')
+    if 'team_assist_settings' in value and not isinstance(value['team_assist_settings'], dict):
+        raise ValueError('草稿总监模板无效。')
+    if 'team_selection' in value:
+        selection = value['team_selection']
+        if (not isinstance(selection, dict)
+                or selection.get('mode') not in ('auto', 'preset', 'history', 'chat')
+                or not selection.keys() <= {'mode', 'id', 'name', 'settings'}
+                or ('settings' in selection and not isinstance(selection['settings'], dict))):
+            raise ValueError('草稿托管配置无效。')
+    return value
+
+
 def _chat_row(row):
     result = dict(row)
     result["archived"] = bool(result["archived"])
@@ -507,6 +541,12 @@ class Store:
             # with the writes below, then inspect columns after acquiring the lock.
             if not db.in_transaction:
                 db.execute('BEGIN IMMEDIATE')
+            # Empty defaults deliberately leave pre-upgrade history read. These
+            # are display metadata only, never a claim about authorship or access.
+            chat_columns = {row['name'] for row in db.execute('PRAGMA table_info(chats)')}
+            for field in ('subagent', 'pinned_at', 'unread_message_id'):
+                if field not in chat_columns:
+                    db.execute(f"ALTER TABLE chats ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
             process_columns = {row['name'] for row in db.execute('PRAGMA table_info(message_process)')}
             if 'elapsed_ms' not in process_columns:
                 db.execute('ALTER TABLE message_process ADD COLUMN elapsed_ms INTEGER NULL')
@@ -577,15 +617,24 @@ class Store:
         with self._connection() as db:
             return [{**dict(row),'archived':bool(row['archived'])} for row in db.execute("SELECT * FROM projects ORDER BY created_at, id")]
 
-    def update_project(self, project_id, **allowed):
-        if any(key not in {'name','archived','kind','parent_project_id'} for key in allowed):
-            raise ValueError('项目只允许修改名称、归档状态和显示归属。')
+    def update_project(self, project_id, *, expected_path=None, **allowed):
+        if any(key not in {'name','path','archived','kind','parent_project_id'} for key in allowed):
+            raise ValueError('项目只允许修改名称、工作区文件夹、归档状态和显示归属。')
+        if 'path' in allowed:
+            allowed['path'] = self._project_path(allowed['path'])
         if 'name' in allowed:
             allowed['name'] = _text(allowed['name'],'项目名称',200,strip=True)
         if 'archived' in allowed and not isinstance(allowed['archived'],bool):
             raise ValueError('archived 必须是布尔值。')
         with self._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
             previous = self._project(db,project_id)
+            if 'path' in allowed:
+                if expected_path is not None and previous['path'] != expected_path:
+                    raise ValueError('工作区文件夹已在其他窗口修改，请刷新后重试。')
+                owner = self._project_at_path(db, allowed['path'])
+                if owner is not None and owner['id'] != project_id:
+                    raise ValueError(f"这个文件夹已关联项目「{owner['name']}」，请选择其他文件夹。")
             if 'kind' in allowed or 'parent_project_id' in allowed:
                 kind = allowed.get('kind', previous['kind'])
                 parent = allowed.get('parent_project_id', previous['parent_project_id'])
@@ -614,8 +663,8 @@ class Store:
                 'SELECT 1 FROM projects WHERE parent_project_id=? LIMIT 1', (identity,)).fetchone():
             raise ValueError('此项目还有辅助工作，请先调整它们的归属。')
 
-    def add_project(self, name, path, *, kind='regular', parent_project_id=None):
-        name = _text(name, "项目名称", 200, strip=True)
+    @staticmethod
+    def _project_path(path):
         if not isinstance(path, (str, os.PathLike)):
             raise ValueError("项目路径无效。")
         try:
@@ -627,10 +676,20 @@ class Store:
                 raise ValueError("请选择已存在的具体项目目录，不能选择盘根或用户主目录。")
         except (OSError, RuntimeError):
             raise ValueError("项目目录不存在或无法访问。") from None
-        normalized = str(selected)
+        return str(selected)
+
+    @staticmethod
+    def _project_at_path(db, path):
+        collation = ' COLLATE NOCASE' if os.name == 'nt' else ''
+        return db.execute('SELECT * FROM projects WHERE path=?' + collation, (path,)).fetchone()
+
+    def add_project(self, name, path, *, kind='regular', parent_project_id=None):
+        name = _text(name, "项目名称", 200, strip=True)
+        normalized = self._project_path(path)
         with self._connection() as db:
             # A path names one project. Preserve an existing project and its history.
-            previous = db.execute("SELECT * FROM projects WHERE path=? COLLATE NOCASE", (normalized,)).fetchone() if os.name == "nt" else db.execute("SELECT * FROM projects WHERE path=?", (normalized,)).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            previous = self._project_at_path(db, normalized)
             if previous is not None:
                 return dict(previous)
             self._project_group(db, kind, parent_project_id)
@@ -716,7 +775,7 @@ class Store:
             hits = self._content_hits(db, query, project_id=project_id) if query else {}
             rows = db.execute('''SELECT c.*, p.name AS project_name FROM chats c
                 JOIN projects p ON p.id=c.project_id
-                WHERE p.archived=0 AND c.origin='human' AND c.archived=? AND p.kind='regular'
+                WHERE p.archived=0 AND c.origin='human' AND c.subagent='' AND c.archived=? AND p.kind='regular'
                 AND (?='' OR c.project_id=?)
                 AND (?='' OR instr(lower(c.title), ?)>0 OR instr(lower(p.name), ?)>0
                      OR c.id IN (SELECT value FROM json_each(?)))
@@ -775,10 +834,45 @@ class Store:
             return []
         with self._connection() as db:
             rows = db.execute('SELECT c.*, p.name AS project_name FROM chats c JOIN projects p ON p.id=c.project_id '
-                              "WHERE c.origin='human' AND c.id IN (" + ','.join('?' * len(ids)) + ')', ids).fetchall()
+                              "WHERE c.origin='human' AND c.subagent='' AND c.id IN (" + ','.join('?' * len(ids)) + ')', ids).fetchall()
             return [_chat_row(row) for row in rows]
 
-    def create_chat(self, project_id, provider, model, title="新对话", *, origin='human', auxiliary_parent=None):
+    def sidebar(self):
+        """Small cross-window snapshot. Never read message content or bump chat activity."""
+        with self._connection() as db:
+            rows = db.execute("""SELECT c.*, p.name AS project_name, m.status AS result_status,
+                                  m.updated_at AS finished_at FROM chats c
+                JOIN projects p ON p.id=c.project_id
+                LEFT JOIN messages m ON m.id=c.unread_message_id AND m.chat_id=c.id
+                WHERE c.origin='human' AND c.archived=0 AND p.archived=0 AND p.kind='regular'
+                  AND c.subagent='' AND (c.pinned_at<>'' OR c.unread_message_id<>'')
+                ORDER BY m.updated_at DESC, c.pinned_at DESC, c.id""")
+            items = [_chat_row(r) for r in rows]
+            counts = {r[0]:r[1] for r in db.execute("""SELECT project_id, count(*) FROM chats
+                WHERE subagent<>'' AND origin='human' GROUP BY project_id""")}
+            return {'items': items, 'subagents': counts}
+
+    def sidebar_action(self, chat_id, action, message_id=None):
+        with self._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            chat = self._chat(db, chat_id)
+            if chat['origin'] != 'human' or self._project(db, chat['project_id'])['kind'] != 'regular':
+                raise ValueError('请在普通项目的对话中操作。')
+            if action == 'seen':
+                # A delayed acknowledgement from another window must never clear a newer result.
+                db.execute("UPDATE chats SET unread_message_id='' WHERE id=? AND unread_message_id=?",
+                           (chat_id, _id(message_id)))
+            elif action in ('pin', 'unpin') and not chat['subagent'] and not chat['archived']:
+                db.execute('UPDATE chats SET pinned_at=? WHERE id=?', (_now() if action == 'pin' else '', chat_id))
+            elif (action == 'file' and not chat['subagent']) or (action == 'restore' and chat['subagent']=='external'):
+                db.execute("UPDATE chats SET subagent=?, pinned_at='', unread_message_id='' WHERE id=?",
+                           ('external' if action == 'file' else '', chat_id))
+            else:
+                raise ValueError('这条会话不支持此侧栏操作。')
+            return _chat_row(self._chat(db, chat_id))
+
+    def create_chat(self, project_id, provider, model, title="新对话", *, origin='human', auxiliary_parent=None,
+                    subagent=False):
         if origin not in ('human', 'delegation'):
             raise ValueError('对话来源无效。')
         provider, model = _selection(provider, model)
@@ -788,6 +882,8 @@ class Store:
             identity, now = uuid.uuid4().hex, _now()
             source = 'placeholder' if title == '新对话' else 'manual'
             db.execute("INSERT INTO chats (id,project_id,title,provider,model,created_at,updated_at,origin,title_source,title_revision) VALUES (?,?,?,?,?,?,?,?,?,?)", (identity, project_id, title, provider, model, now, now, origin, source, 1))
+            if subagent and origin == 'human' and self._project(db,project_id)['kind'] == 'regular':
+                db.execute("UPDATE chats SET subagent='external' WHERE id=?", (identity,))
             if auxiliary_parent:
                 import auxiliary_chats
                 auxiliary_chats.link(db, auxiliary_parent, identity, None, now)
@@ -1310,15 +1406,17 @@ class Store:
                         attachments.append(self._attachment_metadata(found))
                 result.append({'project_id': row['project_id'], 'chat_key': row['chat_key'],
                                'text': payload.get('text', ''), 'files': payload.get('files', []),
+                               'settings': payload.get('settings'),
                                'attachments': attachments, 'updated_at': row['updated_at']})
             return result
 
-    def save_draft(self, project_id, chat_key, text='', files=(), attachment_ids=()):
+    def save_draft(self, project_id, chat_key, text='', files=(), attachment_ids=(), settings=None):
         """Store or clear one draft. An empty draft deletes the row; returns the stored timestamp or None."""
         project_id = _id(project_id)
         if chat_key != 'new':
             chat_key = _id(chat_key)
         text = _text(text, '草稿', None, empty=True)
+        settings = _draft_settings(settings)
         if (not isinstance(files, (list, tuple))
                 or any(not isinstance(item, str) or not item or '\x00' in item for item in files)):
             raise ValueError('草稿里的文件路径无效。')
@@ -1339,11 +1437,12 @@ class Store:
                 row = db.execute('SELECT project_id FROM attachments WHERE id=?', (identity,)).fetchone()
                 if row is None or row['project_id'] != project_id:
                     raise ValueError('草稿附件不存在或不属于该项目。')
-            if not text.strip() and not files and not attachment_ids:
+            if not text.strip() and not files and not attachment_ids and not settings:
                 db.execute('DELETE FROM composer_drafts WHERE project_id=? AND chat_key=?', (project_id, chat_key))
                 return None
             now = _now()
-            payload = json.dumps({'text': text, 'files': list(files), 'attachment_ids': attachment_ids}, ensure_ascii=False)
+            payload = json.dumps({'text': text, 'files': list(files), 'attachment_ids': attachment_ids,
+                                  'settings': settings}, ensure_ascii=False)
             db.execute('''INSERT INTO composer_drafts(project_id,chat_key,payload,updated_at) VALUES(?,?,?,?)
                 ON CONFLICT(project_id,chat_key) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at''',
                        (project_id, chat_key, payload, now))
@@ -1712,6 +1811,11 @@ class Store:
             now = _now()
             db.execute("UPDATE messages SET content=?,status=?,updated_at=? WHERE id=?", (next_content, next_status, now, identity))
             db.execute("UPDATE chats SET updated_at=? WHERE id=?", (now, old["chat_id"]))
+            if (old['role']=='assistant' and old['status'] in ('pending','streaming')
+                    and next_status in ('complete','error')):
+                db.execute("""UPDATE chats SET unread_message_id=? WHERE id=? AND origin='human'
+                    AND subagent='' AND archived=0 AND project_id IN
+                    (SELECT id FROM projects WHERE kind='regular' AND archived=0)""", (identity,old['chat_id']))
             return _message_row(db.execute("SELECT * FROM messages WHERE id=?", (identity,)).fetchone())
 
     def recover_interrupted(self, exclude=()):

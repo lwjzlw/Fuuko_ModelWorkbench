@@ -37,6 +37,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import providers
+import laozhang_usage
 
 MAX_BYTES = 262144
 DEFAULT_TIMEOUT = 15
@@ -154,6 +155,16 @@ def _origin(item):
     return parts.scheme + '://' + parts.netloc
 
 
+def _response_body(response):
+    raw = response.read(MAX_BYTES + 1)
+    if len(raw) <= MAX_BYTES and (response.headers or {}).get('Content-Encoding', '').lower() == 'gzip':
+        import gzip
+        import io
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(MAX_BYTES + 1)
+    return raw
+
+
 def _request_json(url, headers, timeout):
     """GET one JSON document. Returns (status, document, text)."""
     parts = urllib.parse.urlsplit(url)
@@ -164,11 +175,11 @@ def _request_json(url, headers, timeout):
     try:
         with opener.open(request, timeout=timeout) as response:
             status = response.status
-            raw = response.read(MAX_BYTES + 1)
+            raw = _response_body(response)
     except urllib.error.HTTPError as error:
         status = error.code
         try:
-            raw = error.read(MAX_BYTES)
+            raw = _response_body(error)
         except Exception:
             raw = b''
         finally:
@@ -223,6 +234,8 @@ def _redact(text, key):
 
 def adapter_for(item):
     """Select a balance adapter from the source record alone."""
+    if item.get('quota_only') and item.get('id') == laozhang_usage.SOURCE_ID:
+        return 'laozhang_image'
     if providers.is_cli(item):
         protocol = item.get('protocol')
         # A CLI backed by a saved API key uses that API's account wallet.
@@ -251,7 +264,9 @@ def _source_binding(item):
     # Detect normal credential replacement without decrypting or reading the key
     # merely to display cached results. Provider writes replace this file atomically.
     identity = item.get('api_source_id') or item.get('id') or ''
-    if _DATA is not None and isinstance(identity, str) and identity.replace('_', '').replace('-', '').isalnum():
+    if item.get('quota_only') and identity == laozhang_usage.SOURCE_ID:
+        fields['credential_revision'] = laozhang_usage.revision(_DATA)
+    elif _DATA is not None and isinstance(identity, str) and identity.replace('_', '').replace('-', '').isalnum():
         try:
             stat = (_DATA / 'credentials' / (identity + '.dpapi')).stat()
             fields['credential_revision'] = [stat.st_mtime_ns, stat.st_size, stat.st_ino]
@@ -302,6 +317,126 @@ def _base_result(item, adapter):
             'status': 'error', 'kind': None, 'balance': None, 'used': None, 'total': None,
             'windows': [], 'extra': [], 'note': '', 'error': '', 'account_key': None,
             'checked_at': _now(), '_binding': _source_binding(item), 'identity_version': IDENTITY_VERSION}
+
+
+# LaoZhang account APIs use a personal credential, never the paid model key.
+# https://docs.laozhang.ai/en/api-capabilities/{balance-query,log-query}
+def _laozhang_data(token, timeout, *, usage=False):
+    path = '/api/log/self?type=2&p=0' if usage else '/api/user/self'
+    scope = 'usage:read' if usage else 'profile:read'
+    headers = {'Authorization': token, 'Accept': 'application/json', 'Accept-Encoding': 'gzip',
+               'User-Agent': DEFAULT_AGENT}
+    try:
+        status, doc, _ = _request_json(laozhang_usage.ORIGIN + path, headers, timeout)
+    except ProbeError as exc:
+        if exc.status and 300 <= exc.status < 400:
+            raise ProbeError('接口要求跳转，已停止。') from None
+        raise ProbeError('接口超时或网络异常，请稍后刷新。') from None
+    except Exception:
+        raise ProbeError('接口响应无法读取。') from None
+    # A profile can include access_token. Neither the body, messages nor exception
+    # strings are safe to expose, even on an HTTP 200 application-level failure.
+    if not isinstance(doc, dict):
+        doc = {}
+    if status == 200 and doc.get('success') is True and 'data' in doc:
+        return doc['data']
+    code = doc.get('code')
+    if code == 'ACCESS_TOKEN_SCOPE_DENIED' or (status == 403 and not code):
+        raise ProbeError('请检查 ' + scope + ' 权限。', 403)
+    if code == 'ACCESS_TOKEN_IP_INVALID':
+        raise ProbeError('当前 IP 不在允许范围内。', 403)
+    if code == 'ACCESS_TOKEN_EXPIRED':
+        raise ProbeError('个人访问令牌已过期。', 401)
+    if status == 401 or code in ('ACCESS_TOKEN_INVALID', 'AUTH_REQUIRED', 'ACCESS_TOKEN_LEGACY_RETIRED'):
+        raise ProbeError('个人访问令牌无效或已撤销。', 401)
+    if status == 429:
+        raise ProbeError('查询过于频繁，请稍后刷新。', status)
+    if 300 <= status < 400:
+        raise ProbeError('接口要求跳转，已停止。', status)
+    raise ProbeError('查询失败或响应格式异常（HTTP %d）。' % status, status)
+
+
+def _laozhang_sample(rows):
+    """Latest usage page only. MW sends n=1, prefer explicit output counts."""
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list):
+        raise ProbeError('用量记录格式异常。')
+    from plugin_laozhang_image import MODELS
+    spent = images = 0
+    for row in rows[:10]:
+        if (not isinstance(row, dict) or row.get('type') != 2 or row.get('model_name') not in MODELS
+                or type(row.get('quota')) is not int or row['quota'] <= 0):
+            continue
+        other = row.get('other')
+        if isinstance(other, str):
+            try:
+                other = json.loads(other)
+            except ValueError:
+                other = None
+        fields = (row, other) if isinstance(other, dict) else (row,)
+        count = next((obj[key] for key in ('output_image_count', 'image_count', 'n')
+                      for obj in fields if key in obj), 1)
+        if type(count) is not int or not 1 <= count <= 1000:
+            continue
+        spent += row['quota']
+        images += count
+    if not images:
+        raise ProbeError('最近 10 笔消费中没有可用的生图记录。')
+    return spent, images
+
+
+def _laozhang_alert(value, threshold):
+    value['threshold_images'] = threshold
+    remaining = value.get('remaining_images')
+    balance = value.get('balance_usd')
+    value['low_balance'] = remaining < threshold if remaining is not None else None
+    if balance is not None and balance <= 0:
+        value['low_balance'] = True
+
+
+def laozhang_balance(data_dir, timeout=DEFAULT_TIMEOUT):
+    """One read-only lookup shared by MW cards and standalone CLI. No cache writes."""
+    value = dict(status='error', balance_usd=None, used_usd=None, remaining_images=None,
+                 sample_images=0, avg_usd_per_image=None, note='', error='')
+    try:
+        try:
+            token = laozhang_usage.read_token(data_dir)
+        except Exception:
+            raise ProbeError('老张用量凭据未导入或当前用户无法读取。') from None
+        account = _laozhang_data(token, timeout)
+        if (not isinstance(account, dict) or type(account.get('quota')) is not int
+                or type(account.get('used_quota')) is not int or account['used_quota'] < 0):
+            raise ProbeError('账户余额或已用额度字段无效。')
+        balance = account['quota']
+        value.update(status='ok', balance_usd=balance / DEFAULT_QUOTA_PER_UNIT,
+                     used_usd=account['used_quota'] / DEFAULT_QUOTA_PER_UNIT)
+        try:
+            spent, images = _laozhang_sample(_laozhang_data(token, timeout, usage=True))
+            value.update(sample_images=images, avg_usd_per_image=spent / (images * DEFAULT_QUOTA_PER_UNIT),
+                         remaining_images=max(0, balance) * images // spent)
+        except ProbeError as exc:
+            value['note'] = '无法估算张数。' + str(exc)
+        except Exception:
+            value['note'] = '用量记录无法解析，暂不估算张数。'
+    except ProbeError as exc:
+        value.update(status='unauthorized' if exc.status in (401, 403) else 'error', error=str(exc))
+    except Exception:
+        value.update(status='error', error='账户额度无法解析。')
+    _laozhang_alert(value, laozhang_usage.threshold(data_dir))
+    value['checked_at'] = _now()
+    return value
+
+
+def _laozhang_card(result, timeout):
+    value = laozhang_balance(_DATA, timeout)
+    result.update(value)
+    if value['status'] == 'ok':
+        result.update(kind='balance', scope='account', balance={'amount': value['balance_usd'], 'unit': 'USD'},
+                      used={'amount': value['used_usd'], 'unit': 'USD'})
+        if value['sample_images']:
+            result['extra'] = [f"约还能生成 {value['remaining_images']} 张",
+                               f"近期 {value['sample_images']} 张，平均 ${value['avg_usd_per_image']:.4f}/张"]
 
 
 def _deepseek(item, key, timeout, result):
@@ -505,10 +640,35 @@ def _sub2api_usage(item, key, timeout, result):
     unit = next((str(holder.get('unit')) for holder in (document, document.get('quota'), document.get('data'))
                  if isinstance(holder, dict) and isinstance(holder.get('unit'), str) and holder.get('unit')), 'USD')
     if wallet and remaining is not None:
-        # One wallet, several group keys: one account balance, no per-key counters.
+        # Keep per-key statistics separate from the shared account balance.
         result.update(status='ok', kind='balance', scope='account',
                       balance=_money(remaining, unit), endpoint='/v1/usage')
         result['extra'].append('钱包余额，各密钥共用。')
+        report=document.get('usage')
+        total=report.get('total') if isinstance(report,dict) else None
+        if isinstance(total,dict):
+            # Provider totals describe this key only. They must not be added to
+            # the shared account balance or to project invoices.
+            for field in ('cost','actual_cost'):
+                value=_number(total.get(field))
+                if value is not None and value>=0:
+                    result['key_'+field]=dict(amount=round(value,9),unit=unit)
+        models=[]
+        if isinstance(document.get('model_stats'),list):
+            for row in document['model_stats'][:80]:
+                if not isinstance(row,dict):
+                    continue
+                model=row.get('model')
+                if (not isinstance(model,str) or (key and key in model) or model.lower().startswith(('sk-','key-'))
+                        or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,100}',model)):
+                    continue
+                stats={'model':model}
+                for name in ('requests','input_tokens','output_tokens','cache_read_tokens','cache_creation_tokens','cost','actual_cost'):
+                    value=_number(row.get(name))
+                    if value is not None and value>=0:
+                        stats[name]=value
+                models.append(stats)
+        result['key_models']=models
     else:
         result.update(status='ok', kind='balance' if remaining is not None else 'token_only', scope='token',
                       balance=_money(remaining, unit) if remaining is not None else None,
@@ -1030,6 +1190,10 @@ def _local_codex_discovery():
 
 def _quota_records():
     records = providers.providers()
+    if laozhang_usage.revision(_DATA) is not None and not any(p.get('id') == laozhang_usage.SOURCE_ID for p in records):
+        records = records + [{'id': laozhang_usage.SOURCE_ID, 'label': '老张 API（生图）',
+                              'protocol': 'laozhang_usage', 'base_url': laozhang_usage.ORIGIN,
+                              'builtin': True, 'configured': True, 'quota_only': True}]
     # The provider registry itself remains unchanged. This optional account is
     # quota-only when the backend cannot discover native Codex via its own PATH.
     if not any(p.get('protocol') == 'cli_codex' and p.get('builtin') for p in records):
@@ -1085,6 +1249,9 @@ def check(item, key=None, timeout=DEFAULT_TIMEOUT, adapter=None):
     try:
         if not isinstance(item, dict) or not item.get('id'):
             raise ProbeError('来源记录无效。')
+        if adapter == 'laozhang_image':
+            _laozhang_card(result, timeout)
+            return result
         if adapter == 'agy':
             _agy(item, AGY_TIMEOUT, result)
             return result
@@ -1324,6 +1491,21 @@ def _checked_timestamp(value):
 
 def _public_result(result):
     result = {k: v for k, v in result.items() if k not in ('account_key', '_binding', 'identity_version')}
+    if result.get('adapter') == 'laozhang_image':
+        _laozhang_alert(result, laozhang_usage.threshold(_DATA))
+    if _DATA and result.get('adapter')=='relay' and result.get('endpoint')=='/v1/usage':
+        # Keep the wire-format cache intact. Only apply a user's exact host
+        # override to wallet units, never globally convert USD or assume FX.
+        try:
+            policy=json.loads((Path(_DATA)/'quota-units.json').read_bytes())
+        except (OSError,ValueError):
+            policy={}
+        if isinstance(policy,dict) and policy.get(result.get('host'))=='CNY':
+            for field in ('balance','total','used','key_cost','key_actual_cost'):
+                value=result.get(field)
+                if isinstance(value,dict) and value.get('unit') in ('USD','$'):
+                    result[field]=dict(value,reported_unit=value['unit'],unit='CNY')
+            result['extra']=[*(result.get('extra') or []),'本机校准：此站 $ 面额按人民币原数记账。']
     # Existing snapshots may predate the CLI diagnostic redaction above.
     if result.get('adapter') == 'agy' and result.get('error'):
         diagnostic = result['error'].lower()
@@ -1395,6 +1577,14 @@ def cached():
 
 # --------------------------------------------------------------------------
 # Page preferences (collapsed cards)
+
+
+def set_laozhang_threshold(value):
+    global _REVISION
+    with _LOCK:
+        laozhang_usage.save_threshold(_DATA, value)
+        _REVISION += 1
+    return {'threshold_images': value}
 
 
 def _prefs_path():

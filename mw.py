@@ -20,6 +20,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -99,6 +100,10 @@ class Client:
         if method == 'POST' and path in ('/api/chats', '/api/send'):
             import auxiliary_chats
             headers.update(auxiliary_chats.client_headers(path))
+            # Only new CLI-created chats. Never reclassify a human conversation when an
+            # assistant replies to it, and never take this display hint as a parent stamp.
+            if path == '/api/chats' and getattr(self, 'agent_caller', False):
+                body = {**body, 'subagent': True}
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -377,7 +382,8 @@ class RunWatcher:
             if event.get('status') == 'waiting':
                 args = event.get('arguments') or {}
                 self.waiting = {'call_id': event.get('call_id'), 'question': args.get('question') or '',
-                                'options': args.get('options') or []}
+                                'options': args.get('options') or [],
+                                **{k:args[k] for k in ('multi_select','required','allow_custom','question_files','option_details') if k in args}}
             elif self.waiting and event.get('call_id') == self.waiting['call_id']:
                 self.waiting = None
         elif kind in ('text', 'result'):
@@ -445,16 +451,30 @@ class RunWatcher:
         self.out.info('\n? 模型在问：' + ask['question'])
         for index, option in enumerate(ask['options'], 1):
             self.out.info(f'  {index}. {option}')
+        if ask.get('multi_select'):
+            self.out.info('可多选，输入多个编号并用逗号分隔。')
+        if ask.get('required') is False:
+            self.out.info('输入 /skip 跳过此题。')
         try:
             reply = input('回答> ').strip()
         except EOFError:
             reply = ''
-        if reply.isdigit() and 1 <= int(reply) <= len(ask['options']):
+        detail = {}
+        if reply == '/skip' and ask.get('required') is False:
+            reply, detail = '', {'skipped': True}
+        elif ask.get('multi_select') and re.fullmatch(r'[0-9]+(?:\s*[,，]\s*[0-9]+)+', reply):
+            indices = [int(i) for i in re.split('[,，]', reply)]
+            if not all(1 <= i <= len(ask['options']) for i in indices):
+                self.out.info('请检查选项编号。')
+                return
+            labels = [ask['options'][i-1] for i in dict.fromkeys(indices)]
+            reply, detail = ', '.join(labels), {'selections': labels}
+        elif reply.isdigit() and 1 <= int(reply) <= len(ask['options']):
             reply = str(ask['options'][int(reply) - 1])
-        if not reply:
+        if not reply and not detail:
             self.out.info('（没有输入回答；模型会继续等待，按 Ctrl+C 可停止本轮）')
             return
-        self.client.post('/api/run/input', {'run_id': self.run_id, 'text': reply, 'expected_waiting': ask['call_id']})
+        self.client.post('/api/run/input', {'run_id': self.run_id, 'text': reply, 'expected_waiting': ask['call_id'], **detail})
 
     def _report_waiting(self):
         ask = self.waiting
@@ -678,6 +698,79 @@ def cmd_models(client, out, args):
     return EXIT_ERROR if failures else EXIT_OK
 
 
+def cmd_costs(client, out, args):
+    """The default is an account index. Detail is opt-in to keep prompts small."""
+    project=resolve_project(client,args.project)
+    data=client.get('/api/team/economy',{'project_id':project['id']})
+    routes=data.get('routes',[])
+    wallets={a:w for w in data.get('wallets',[]) for a in w['aliases']}
+    profiles={(p['provider'],p['model'],p.get('effort') or ''):p for p in data.get('profiles',[])}
+    selected=set()
+    accounts={}
+    for r in routes:
+        pid,mid=r['provider'],r['model']
+        if args.provider and pid!=args.provider or args.model and mid!=args.model:
+            continue
+        selected.add((pid,mid))
+        w=wallets.get(pid,{})
+        owner=w.get('provider',pid)
+        a=accounts.setdefault(owner,dict(provider=owner,channels={},kind=w.get('kind'),unit=w.get('unit'),
+              face=w.get('face'),gift=w.get('gift'),remaining=w.get('remaining') if not w.get('stale') else None,
+              used=w.get('used'),used_at=w.get('used_at'),balance_at=w.get('balance_at'),stale=w.get('stale'),
+              list_price=w.get('list_price'),paid=w.get('paid'),cash_unit=w.get('cash_unit'),
+              credit_first=w.get('credit_first'),balance_calibrated=w.get('balance_calibrated'),credit_available=w.get('credit_available'),
+              cash_overage=w.get('cash_overage'),credit_unknown=w.get('credit_unknown'),
+              conditional_credit=w.get('conditional_credit'),cash_rate=w.get('cash_rate') if not w.get('conditional_credit') else None))
+        a['channels'][pid]=r.get('provider_label') or pid
+    # An authenticated wallet may currently have no runnable model. Keep the
+    # account visible without treating it as an available dispatch route.
+    if not args.model:
+        for w in data.get('wallets',[]):
+            if w['provider'] in accounts or (args.provider and args.provider not in w['aliases']):
+                continue
+            accounts[w['provider']]=dict(provider=w['provider'],channels={},kind=w.get('kind'),
+                unit=w['unit'],paid=w.get('paid'),cash_unit=w.get('cash_unit'),
+                remaining=w.get('remaining') if not w.get('stale') else None,stale=w.get('stale'),available=False)
+    if not selected and not accounts and (args.provider or args.model):
+        raise CliError('未找到匹配的来源与模型，请用 mw costs 查看来源 ID。')
+    def emit(row):
+        row={k:v for k,v in row.items() if v is not None}
+        if out.json:
+            out.line(row)
+        else:
+            out.text(json.dumps(row,ensure_ascii=False))
+    emit(dict(type='budget',totals=data.get('totals',[]),note='按原单位。缺值未知。paid 为本批购入，项目消耗另列。sample_price 按当前时段单次 10 万输入、1 万输出、无缓存，同单位升序。'))
+    for a in accounts.values():
+        emit(dict(type='account',**a))
+    if not (args.provider or args.model or args.all):
+        return EXIT_OK
+    observations=set()
+    for row in data.get('account_usage',[]):
+        if '密钥' not in row['source'] or not any(pid==row['provider'] for pid,_ in selected):
+            continue
+        key=(row['provider'],row['source'],row['unit'])
+        if key not in observations:
+            observations.add(key)
+            emit(dict(type='key_usage',**row))
+    priced=set()
+    def price_order(entry):
+        (pid,mid,level),info=entry
+        value=info.get('sample_price')
+        return (value is None,info.get('unit') or '',value or 0,mid,pid,level)
+    for (pid,mid,effort),p in sorted(profiles.items(),key=price_order):
+        if not (pid,mid) in selected:
+            continue
+        priced.add((pid,mid))
+        emit(dict(type='price',**{k:v for k,v in p.items() if k not in ('source','details')},
+                  basis=p.get('source') if args.basis else None,details=p.get('details') if args.basis else None))
+    for pid,mid in sorted(selected-priced):
+        emit(dict(type='price',provider=pid,model=mid,kind=wallets.get(pid,{}).get('kind'),rate_unknown=True))
+    for r in data.get('stats',[]):
+        if (r['provider'],r['model']) in selected:
+            emit(dict(type='performance',**r))
+    return EXIT_OK
+
+
 def cmd_projects(client, out, args):
     projects = client.bootstrap().get('projects') or []
     for project in projects:
@@ -735,6 +828,8 @@ def cmd_new(client, out, args):
     if getattr(args, 'aux', None):
         # Model-started tests/probes: filed under the project's 辅助工作, out of the main chat list.
         body['auxiliary'] = args.aux
+    if getattr(args, 'subagent', False):
+        body['subagent'] = True
     chat = client.post('/api/chats', body)['chat']
     out.line(chat) if out.json else out.text(chat['id'])
     return EXIT_OK
@@ -845,6 +940,31 @@ def cmd_watch(client, out, args):
         return EXIT_CANCELLED
 
 
+def cmd_wait_any(client, out, args):
+    # Watch the whole batch with one request. Do not read process logs, answer or cancel.
+    ids = list(dict.fromkeys(args.run))
+    if not 1 <= len(ids) <= 64 or any(not re.fullmatch('[0-9a-f]{32}',r) for r in ids):
+        raise CliError('需要 1 至 64 个有效运行号。', EXIT_USAGE)
+    if not 0 <= args.timeout <= 86400:
+        raise CliError('等待时间为 0 至 86400 秒。', EXIT_USAGE)
+    end = time.monotonic()+args.timeout
+    while True:
+        rows = client.get('/api/runs/signals', {'ids':','.join(ids)})['runs']
+        ready = [r for r in rows if r['status'] != 'running']
+        left = end - time.monotonic()
+        if ready or left <= 0:
+            pending = [r['run_id'] for r in rows if r['status']=='running']
+            if out.json:
+                out.line({'ready':ready,'pending':pending})
+            else:
+                for row in ready:
+                    out.text(f"{row['status']}  {row['run_id']}  chat={row['chat_id'] or '-'}")
+                if pending:
+                    out.text('仍在执行：'+' '.join(pending))
+            return EXIT_OK if ready else EXIT_TIMEOUT
+        time.sleep(min(1,left))
+
+
 def cmd_input(client, out, args):
     if args.input_id:
         if not args.send_now or args.text or args.file:
@@ -863,6 +983,25 @@ def cmd_cancel(client, out, args):
     data = client.post('/api/cancel', {'run_id': args.run}, timeout=15)
     out.line(data or {'ok': True}) if out.json else out.info('已请求停止。')
     return EXIT_OK
+
+
+def cmd_laozhang_import(client, out, args):
+    import laozhang_usage
+    if laozhang_usage.revision(client.data_dir) is not None:
+        raise CliError('已有老张用量凭据，未覆盖。')
+    try:
+        laozhang_usage.import_file(client.data_dir, args.file)
+    except Exception:
+        raise CliError('导入失败，请检查文件格式、当前 Windows 用户及工具服务目录。') from None
+    out.line({'imported': True}) if out.json else out.text('已导入')
+    return EXIT_OK
+
+
+def cmd_laozhang_balance(client, out, args):
+    import quota
+    result = quota.laozhang_balance(client.data_dir)
+    out.line(result) if out.json else out.text(json.dumps(result, ensure_ascii=False, indent=2))
+    return EXIT_OK if result['status'] == 'ok' else EXIT_ERROR
 
 
 def cmd_image_key(client, out, args):
@@ -994,6 +1133,10 @@ def build_parser():
 
     add('start', lambda c, o, a: cmd_status(c, o, argparse.Namespace(start=True)), '确保后台在运行')
 
+    p = add('laozhang-import', cmd_laozhang_import, '从本地文件首次导入老张用量凭据，保留原件，不联网')
+    p.add_argument('--file', required=True, help='只传文件路径，切勿填写令牌内容')
+    add('laozhang-balance', cmd_laozhang_balance, '只读查询老张账户余额、累计已用、预计生图张数与低余额提醒，无需后台')
+
     p = add('image-key', cmd_image_key, '在独立终端隐藏输入老张 API 生图密钥，在本机加密保存')
     p.description += '。请勿将密钥作为命令参数。本命令不接受管道或 --json，不启动后台。'
     p.add_argument('--replace', action='store_true', help='允许更换已保存的生图密钥')
@@ -1022,6 +1165,7 @@ def build_parser():
     p.add_argument('--tools', action='store_true', help='同时显示工具调用')
 
     p = add('new', cmd_new, '新建对话，输出对话 ID')
+    p.add_argument('--subagent', action='store_true', help='在原工作区新建子代理会话，不占主列表')
     p.add_argument('-p', '--project')
     p.add_argument('--provider')
     p.add_argument('-m', '--model')
@@ -1065,6 +1209,16 @@ def build_parser():
     p.add_argument('-c', '--chat', help='对话 ID（用于取最终答复）')
     p.add_argument('--after', type=int, default=0, help='从第几个事件之后开始')
     watch_options(p)
+
+    p = add('costs',cmd_costs,'项目预算与来源索引，指定来源或型号查看各档单价和表现')
+    p.add_argument('--project',help='项目 ID、名称或目录，默认按当前目录解析')
+    p.add_argument('--provider',help='精确来源 ID')
+    p.add_argument('--model',help='精确型号')
+    p.add_argument('--basis',action='store_true',help='列出价格依据与适用条件，包含本地填写的文本')
+    p.add_argument('--all',action='store_true',help='展开全部模型、费率档位及任务统计')
+    p = add('wait-any', cmd_wait_any, '任一成员完成、提问或出错即返回，不读取过程正文')
+    p.add_argument('run', nargs='+')
+    p.add_argument('--timeout', type=int, default=300, help='最长等待秒数；0 只查一次')
 
     p = add('input', cmd_input, '给运行中的任务送回答或补充')
     p.add_argument('run')
@@ -1117,6 +1271,10 @@ def main(argv=None):
     out = Output(as_json=args.json, quiet=args.quiet)
     data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
     client = Client(data_dir, autostart=not args.no_start, log=out.info)
+    client.agent_caller = __name__ == '__main__' and args.func in (cmd_new, cmd_send) and bool(
+        os.environ.get('MW_AUXILIARY_PARENT')
+        or (os.environ.get('CODEX_THREAD_ID') and os.environ.get('CODEX_TOOL_CALL_ID'))
+        or os.environ.get('CLAUDECODE') == '1' or os.environ.get('GEMINI_CLI') == '1')
     try:
         return args.func(client, out, args)
     except UsageHelp as error:

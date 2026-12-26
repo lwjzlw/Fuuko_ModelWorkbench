@@ -135,7 +135,7 @@ class Inbox:
                 continue
             self.seen.add(entry.name)
             blocks = note_blocks(item.get('blocks')) if isinstance(item, dict) else []
-            if isinstance(item,dict) and isinstance(item.get('id'),str) and isinstance(item.get('text'),str) and (item['text'].strip() or blocks or (item.get('kind') == 'flush' and item.get('send_now') is True)):
+            if isinstance(item,dict) and isinstance(item.get('id'),str) and isinstance(item.get('text'),str) and (item['text'].strip() or blocks or (item.get('kind') == 'answer' and item.get('skipped') is True) or (item.get('kind') == 'flush' and item.get('send_now') is True)):
                 identity = item['id'][:64]
                 if identity in self.input_ids:
                     continue
@@ -147,6 +147,8 @@ class Inbox:
                     note['kind'] = item['kind']
                 if isinstance(item.get('question_id'), str):
                     note['question_id'] = item['question_id'] if self.native else item['question_id'][:200]
+                if note.get('kind') == 'answer':
+                    note.update({k: item[k] for k in ('selections', 'custom', 'skipped') if k in item})
                 if note.get('kind') == 'flush' and isinstance(item.get('input_id'), str):
                     note['input_id'] = item['input_id'][:64]
                 if type(item.get('send_now')) is bool:
@@ -202,7 +204,11 @@ class Inbox:
 ASK_SCHEMA = {'name':'ask_user','description':'暂停当前任务向用户提一个问题并等待回答。只在需要用户取舍、授权或只有用户知道的信息时使用；能用工具查明的不要问。回答作为本工具结果返回。',
     'parameters':{'type':'object','additionalProperties':False,'required':['question'],'properties':{
         'question':{'type':'string','description':'简明的问题，说明为什么需要用户决定'},
-        'options':{'type':'array','maxItems':6,'items':{'type':'string'},'description':'可选的候选答案，用户也可以自由回答'}}}}
+        'options':{'type':'array','maxItems':6,'items':{'type':'string'},'description':'候选答案。留空可直接自由输入。'},
+        'multi_select':{'type':'boolean','description':'允许同时勾选多个候选答案，默认单选。'},
+        'allow_custom':{'type':'boolean','description':'允许自由输入，默认允许。'},
+        'required':{'type':'boolean','description':'默认必答。设为 false 允许用户跳过。'},
+        'attachments':{'type':'array','maxItems':12,'items':{'type':'string'},'description':'供审核的当前工作区文件路径。可在各选项中直接写图片或文件路径。'}}}}
 PROGRESS_SCHEMA = {'name':'report_progress','description':'向用户显示一段简短的任务进度说明（已完成什么、下一步做什么）。长任务在阶段节点使用，不要每步都报。',
     'parameters':{'type':'object','additionalProperties':False,'required':['summary'],'properties':{
         'summary':{'type':'string','description':'一两句进度说明'},
@@ -217,14 +223,26 @@ def _short_text(value, name, limit, required=True):
     return value.strip()
 
 def ask_user(inbox, call_id, arguments):
-    if not isinstance(arguments,dict) or set(arguments)-{'question','options'}:
-        raise ToolError('arguments','ask_user 只接受 question 和 options。')
+    fields = ASK_SCHEMA['parameters']['properties']
+    if not isinstance(arguments,dict) or set(arguments)-fields.keys():
+        raise ToolError('arguments', 'ask_user 包含不支持的参数。')
     question = _short_text(arguments.get('question'),'question',4000)
     options = arguments.get('options',[])
     if not isinstance(options,list) or len(options)>6:
         raise ToolError('arguments','options 最多 6 项。')
     options = [_short_text(item,'option',200) for item in options]
-    emit('tool',name='ask_user',arguments={'question':question,'options':options},call_id=call_id,status='waiting')
+    for flag in ('multi_select', 'allow_custom', 'required'):
+        if flag in arguments and type(arguments[flag]) is not bool:
+            raise ToolError('arguments', flag + ' 必须是布尔值。')
+    if len(set(options)) != len(options) or not options and (arguments.get('multi_select') or arguments.get('allow_custom') is False):
+        raise ToolError('arguments', '请提供不重复的候选答案。')
+    files = arguments.get('attachments', [])
+    if not isinstance(files, list) or len(files) > 12:
+        raise ToolError('arguments', 'attachments 最多 12 项。')
+    card = {**arguments, 'question': question, 'options': options}
+    if files:
+        card['attachments'] = [_short_text(path, 'attachment', 1000) for path in files]
+    emit('tool',name='ask_user',arguments=card,call_id=call_id,status='waiting')
     # Waiting for a human may take hours: let the machine sleep normally meanwhile.
     awake = STAY_AWAKE is not None and STAY_AWAKE.active
     if awake: STAY_AWAKE.release()
@@ -233,7 +251,8 @@ def ask_user(inbox, call_id, arguments):
     finally:
         if awake: STAY_AWAKE.acquire()
     emit('input_ack',ids=[answer['id']])
-    return {'answer':answer['text'],'from':'user'}
+    return {'answer':answer['text'],'from':'user',
+            **{k: answer[k] for k in ('selections', 'custom', 'skipped') if k in answer}}
 
 def report_progress(arguments):
     if not isinstance(arguments,dict) or set(arguments)-{'summary','percent','next'}:
@@ -1108,6 +1127,8 @@ def run(request, *, session_factory=None, tools_factory=NativeTools, clock=time.
         effort_options = options if options is not None else adapter.load_options(request['data_dir'])
         result_events = []
         def adapter_emit(kind, **values):
+            if kind == 'usage':
+                values['aggregate'] = True
             if kind == 'result':
                 result_events.append(values)
             cli_emit(kind, **values)
@@ -1180,7 +1201,9 @@ def _run(request, *, session_factory=None, tools_factory=NativeTools, clock=time
         safe = sanitize_usage(raw)
         add_usage(usage,safe)
         usage_count[0] += 1
-        emit('usage',raw=safe,protocol=protocol,step=usage_count[0])
+        paid = raw.get('confirmed_cost') if isinstance(raw,dict) else None
+        emit('usage',raw=safe,protocol=protocol,step=usage_count[0],
+             **({'confirmed_cost':paid} if isinstance(paid,dict) else {}))
     # The desktop may spend minutes preparing a handoff before this worker
     # starts. Deliver notes already queued during that wait to its FIRST model
     # request, rather than executing a now-superseded tool batch first.

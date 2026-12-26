@@ -768,6 +768,44 @@ class GatewayEndToEndTests(HttpHelper, unittest.TestCase):
         self.assertEqual(saved[0]['content'], 'slow')
         self.assertEqual(saved[-1]['status'], 'cancelled')
 
+    def test_scoped_question_preview_draft_and_answer_through_both_servers(self):
+        import question_cards
+        from mobile_remote.files import FileError
+        chat, run_id = self.new_chat(), uuid.uuid4().hex
+        (self.app.inbox_root / run_id).mkdir(parents=True)
+        path = self.project_dir / '对照 表.md'
+        path.write_text('内文', encoding='utf8')
+        (self.project_dir / 'private.md').write_text('private', encoding='utf8')
+        args = question_cards.bind_files({'question': '请看 [对照](对照 表.md)', 'multi_select': True,
+                                         'options': ['A, B','C']}, self.project_dir, self.app.clean_reference)
+        tool = dict(type='tool', status='waiting', name='ask_user', call_id='q1', arguments=args)
+        run = dict(id=run_id, status='running', cancel=False, provider='fixture', chat_id=chat['id'],
+                   question_workspace=str(self.project_dir), tools=[tool], events=[tool], waiting='q1', inputs=[])
+        self.app.runs[run_id] = run
+        try:
+            scope = dict(chat_id=chat['id'], question_id='q1', run_id=run_id, path=path.name)
+            self.assertEqual(self.get('/api/file?' + urlencode(scope))['text'], '内文')
+            link = self.get('/api/file/ticket?' + urlencode(scope))['url']
+            ticket = link.split('/')[-2]
+            self.assertEqual(self.gateway.tickets.open(ticket, path.name),path)
+            with self.assertRaises(FileError):
+                self.gateway.tickets.open(ticket, 'private.md')
+            for extra in (dict(question_id='q2'), dict(chat_id='wrong'),dict(path='private.md'),dict(path='../private.md')):
+                self.assertNotEqual(self.request(path='/api/file?' + urlencode({**scope, **extra}))[0],200)
+            draft = dict(run_id=run_id,question_id='q1',selections=['A, B','C'],custom='补充')
+            self.post('/api/question/draft', draft)
+            self.assertEqual(self.get('/api/run?id=' + run_id)['question_draft']['selections'],draft['selections'])
+            self.assertFalse(run['inputs'])
+            identity = uuid.uuid4().hex
+            body = dict(run_id=run_id,call_id='q1',selections=draft['selections'],custom=draft['custom'])
+            first = self.post('/api/run/input',body,identity)
+            self.assertEqual(self.post('/api/run/input',body,identity),first)
+            self.assertNotEqual(self.request('POST','/api/run/input',body)[0],200)
+            self.assertEqual(len(run['inputs']),1)
+            self.assertEqual(run['inputs'][0]['text'],'A, B, C, 补充')
+        finally:
+            self.app.runs.pop(run_id)
+
     def test_backend_question_compare_and_set_rejects_duplicate_answer(self):
         # A controlled run fixture isolates the exact backend critical section;
         # no worker can race consumption before the second request is examined.

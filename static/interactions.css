@@ -1,0 +1,128 @@
+/* Running and waiting text must stay legible against their softly tinted backgrounds. */
+:root[data-dark="false"] { --run:#17714e; --wait:#8a5009 }
+:root[data-dark="true"] { --run:#61c99d; --wait:#edbb66 }
+
+/* Press and release stay inside the existing hit boxes, including draggable rows. */
+#steerRun:enabled:active,
+:where(.new-chat,.send-button,.stop-button,.primary-button,.secondary-button,
+       .icon-button,.toolbar-button,.footer-button,.chat-link-action,.model-picker-trigger,
+       #teamModeButton,.sidebar-views button,.chat-menu-popover button,.team-mode-menu button,
+       .project-tree-select,.chat-select,.jump-latest):enabled:active {
+  box-shadow:inset 0 0 0 80px color-mix(in srgb,currentColor 13%,transparent);
+}
+.mw-menu .mw-menu-item:enabled:active {
+  background:color-mix(in srgb,var(--fg) 13%,var(--bg))!important;
+}
+.mw-menu-trigger[aria-expanded="true"],
+body:has(>#teamModeMenu:popover-open) #teamModeButton {
+  background:var(--selected);
+  color:var(--ink);
+}
+@media (hover:hover) {
+  .sidebar-views button:not(.active):enabled:hover,
+  .jump-latest:enabled:hover,.stop-button:enabled:hover {
+    background-color:var(--hover);
+    color:var(--fg);
+  }
+  :is(.new-chat,.send-button,.primary-button):enabled:hover:not(:active) {
+    box-shadow:0 2px 8px color-mix(in srgb,var(--accent) 19%,transparent);
+  }
+}
+
+/* Keep keyboard rings inside clipped scrollports and clear of adjacent rows. */
+.sidebar :is(.chat-select,.project-tree-select,.project-expand,.project-more,.chat-menu,
+             .sidebar-views button,.mw-menu-trigger):focus-visible,
+.chat-menu-popover button:focus-visible {
+  outline:2px solid color-mix(in srgb,var(--accent) 74%,var(--fg));
+  outline-offset:-2px;
+  border-radius:6px;
+}
+.composer:has(#promptInput:focus) {
+  border-color:color-mix(in srgb,var(--accent) 54%,var(--surface));
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 8%,transparent);
+}
+/* Reserve the saved-draft line (plus its top padding) before autosave completes. */
+.composer-caption { min-height:calc(1lh + 4px) }
+button[aria-busy="true"] { cursor:progress }
+.mw-menu .mw-menu-item[aria-pressed="true"]:not(:hover,:active,:focus-visible) {
+  background:color-mix(in srgb,var(--accent) 9%,var(--bg))!important;
+}
+
+@media (prefers-reduced-motion:no-preference) {
+  :where(.new-chat,.send-button,.steer-button,.stop-button,.primary-button,.secondary-button,
+         .icon-button,.toolbar-button,.footer-button,.chat-link-action,.model-picker-trigger,
+         #teamModeButton,.sidebar-views button,.chat-menu-popover button,.team-mode-menu button,
+         .mw-menu-item,.jump-latest,.project-tree-heading,.sidebar .chat-row,.history-search,
+         .chat-select,.project-tree-select) {
+    transition:background-color .14s ease,color .14s ease,border-color .14s ease,
+               box-shadow .14s ease,opacity .12s ease;
+  }
+  /* Instant depression, soft release. Only the glyph changes size. */
+  :where(.icon-button,.toolbar-button,.new-chat,.send-button,.primary-button,
+         .secondary-button,.chat-menu-popover button,.mw-menu-item,.chat-select,
+         .project-tree-select,.sidebar-views button):enabled:active {
+    transition-duration:35ms;
+  }
+  :is(.icon-button,.send-button,.new-chat,.toolbar-button) svg {
+    transition:scale .16s ease-out;
+  }
+  :is(.icon-button,.send-button,.new-chat,.toolbar-button):enabled:active svg {
+    scale:.89;
+    transition-duration:50ms;
+  }
+  .mw-menu:not([hidden]),.chat-menu-popover,.team-mode-menu:popover-open,
+  .app-dialog[open]:not(.fuuko-dialog) {
+    animation:mw-surface-in .14s ease-out;
+  }
+  .app-dialog[open]::backdrop { animation:mw-veil-in .16s ease-out }
+  @keyframes mw-surface-in { from { opacity:.55 } to { opacity:1 } }
+  @keyframes mw-veil-in { from { opacity:0 } to { opacity:1 } }
+
+  /* Replace the expanding ping. Keep a stable core and vary only opacity. */
+  .running-heading-dot,.chat-run-dot,.chat-run-chip::before,.run-status .running-dot {
+    box-shadow:0 0 0 3px color-mix(in srgb,var(--run) 13%,transparent);
+    animation:mw-breathe 2.8s ease-in-out infinite;
+  }
+  .chat-row.is-waiting .chat-run-dot,.chat-run-chip.waiting::before,.run-status.waiting .running-dot {
+    box-shadow:0 0 0 3px color-mix(in srgb,var(--wait) 16%,transparent);
+    animation:mw-breathe 2s ease-in-out infinite;
+  }
+  @keyframes mw-breathe { 0%,100% { opacity:1 } 50% { opacity:.68 } }
+  #refreshQuota[aria-busy="true"] svg { animation:mw-refresh 1.2s linear infinite }
+  @keyframes mw-refresh { to { rotate:1turn } }
+}
+
+/* Choices can contain long paths and descriptions. Previews are separate buttons, outside labels. */
+.ask-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr)); gap:7px; margin:8px 0 }
+.ask-choice { min-width:0; display:flex; flex-direction:column; border:1px solid var(--line); border-radius:9px; background:var(--bg); overflow:hidden }
+.ask-choice:has(input:checked) { border-color:var(--wait); background:color-mix(in srgb,var(--wait) 9%,var(--bg)) }
+.ask-choice:focus-within { outline:2px solid var(--wait); outline-offset:1px }
+.ask-choice label { flex:1; display:flex; align-items:flex-start; gap:8px; padding:9px 10px; cursor:pointer }
+.ask-choice input { flex-shrink:0; width:16px; height:16px; margin:2px 0 0; accent-color:var(--wait) }
+.ask-label,.ask-options button { min-width:0; white-space:normal; overflow-wrap:anywhere; text-align:left; line-height:1.45 }
+.ask-options button:has(.ask-description,.ask-preview) { display:block; max-width:100%; height:auto }
+.ask-description,.ask-preview { display:block; font-size:12px; color:var(--text-2); margin:3px 0 0; white-space:pre-wrap; overflow-wrap:anywhere }
+.ask-preview { max-height:9em; overflow:auto }
+.ask-files { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; max-width:100% }
+.ask-file { display:flex; gap:7px; align-items:center; color:var(--fg); background:var(--bg); min-width:0; max-width:100%; border:1px solid var(--line); border-radius:8px; padding:6px 9px; font-size:12px; cursor:pointer }
+.ask-file:hover { border-color:var(--wait) }
+.ask-file>span:last-child { overflow-wrap:anywhere; white-space:normal; text-align:left }
+.ask-file .resource-thumbnail { width:72px; height:56px; flex:0 0 auto }
+.ask-file .resource-thumbnail img { width:100%; height:100%; object-fit:contain }
+.ask-choice .ask-files { padding:0 7px; margin:0 0 7px }
+.ask-choice .ask-file { width:100% }
+.ask-choice .ask-file:has(.resource-thumbnail) { flex-direction:column; gap:3px }
+.ask-choice .ask-file .resource-thumbnail { width:100%; height:88px }
+.ask-card .ask-other { display:block; width:100%; min-height:34px; max-height:9em; resize:vertical; padding:7px 9px; font:inherit; box-sizing:border-box }
+.ask-actions { display:flex; align-items:center; gap:8px; margin-top:9px }
+.ask-actions button { min-height:32px; font-size:13px }
+.message.assistant>.ask-card:has(.ask-choices) { max-height:min(55dvh,470px); scroll-padding-bottom:54px }
+.ask-card .ask-actions { position:sticky; bottom:-12px; margin:6px -4px -10px; padding:7px 4px 9px; background:color-mix(in srgb,var(--wait) 4%,var(--bg)); z-index:1 }
+@media(max-width:620px) {
+  .message.assistant>.ask-card:has(.ask-choices) { max-height:min(48dvh,390px) }
+  .ask-choices { grid-template-columns:1fr }
+  .ask-choice { flex-direction:row; align-items:center }
+  .ask-choice label { min-width:0 }
+  .ask-choice .ask-files { max-width:45%; margin:5px 0 }
+  .ask-choice .ask-file .resource-thumbnail { height:49px }
+}

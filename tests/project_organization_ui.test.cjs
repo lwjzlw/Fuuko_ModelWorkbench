@@ -48,7 +48,46 @@ async function main(){
   await page.locator('#projectKind').selectOption('regular');await page.locator('#projectRenameForm').getByRole('button',{name:'保存',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('#projectRenameDialog').open);
   assert.equal((await api('/api/bootstrap')).projects.find(p=>p.id===aux.id).parent_project_id,null);
   assert.equal((await api('/api/chat?id='+chat.id)).chat.project_id,aux.id,'organization preserves chat ownership');
+  await review.getByText('普通项目',{exact:true}).waitFor();
+  // Rename the active project's directory outside MW, keeping the existing project and chat.
+  const renamed=path.join(path.dirname(auxPath),'评审 新目录');
+  fs.renameSync(auxPath,renamed);
+  const settings=page.locator('#projectRenameDialog'),directory=settings.locator('#projectEditDirectory');
+  const save=settings.getByRole('button',{name:'保存',exact:true});
+  await review.getByRole('button',{name:'设置',exact:true}).click();
+  assert.equal(await directory.inputValue(),aux.path);
+  await directory.fill(path.join(data,'missing-directory'));
+  await save.click();
+  await settings.getByRole('alert').waitFor({state:'visible'});
+  assert.equal((await api('/api/bootstrap')).projects.find(p=>p.id===aux.id).path,aux.path,'invalid path leaves binding intact');
+  // Stub only the native folder picker. Submit the resulting path to the real isolated server.
+  await page.route('**/api/pick',route=>route.fulfill({json:{path:renamed}}),{times:1});
+  await settings.locator('#pickProjectEditDirectory').click();
+  await page.waitForFunction(p=>document.querySelector('#projectEditDirectory').value===p,renamed);
+  assert.equal(await settings.locator('#projectRenameInput').inputValue(),aux.name);
+  await save.click();
+  await settings.waitFor({state:'hidden'});
+  await review.getByText(renamed,{exact:true}).waitFor();
+  const projects=(await api('/api/bootstrap')).projects;
+  assert.equal(projects.find(p=>p.id===aux.id).path,renamed);
+  assert.equal(projects.find(p=>p.id===main.id).path,main.path);
+  assert.equal((await api('/api/chat?id='+chat.id)).chat.project_id,aux.id);
+  assert.equal(await page.evaluate(()=>state.chat?.id),chat.id);
+  assert.equal(await page.locator('#projectPath').textContent(),renamed);
+  assert(!fs.existsSync(auxPath),'saving must not recreate the old directory');
   await page.locator('[data-close-dialog="projectOrganizerDialog"]').click();await page.locator('#historySearch').fill('');
+  // The sidebar can reuse the same menu button when only the directory has changed.
+  const more=page.locator('.project-branch[data-project-id="'+aux.id+'"] .project-more');
+  await more.click();
+  await page.locator('.chat-menu-popover').getByRole('button',{name:'项目设置'}).click();
+  assert.equal(await directory.inputValue(),renamed);
+  await page.screenshot({path:path.join(output,'projects-folder-settings.png')});
+  await settings.locator('[data-close-dialog="projectRenameDialog"]').first().click();
+  await page.route('**/api/open',route=>route.fulfill({json:{ok:true}}),{times:1});
+  await more.click();
+  const opening=page.waitForRequest('**/api/open');
+  await page.locator('.chat-menu-popover').getByRole('button',{name:'打开文件夹'}).click();
+  assert.equal((await opening).postDataJSON().path,renamed);
   await page.screenshot({path:path.join(output,'projects-desktop.png')});
   // Put it back into the group through the same UI, then inspect narrow management layout.
   await env.menuClick(page,'#organizeProjects');await review.getByRole('button',{name:'设置',exact:true}).click();await page.locator('#projectKind').selectOption('auxiliary');await page.locator('#projectParent').selectOption(main.id);await page.locator('#projectRenameForm').getByRole('button',{name:'保存',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('#projectRenameDialog').open);

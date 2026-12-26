@@ -206,9 +206,23 @@ class PickerCatalogTests(unittest.TestCase):
         rw = [providers.model_metadata({'id': k, 'label': v, 'capabilities': ['text', 'tools']})
               for k, v in [('auto', 'Auto'), ('dmodel', 'DeepSeek-V4-Pro'), ('dfmodel', 'DeepSeek-Flash'),
                            ('qmodel_latest', 'Qwen4-Max'), ('qmodel_38max', 'Qwen3.8-Max')]]
-        self.assertEqual([r['id'] for r in providers.picker_catalog(cli, rw)], ['dmodel', 'qmodel_latest'])
+        self.assertEqual([r['id'] for r in providers.picker_catalog(cli, rw)], ['dfmodel', 'qmodel_latest'])
+        self.assertEqual(providers.picker_catalog(cli, [rw[1]]), [])
         incapable = providers.model_metadata({'id': 'gpt-6.2-sol', 'capabilities': ['text']})
         self.assertFalse(providers.picker_catalog({}, [incapable]))
+
+    def test_flash_only_picker_keeps_exact_pro_metadata(self):
+        raw = [providers.model_metadata(m) for m in
+               ('deepseek-v4-pro', 'vanchin/deepseek-v4-pro-0813', 'deepseek-v4.1-flash', 'deepseek-flash')]
+        before = copy.deepcopy(raw)
+        for host in ('api.deepseek.com', 'dashscope.aliyuncs.com'):
+            source = {'base_url': 'https://' + host + '/v1', 'protocol': 'chat_completions'}
+            self.assertEqual(providers.picker_catalog(source, raw)[0]['id'], 'deepseek-flash')
+            self.assertEqual(providers.picker_catalog(source, raw[:2]), [])
+            source['picker_unavailable_models'] = ['deepseek-flash', 'deepseek-v4.1-flash']
+            self.assertEqual(providers.picker_catalog(source, raw), [])
+        self.assertEqual(raw, before)
+        self.assertTrue(raw[0]['selectable'])
 
     def test_no_health_or_directory_history_is_eligible_and_rank_is_not_identity(self):
         source = {'id': 'new', 'configured': True, 'protocol': 'chat_completions',

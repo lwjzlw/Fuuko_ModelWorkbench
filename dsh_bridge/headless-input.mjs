@@ -48,12 +48,12 @@ export async function apply(ctx) {
     const work = sequence.then(() => new Promise((resolve, reject) => {
       if (signal?.aborted || closed) return reject(new Error('DSH request cancelled'));
       const id = 'dsh-ask-' + randomUUID();
-      const finish = (text, inputId) => {
+      const finish = reply => {
         signal?.removeEventListener('abort', abort);
         waiting = undefined;
-        publish({type: 'mw_decided', id, answered: text !== undefined, text, inputId});
-        if (text === undefined) reject(new Error('DSH request cancelled'));
-        else resolve(text);
+        publish({type: 'mw_decided', id, answered: !!reply, text: reply?.text, inputId: reply?.id});
+        if (!reply) reject(new Error('DSH request cancelled'));
+        else resolve(reply);
       };
       const abort = () => finish(undefined);
       waiting = {id, finish};
@@ -69,7 +69,7 @@ export async function apply(ctx) {
     const question = ['DSH 请求授权：' + request.toolName, request.displayReason?.zh || request.reason].filter(Boolean).join('\n');
     try {
       const answer = await ask(request.signal, {question, options: ['仅允许本次', '拒绝'], permission: true, parent: request.callId});
-      return answer === '仅允许本次' ? 'allowed-once' : 'rejected';
+      return answer.text === '仅允许本次' ? 'allowed-once' : 'rejected';
     } catch { return 'cancelled'; }
   });
   ctx.on('user-questions/request', async (request, next) => {
@@ -77,11 +77,17 @@ export async function apply(ctx) {
     const answers = [];
     for (const item of request.questions) {
       const labels = (item.options || []).map(option => option.label);
-      const question = [item.header, item.question, item.detail,
-        item.multiSelect ? '可输入多个选项，每行一个。' : '',
-        ...(item.options || []).filter(o => o.description).map(o => o.label + '：' + o.description)].filter(Boolean).join('\n');
-      const text = await ask(request.signal, {question, options: labels, parent: request.wait?.callId});
-      const values = item.multiSelect ? text.split(/\r?\n/).map(s => s.trim()).filter(Boolean) : [text];
+      const question = [item.header, item.question, item.detail].filter(Boolean).join('\n');
+      const reply = await ask(request.signal, {question, options: labels, rows: item.options,
+        multiSelect: item.multiSelect === true, parent: request.wait?.callId});
+      // Preserve option boundaries, commas and multiline custom replies.
+      // Older workbench inboxes sent only one text string.
+      if (Array.isArray(reply.selections)) {
+        const selected = [...new Set(reply.selections.filter(v => labels.includes(v)))];
+        answers.push({id: item.id, selected, ...(reply.custom ? {custom: reply.custom} : {})});
+        continue;
+      }
+      const values = item.multiSelect ? reply.text.split(/\r?\n/).map(s => s.trim()).filter(Boolean) : [reply.text];
       const selected = [...new Set(values.filter(v => labels.includes(v)))];
       const custom = values.filter(v => !labels.includes(v)).join('\n');
       answers.push({id: item.id, selected, ...(custom ? {custom} : {})});
@@ -99,7 +105,7 @@ export async function apply(ctx) {
       return;
     }
     if (item.kind === 'answer') {
-      if (waiting && item.question_id === waiting.id) waiting.finish(item.text, item.id);
+      if (waiting && item.question_id === waiting.id && typeof item.text === 'string') waiting.finish(item);
       return;
     }
     if (!root || root.status !== 'running') return;

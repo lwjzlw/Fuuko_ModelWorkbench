@@ -57,8 +57,11 @@ CATALOG = [
      'description':'使用独立工具服务，兼容所有聊天模型。仅发送查询词或网址；Search / Fetch 按官方 API 请求计费。',
      'source':'https://api.deepseek.com'},
     {'id':'laozhang_image','name':'老张 API 生图','module':'plugin_laozhang_image','modes':['full'],
-     'description':'根据提示词生成一张 PNG 并存入项目，可用于绘画、插图和界面素材。费用取决于老张 API 的令牌分组。',
+     'description':'用提示词生图、参考图编辑或遮罩局部重绘，保存 PNG 或原生动态 GIF 到项目。默认使用老张，也可指定 OpenAI 官方，按所选来源计费。',
      'source':'https://api.laozhang.ai'},
+    {'id':'video_generation','name':'首尾帧视频生成','module':'plugin_video_generation','modes':['full'],
+     'description':'上传提示词和图片到百炼（默认）或老张，按秒计费，保存无声 MP4。用任务号续查下载。',
+     'source':'阿里云百炼 / 老张 API'},
     {'id':'web_video','name':'网页视频制作','module':'plugin_web_video','modes':['full'],
      'description':'用本地 HyperFrames 检查 HTML 动画、按时间预览和导出 MP4；视频制作技能结合构图、字体、镜头节奏和成片复核。',
      'source':'本机 HyperFrames / Chromium / FFmpeg'},
@@ -122,9 +125,12 @@ def catalog(data_dir, *, tool_services=None):
         try:
             module=importlib.import_module(item['module'])
             record['tools']=[s['name'] for s in module.SPECS[item['id']]]
-            if item['id']=='laozhang_image' and not module.configured(data_dir):
+            if item['id']=='laozhang_image' and not module.any_configured(data_dir):
                 record['available']=False
                 record['status']='尚未配置本机生图凭据'
+            if item['id']=='video_generation' and not module.configured(data_dir):
+                record['available']=False
+                record['status']='尚未配置百炼视频来源或老张凭据'
             if item['id']=='deepseek_web':
                 import local_settings
                 from ai_platform.tools.services import ToolServiceStore

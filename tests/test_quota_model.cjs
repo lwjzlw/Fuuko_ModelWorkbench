@@ -68,6 +68,24 @@ assert.equal(model.attention[1].text, 'Kimi Code 订阅 本月 剩 8%');
 assert.deepEqual(model.counts, {groups: 4, readings: 4, ok: 2, failed: 1, unsupported: 0, idle: 1, stale: 0});
 checks.push('windows grouped per account; worst window drives attention; failures/unknown/idle never shown as numbers');
 
+// Never merge the image tool into a chat relay at the same host. Alert in images, not percent.
+const image = {...wallet('img', '老张 API（生图）', 'api.laozhang.ai', 2, {remaining_images: 40, low_balance: true}),
+  adapter: 'laozhang_image'};
+const chat = wallet('chat', '同站聊天', 'api.laozhang.ai', 2);
+model = mwQuota.build({accounts: [image, chat]});
+assert.equal(model.groups.length, 2);
+assert.deepEqual(model.groups.map(g => g.level), ['low', 'unknown']);
+assert.equal(model.attention[0].text, '老张 API（生图） 约还能生成 40 张');
+image.result.remaining_images = 0;
+assert.match(mwQuota.build({accounts: [image]}).attention[0].text, /生成 0 张/);
+image.result.remaining_images = null;
+assert.match(mwQuota.build({accounts: [image]}).attention[0].text, /账户余额不足/);
+image.result.low_balance = null;
+assert.deepEqual(mwQuota.build({accounts: [image]}).attention, []);
+image.result = {status: 'unauthorized', error: '请检查 profile:read 权限。'};
+assert.equal(mwQuota.build({accounts: [image]}).groups[0].level, 'error');
+checks.push('image wallet is separate, thresholds use estimated images, unknown numbers stay unknown');
+
 // Stale caches collapse into one reminder.
 model = mwQuota.build({accounts: [wallet('s1', 'S1', 'one.test', 50, {stale: true}), wallet('s2', 'S2', 'two.test', 60, {stale: true})]});
 assert.deepEqual(model.attention.map(a => a.text), ['2 组账户的缓存已过期，建议全部刷新']);

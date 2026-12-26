@@ -188,7 +188,7 @@ class NativeSteeringTests(unittest.TestCase):
                 self.assertEqual(rows[key]['error']['code'], 'input_superseded')
             return {'text': 'done'}
         with patch('delegation_client.call', side_effect=delegate):
-            self.assertEqual(self.scripted(step, delegation_enabled=True, max_steps=20), 0)
+            self.assertEqual(self.scripted(step, delegation_enabled=True, delegation_parallel_limit=3, max_steps=20), 0)
         self.assertCountEqual(launched, ['0', '1', '2'])
 
     def test_steering_keeps_poll_and_cancel_of_a_live_command(self):

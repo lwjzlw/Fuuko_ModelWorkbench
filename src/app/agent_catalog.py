@@ -11,11 +11,13 @@ from urllib.parse import urlsplit
 BRANDS = {
     'GPT': ('gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol',
             'gpt-6-luna', 'gpt-5.6-luna'),
-    'Claude': ('claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1',
+    'Claude': ('claude-fable-5-2', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-fable-5-1',
                'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'),
     'Gemini': ('gemini-4-carbon', 'gemini-pro-orchestrator', 'gemini-4-neon', 'gemini-pro-orchestrator-neon',
                'gemini-4-hydrogen', 'gemini-pro-orchestrator-argon'),
-    'DeepSeek': ('deepseek-v4-pro', 'deepseek-v4.1-flash', 'deepseek-flash'),
+    # Keep Pro addressable by exact ID for earlier conversations. Reordering
+    # alone would bring it back on single-choice providers if Flash were down.
+    'DeepSeek': ('deepseek-flash', 'deepseek-v4.1-flash'),
     'Qwen': ('qwen4-max', 'qwen3.8-max', 'qwen3.7-max'),
     'Kimi': ('kimi-k3.1-pro', 'kimi-k3', 'kimi-k2.7-code'),
     'GLM': ('glm-5.4', 'glm-5.3', 'glm-5.2'),

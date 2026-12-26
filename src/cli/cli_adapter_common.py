@@ -98,6 +98,59 @@ class ThoughtTracker:
         self.emit_segment(text or fallback, elapsed)
 
 
+def _question_files(row):
+    """Pass only path hints. Opening one still requires the task's file authorization."""
+    paths = []
+    for key in ('attachments', 'files', 'images', 'path', 'file', 'image'):
+        values = row.get(key)
+        for item in values if isinstance(values, list) else [values]:
+            path = item.get('path') if isinstance(item, dict) else item
+            if (isinstance(path, str) and path.strip() and len(path) <= 2048
+                    and '\0' not in path and path not in paths):
+                paths.append(path)
+                if len(paths) == 12:
+                    return [{'path': s} for s in paths]
+    return [{'path': s} for s in paths]
+
+
+def question_arguments(question, options, interaction_kind='question', *, native=None,
+                       allow_custom=True, required=True):
+    """Keep displayed labels, original order and option-specific previews together."""
+    native = native or {}
+    labels, details = [], []
+    for option in options if isinstance(options, list) else []:
+        row = option if isinstance(option, dict) else {'label': option}
+        label = row.get('label')
+        if not isinstance(label, str) or not label.strip() or '\0' in label:
+            continue
+        labels.append(label.strip())
+        detail = {k: cli_agy._clip(row[k], limit) for k, limit in (('description', 2000), ('preview', 8000))
+                  if isinstance(row.get(k), str) and row[k].strip()}
+        files = _question_files(row)
+        if files:
+            detail['attachments'] = files
+        details.append(detail)
+    # A button must never answer with a truncated or ambiguous caption.
+    if (len(labels) > 30 or any(len(s) > 2000 for s in labels) or sum(map(len, labels)) > 12000
+            or len(set(labels)) != len(labels)):
+        if not allow_custom:
+            raise ValueError('提问选项过长或重名，原协议不支持自由回答。')
+        question += '\n选项过长或重名，请在下方直接输入回答。\n' + '\n'.join(labels)
+        labels, details = [], []
+    args = {'question': cli_agy._clip(question, 4000), 'options': labels, 'interaction_kind': interaction_kind}
+    if interaction_kind != 'question':
+        return args
+    args.update(multi_select=bool(labels) and native.get('multiSelect', native.get('multi_select')) is True,
+                allow_custom=not labels or (allow_custom and native.get('allowCustom', native.get('allow_custom')) is not False),
+                required=native['required'] if type(native.get('required')) is bool else required)
+    if any(details):
+        args['option_details'] = details
+    files = _question_files(native)
+    if files:
+        args['attachments'] = files
+    return args
+
+
 def acp_choice_card(question, choices):
     """Return a card and the exact visible answers it can resolve to ACP options.
 
@@ -105,7 +158,7 @@ def acp_choice_card(question, choices):
     the outbound ACP response only, never a second spelling of a user answer.
     """
     names = [row['name'].strip() for row in choices]
-    if (not all(names) or len(set(names)) != len(names)
+    if (not all(names) or len(names) > 30 or len(set(names)) != len(names)
             or len({row['optionId'] for row in choices}) != len(names)
             or any(not row['optionId'].strip() or '\0' in row['name'] for row in choices)):
         return None, {}
@@ -114,11 +167,10 @@ def acp_choice_card(question, choices):
         # Keep the whole text visible, including choices beyond the button limit.
         labels = [f'选项 {i}' for i in range(1, len(names) + 1)]
         question += '\n' + '\n'.join(f'{label}：{name}' for label, name in zip(labels, names))
-        if len(labels) > 6:
-            question += '\n其余选项请在下方输入对应编号，如“选项 7”。'
     if len(question) > 4000:
         return None, {}
-    return {'question': question, 'options': labels[:6]}, dict(zip(labels, choices))
+    return {'question': question, 'options': labels, 'multi_select': False, 'allow_custom': False,
+            'required': True}, dict(zip(labels, choices))
 
 
 def acp_plan_arguments(update):

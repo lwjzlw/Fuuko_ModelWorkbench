@@ -411,11 +411,12 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                         # Team members have no user-facing composer. Keep the
                         # native approval policy and never invent a human reply.
                         raise RuntimeError('DSH 成员需要用户答复或审批，未代答。请负责人核对已完成部分，并在主对话处理待决步骤。')
-                    arguments = {'question': event['question'], 'options': event['options']}
+                    arguments = common.question_arguments(
+                        event['question'], event.get('rows') or event['options'],
+                        'permission' if event.get('permission') else 'question', native=event)
                     ownership = {'parent_call_id': event['parent']} if event.get('parent') else {}
                     if event.get('permission'):
                         ownership['interaction_kind'] = 'permission'
-                        arguments['interaction_kind'] = 'permission'
                         prior = mapper.calls.get(event.get('parent'))
                         if prior:
                             arguments['question'] += '\n' + json.dumps(prior, ensure_ascii=False)

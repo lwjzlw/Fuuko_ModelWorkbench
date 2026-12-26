@@ -105,7 +105,10 @@ class MwCliTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def mw(self, *args, stdin=None, data_dir=None, timeout=40, env_overrides=None):
-        env = {k: v for k, v in os.environ.items() if k not in ('MW_DATA_DIR', 'MW_CLI_FAKE_WORKER')}
+        # Model a user's terminal even if this suite is being run by an agent.
+        env = {k: v for k, v in os.environ.items() if k not in (
+            'MW_DATA_DIR','MW_CLI_FAKE_WORKER','MW_AUXILIARY_PARENT','CODEX_THREAD_ID',
+            'CODEX_TOOL_CALL_ID','CLAUDECODE','GEMINI_CLI')}
         env.update(env_overrides or {})
         result = subprocess.run([sys.executable, str(MW), '--data-dir', str(data_dir or self.data), '--no-start', *args],
                                 input=(stdin or '').encode('utf-8'), capture_output=True, timeout=timeout,
@@ -290,6 +293,17 @@ class MwCliTests(unittest.TestCase):
         source['models'] = source['models'][:1]
         with self.assertRaises(mw.CliError): mw._selection(client,args)
         self.assertEqual(mw._selection(client,args,chat={'provider':'owner','model':'retired'}),('owner','retired'))
+
+    def test_agent_created_chats_are_separate_from_user_resume(self):
+        selection = ['-p',self.project['id'],'--provider','fixture','-m','fixture-model']
+        for args,env in [(['--subagent'],{}), ([],{'CODEX_THREAD_ID':'thread','CODEX_TOOL_CALL_ID':'call'}),
+                         ([],{'CLAUDECODE':'1'}), ([],{'GEMINI_CLI':'1'})]:
+            code, out, err = self.mw('new', *selection, *args, env_overrides=env)
+            self.assertEqual(code,0,err)
+            chat = self.app.store.chat_header(out.strip())
+            self.assertEqual(chat['subagent'],'external')
+            self.assertEqual(chat['project_id'],self.project['id'])
+            self.assertNotIn(chat['id'],[c['id'] for c in self.app.store.recent_chats()['chats']])
 
     def test_json_stdin_and_continue(self):
         code, out, err = self.send('--json', '-t', '接续测试', '-', stdin='第一句')

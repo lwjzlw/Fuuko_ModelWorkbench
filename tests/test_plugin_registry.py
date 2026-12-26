@@ -39,7 +39,7 @@ class RegistryTests(unittest.TestCase):
         catalog=work_plugins.catalog(self.data)
         expected={'document','spreadsheet','git','web','research','bilibili','deepseek_web','laozhang_image',
                   'session','preview','vision','skills','dsh','office','office_write','composition','composition_write',
-                  'composition_live','project_team','web_video'}
+                  'composition_live','project_team','web_video','video_generation'}
         expected |= set(work_plugins.OPTIONAL_PACK_INFO)
         self.assertEqual({row['id'] for row in catalog['plugins']}, expected)
         self.assertTrue(all(row['enabled'] for row in catalog['plugins']))

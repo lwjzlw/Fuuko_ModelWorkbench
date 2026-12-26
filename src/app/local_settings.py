@@ -7,11 +7,14 @@ copy runs on another Windows machine without editing code.
 Recognised keys (all optional):
   data_dir         runtime data: history, memory, encrypted keys, WebView2 cache
   node_dir         folder containing node.exe (for MCP extensions)
+  codex_cli_path   optional absolute Codex native executable for MW only
   kimi_cli_backend native (default), or explicitly wsl for an old installation
   kimi_cli_path    native Kimi executable; default is kimi on PATH
   kimi_cli_home    native Kimi data directory; default is ~/.kimi-code
   kimi_wsl_distro  WSL distribution that holds the Kimi CLI login
   kimi_wsl_user    WSL account that holds the Kimi CLI login
+  bailian_video_source  MW source ID for DashScope video (never a key)
+  openai_image_source  MW source ID for explicit OpenAI image requests (never a key)
   tool_services_dir shared tool-service settings (default: <data_dir parent>/AIPlatform/ToolServices)
   backup_dir       where the CLI conventions tell agents to back files up
                    (default: Backups/Config on the data directory's drive)
@@ -44,6 +47,14 @@ def load(path=None):
 def _text(key, settings=None):
     value = (load() if settings is None else settings).get(key)
     return value.strip() if isinstance(value, str) else ''
+
+
+def bailian_video_source(settings=None):
+    return _text('bailian_video_source', settings)
+
+
+def openai_image_source(settings=None):
+    return _text('openai_image_source', settings)
 
 
 def data_dir(settings=None):
@@ -79,6 +90,10 @@ def kimi_backend(settings=None):
     if backend not in ('native', 'wsl'):
         raise ValueError('unsupported Kimi CLI backend')
     return backend
+
+
+def codex_cli_path(settings=None):
+    return _text('codex_cli_path', settings)
 
 
 def kimi_cli(settings=None):

@@ -284,7 +284,7 @@ function runNotes(tools){
   for(const t of tools||[]){
     const a=toolArgs(t);
     if(t.name==='report_progress'){if(t.status!=='error'&&a&&typeof a==='object'&&typeof a.summary==='string'&&a.summary.trim())notes.push({kind:'progress',args:a});}
-    else if(t.name==='ask_user'){if(t.status==='waiting'||t.status==='running')continue;const q=a&&typeof a==='object'&&typeof a.question==='string'?a.question.trim():'';if(q)notes.push({kind:'ask',permission:a.interaction_kind==='permission',question:q,answer:askAnswer(t),status:t.status});}
+    else if(t.name==='ask_user'){if(t.status==='waiting'||t.status==='running')continue;const q=a&&typeof a==='object'&&typeof a.question==='string'?a.question.trim():'';if(q)notes.push({kind:'ask',permission:a.interaction_kind==='permission',question:q,answer:askAnswer(t),status:t.status,call_id:t.call_id,question_files:a.question_files,skipped:t.result?.result?.skipped===true||t.result?.skipped===true});}
     else if(t.name==='user_followup'){const text=a&&typeof a==='object'&&typeof a.text==='string'?a.text.trim():'',files=a&&typeof a==='object'&&Array.isArray(a.attachments)?a.attachments.filter(x=>x&&typeof x.id==='string'):[];if(text||files.length)notes.push({kind:'followup',text,files,status:t.status,inputId:String(t.call_id||'').replace(/^note-/,''),sendNow:Boolean(t.send_now)});}
   }
   return notes;

@@ -14,8 +14,8 @@ PROTOCOLS = {'anthropic', 'chat_completions', 'responses'}
 KIMI_CLI_BASE_URL = 'https://api.kimi.com/coding/v1'
 KNOWN_IMAGE_INPUT_MODELS = {
     'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-4-5', 'claude-opus-4-5-20251101',
-    'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-    'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
+    'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+    'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6',
     'claude-haiku-4-5-20251001', 'claude-haiku-5-5', 'grok-4.7',
     # Exact IDs: Image input supported by their official model pages (2026-11-19).
     'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-luna',
@@ -67,8 +67,8 @@ def _register_context(models, tokens, kind, reference, source='official_model_do
 
 _register_context((
     'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-4-6', 'claude-opus-4-7',
-    'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-    'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
+    'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+    'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5',
 ), 1000000, 'total', 'https://platform.claude.com/docs/en/build-with-claude/context-windows')
 _register_context((
     'claude-opus-4-5', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929',
@@ -383,6 +383,22 @@ def _id(value):
     if not isinstance(value, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', value): raise ValueError('API 来源 ID 无效。')
     return value
 
+def muted_sources(data_dir=None):
+    """A local, reversible policy. Never filter _read(), which also feeds writes."""
+    path = (_DATA if data_dir is None else Path(data_dir)) / 'muted-sources.json'
+    try:
+        values = json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(values, list): raise ValueError()
+        return frozenset(_id(value) for value in values)
+    except FileNotFoundError:
+        return frozenset()
+    except (OSError, ValueError):
+        raise ValueError('无法读取静默来源列表，请检查 muted-sources.json 中的来源 ID 数组。') from None
+
+def _require_active(identity, muted):
+    if identity in muted:
+        raise ValueError('该来源已静默，请先解除静默或手动选择其他来源。')
+
 def normalize_url(value):
     return _normalize_base_url(value)
 
@@ -666,8 +682,8 @@ def _normalize_quota_estimate(value, *, strict=True):
         return {'grant_usd': float(grant), 'grant_date': since}
     return {'monthly_usd': float(amount), 'reset_day': day} if amount > 0 else None
 
-def _read():
-    path = _DATA / 'providers.json'
+def _read(data_dir=None):
+    path = (Path(data_dir) if data_dir is not None else _DATA) / 'providers.json'
     if not path.exists(): return []
     try:
         value = json.loads(path.read_text(encoding='utf-8-sig'))
@@ -802,12 +818,15 @@ def _resolve_cli(item, rows):
 
 def get_provider(identity):
     _id(identity)
+    muted = muted_sources()
+    _require_active(identity, muted)
     if identity == 'claude_cli':
         # Versions before native Claude permitted this ID on user-owned API sources.
         with _LOCK:
             rows = _read()
             existing = next((row for row in rows if row['id'] == identity), None)
         if existing is not None:
+            _require_active(existing.get('api_source_id'), muted)
             return _resolve_cli(existing, rows)
     if identity in BUILTIN_PROVIDER_IDS:
         item = _builtin_cli(identity)
@@ -817,13 +836,16 @@ def get_provider(identity):
         rows = _read()
         item = next((row for row in rows if row['id'] == identity), None)
     if item is None: raise ValueError('该 API 来源尚未配置。')
+    _require_active(item.get('api_source_id'), muted)
     return _resolve_cli(item, rows)
 
 def providers():
     with _LOCK:
         rows = []
+        muted = muted_sources()
         saved = _read()
         for raw in saved:
+            if raw['id'] in muted or raw.get('api_source_id') in muted: continue
             try:
                 item = _resolve_cli(raw, saved)
             except ValueError as error:
@@ -838,6 +860,7 @@ def providers():
             else: configured = item['auth']['mode'] == 'none' or has_key
             rows.append({**item, 'configured':configured, 'has_key':has_key})
     for identity in sorted(BUILTIN_PROVIDER_IDS):
+        if identity in muted: continue
         builtin = _builtin_cli(identity)
         if builtin is not None and all(row['id'] != builtin['id'] for row in rows):
             rows.append({**builtin, 'configured': True, 'has_key': False})
@@ -852,7 +875,42 @@ def get_key(identity, expected=None):
             raise MicuError('config_changed', 'API 来源的地址、协议或鉴权已更改，请重新发起任务；未读取新凭据或发送请求。')
         return _get_key_from_snapshot(get_provider(item['api_source_id']) if item.get('api_source_id') else item)
 
-def _get_key_from_snapshot(item):
+def openai_image_key(data_dir, identity, *, check_only=False):
+    """Read a pinned, direct OpenAI source without rebinding the process-wide registry."""
+    _id(identity)
+    root = Path(data_dir).resolve()
+    _require_active(identity, muted_sources(root))
+    with _LOCK:
+        item = next((row for row in _read(root) if row['id'] == identity), None)
+        if (not item or item['protocol'] not in ('responses', 'chat_completions')
+                or item.get('api_source_id') or item['auth']['mode'] != 'bearer'
+                or item['base_url'].rstrip('/') not in ('https://api.openai.com', 'https://api.openai.com/v1')
+                or any(k.lower() in ('openai-organization', 'openai-project') for k in item.get('headers', {}))):
+            # Never silently drop billing selectors or forward a relay's key to OpenAI.
+            raise ValueError('需要直连的 OpenAI 官方来源。')
+        if check_only:
+            return (root / 'credentials' / (identity + '.dpapi')).is_file()
+        return _get_key_from_snapshot(item, data_dir=root)
+
+
+def bailian_video_key(data_dir, identity, *, check_only=False):
+    """Use the selected mainland DashScope key, never a compatible gateway or CLI link."""
+    _id(identity)
+    root = Path(data_dir).resolve()
+    _require_active(identity, muted_sources(root))
+    with _LOCK:
+        item = next((row for row in _read(root) if row['id'] == identity), None)
+        if (not item or item['protocol'] not in ('chat_completions', 'responses')
+                or item.get('api_source_id') or item['auth']['mode'] != 'bearer' or item.get('headers')
+                or item['base_url'].rstrip('/') not in ('https://dashscope.aliyuncs.com',
+                    'https://dashscope.aliyuncs.com/compatible-mode/v1', 'https://dashscope.aliyuncs.com/api/v1')):
+            raise ValueError('需要北京地域直连的百炼来源。')
+        if check_only:
+            return (root / 'credentials' / (identity + '.dpapi')).is_file()
+        return _get_key_from_snapshot(item, data_dir=root)
+
+
+def _get_key_from_snapshot(item, *, data_dir=None):
     # Caller holds _LOCK: do not re-read configuration when choosing a credential.
     if is_cli(item) and not is_cli_api(item): raise MicuError('cli_source', 'CLI 外壳来源不使用 API 密钥，也不能发送 API 请求。')
     if item['auth']['mode'] == 'none': return ''
@@ -864,7 +922,8 @@ def _get_key_from_snapshot(item):
         if not isinstance(key, str) or not key or len(key) > 8192 or any(ord(c) < 33 or ord(c) > 126 for c in key): raise MicuError('kimi_cli_auth', 'Kimi CLI 返回的授权格式无效。')
         return key
     try:
-        with (_DATA / 'credentials' / (item['id'] + '.dpapi')).open('rb') as handle: encrypted = handle.read(65537)
+        root = _DATA if data_dir is None else data_dir
+        with (root / 'credentials' / (item['id'] + '.dpapi')).open('rb') as handle: encrypted = handle.read(65537)
         key = _dpapi(encrypted).decode('utf-8').strip()
     except FileNotFoundError: raise MicuError('missing_key', '该来源尚未保存加密密钥。') from None
     except (OSError, UnicodeError): raise MicuError('credential', '无法读取本机加密密钥。') from None
@@ -872,10 +931,18 @@ def _get_key_from_snapshot(item):
     return key
 
 def save_provider(record, key=''):
+    muted = muted_sources()
     if isinstance(record, dict) and record.get('protocol') in CLI_PROTOCOLS - CLI_API_PROTOCOLS:
         raise ValueError('内置的 CLI 外壳来源由本机 CLI 提供，不能编辑或删除。')
     if isinstance(record, dict) and record.get('api_source_id'):
-        target = get_provider(record['api_source_id'])
+        # A saved link remains editable even while its API owner is muted.
+        owner = _id(record['api_source_id'])
+        if owner in muted:
+            with _LOCK:
+                target = next((row for row in _read() if row['id'] == owner), None)
+            if target is None: raise ValueError('该 API 来源尚未配置。')
+        else:
+            target = get_provider(owner)
         if target['protocol'] not in PROTOCOLS:
             raise ValueError('只能复用普通 API 来源，不能形成 CLI 引用链。')
         if key:
@@ -896,7 +963,10 @@ def save_provider(record, key=''):
         else: items[previous] = item
         if key: _atomic(_DATA / 'credentials' / (item['id'] + '.dpapi'), _dpapi(key.encode('utf-8'), True))
         _atomic(_DATA / 'providers.json', json.dumps({'schema_version': 1, 'providers': items}, ensure_ascii=False, indent=2).encode('utf-8'))
-    return next(row for row in providers() if row['id'] == item['id'])
+    # The policy can change during an edit. A committed save must not
+    # throw StopIteration when its owner is now hidden from the picker.
+    return next((row for row in providers() if row['id'] == item['id']),
+                {**item, 'configured': False, 'has_key': False, 'muted': True, 'picker_unavailable': True})
 
 REMOVED_FILE = 'removed_providers.json'
 MAX_REMOVED = 50

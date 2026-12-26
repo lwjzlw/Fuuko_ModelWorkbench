@@ -37,6 +37,9 @@ class LifecycleTests(unittest.TestCase):
         app = server.Workbench.__new__(server.Workbench)
         app.store = self.store
         app.data_dir = self.store.data_dir
+        from economy import Economy
+        app.economy = Economy(app.data_dir)
+        app.team_routes = SimpleNamespace(settings=lambda project_id: {})
         app.lock = threading.RLock()
         app.runs = {}
         app.handoffs = SimpleNamespace(busy=lambda chat_id: False)
@@ -50,6 +53,8 @@ class LifecycleTests(unittest.TestCase):
         app._accepts_cli_input = lambda provider: False
         app._handoff_pressure = lambda context, request: {}
         app._save_team_selection = lambda chat_id, selection: None  # team store not under test
+        app.team_choice = lambda chat_id: {'team_assist': False, 'team_selection': None}
+        app.save_team_assist = lambda chat_id, enabled: None
         for cli in (False, True):
             app._is_cli_source = lambda provider: cli
             chat = self.store.create_chat(self.project['id'], 'fixture', 'model')

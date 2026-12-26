@@ -128,6 +128,20 @@ def catalog_priority(route):
     return 1 if notice == _UNLISTED else 2 if notice else 0
 
 
+def automatic_member(route):
+    """A full route catalog also contains exact defaults, login aliases and old bindings."""
+    model = str(route.get('model') or '').rsplit('/', 1)[-1].casefold()
+    if route.get('protocol') == 'cli_qoder' or route.get('provider') == 'qoder_cli':
+        # Qoder exposes opaque IDs. Its current model label takes precedence
+        # over the historical dmodel alias if a future release reassigns it.
+        label = str(route.get('label') or '').split(' · ', 1)[0].casefold()
+        if label.startswith('deepseek-'):
+            model = label
+        elif model == 'dmodel':
+            return False
+    return not re.fullmatch(r'deepseek-(?:v\d+(?:\.\d+)*-)?pro(?:-[\w.-]+)?', model)
+
+
 def configuration_fingerprint(settings, coordinator=None):
     values = {**copy.deepcopy(DEFAULTS), **{k: v for k, v in settings.items() if k in DEFAULTS}}
     # Preserve the existing score history of unchanged, pre-policy configurations.
@@ -799,8 +813,10 @@ class TeamRoutes:
         return route_with_effort(route, actual) if requested is not None or effort != actual else route
 
     @staticmethod
-    def recommend(task, routes):
+    def recommend(task, routes, *, include_explicit=False):
         """Advisory ranking. Unknown capability/price is never zero-cost or a ban."""
+        if not include_explicit:
+            routes = [row for row in routes if automatic_member(row)]
         task = task if isinstance(task, dict) else {'description': str(task or '')}
         words = ' '.join(str(task.get(key) or '') for key in ('type', 'kind', 'title', 'description', 'goal')).lower()
         preferred = task.get('preferred_routes') or []
@@ -824,11 +840,17 @@ class TeamRoutes:
                     reasons.append('匹配已设置的任务偏好：' + preference)
             observations = [r for r in route.get('observations', []) if not r.get('stale')]
             relevant = [r for r in observations if not requested or r.get('capability') in requested]
+            strategy = task.get('strategy') or route.get('selection_strategy', 'balanced')
             # Consider the most recent observation per capability, so old
             # failures cannot permanently penalize a route after recovery.
             latest = {r['capability']: r for r in relevant
                       if (r.get('evidence') or {}).get('failure_kind') != 'infra'}
             for entry in latest.values():
+                # In a quality comparison, only the requested capabilities (or
+                # basic execution) are relevant. A single image turn must not
+                # count as multiple independent quality judgements.
+                if strategy=='quality' and not requested and entry['capability']!='agent_execution':
+                    continue
                 if entry['outcome'] == 'success':
                     score += 2
                 elif entry['outcome'] == 'failure':
@@ -844,14 +866,12 @@ class TeamRoutes:
                 elif history['low_sample']:
                     reasons.append('有效样本不足 3 次，未加权')
                 else:
-                    adjustment = 10 * (history['score'] - 0.5)
+                    adjustment = (14 if strategy=='quality' else 10) * (history['score'] - 0.5)
                     score += adjustment
                     reasons.append(f"岗位历史对本次排序贡献 {adjustment:+.2f} 分")
-            strategy = task.get('strategy') or route.get('selection_strategy', 'balanced')
             evidence = [r.get('evidence') or {} for r in relevant if r.get('outcome') == 'success']
             if strategy == 'quality':
-                score += sum(2 for r in latest.values() if r.get('outcome') == 'success')
-                reasons.append('质量偏好：增加实际成功记录的权重')
+                reasons.append('质量优先，按同岗位验收和返工记录判断。调用成功只证明可执行。')
             elif strategy == 'subscription' and route.get('billing_kind') == 'metered':
                 score += 2
                 reasons.append('节约订阅额度：优先不占订阅池的已允许路线，现金费用另计')
@@ -867,13 +887,47 @@ class TeamRoutes:
                 if amounts:
                     score += 1 / (1 + amounts[-1])
                     reasons.append('现金偏好：参考同币种实际支出，未知费用不按零计算')
+            economy = route.get('economy') or {}
+            if economy.get('blocked'):
+                reasons.append('现有预算、预留或余额无法覆盖派发，等待核对')
+            count = economy.get('reviewed') or 0
+            if count:
+                reasons.append(f"同类评审 {count} 次，通过率 {economy['success_rate']:.0%}")
+            scores=economy.get('quality_samples') or 0
+            if scores:
+                reasons.append(f'同类质量评分 {scores} 次' + ('，不足 3 次，未加权' if scores<3 else ''))
+            if count >= 3:
+                score += 6 * (economy['success_rate'] - .5)
+                if scores>=3 and economy.get('quality') is not None:
+                    score += (6 if strategy=='quality' else 3)*(economy['quality']/100-.5)
+                if economy.get('seconds') is not None and strategy=='time':
+                    score += 3/(1+economy['seconds']/60)
+                cash_choice=(economy.get('expected_cash') is not None and economy.get('cash_unit')
+                              and any(r.get('allowed') and r.get('available') and
+                                      (r.get('economy') or {}).get('cash_unit')==economy['cash_unit'] and
+                                      r['economy'].get('expected_cash') is not None and
+                                      r['economy']['expected_cash']!=economy['expected_cash'] and
+                                      (r['economy'].get('reviewed') or 0)>=3 and not r['economy'].get('blocked')
+                                      for r in routes))
+                field='expected_cash' if cash_choice else 'expected'
+                denomination='cash_unit' if cash_choice else 'unit'
+                cost = economy.get(field)
+                comparable = [r['economy'][field] for r in routes if r.get('allowed') and r.get('available')
+                              and (r.get('economy') or {}).get(denomination)==economy.get(denomination)
+                              and (r.get('economy') or {}).get(field) is not None
+                              and (r['economy'].get('reviewed') or 0)>=3 and not r['economy'].get('blocked')]
+                if cost is not None and comparable and max(comparable)>min(comparable):
+                    relative = (max(comparable)-cost)/(max(comparable)-min(comparable))
+                    score += (5 if strategy=='cash' else 2 if strategy=='balanced' else .5)*relative
+                    reasons.append(("折合现金" if cash_choice else "同单位")+f"预计完成成本 {cost:.6g} {economy[denomination]}，含已记录的返工")
             if not reasons:
                 reasons.append('已允许且配置可用；能力未知保持可用')
             if route.get('cost_state') == 'unknown':
                 reasons.append('费用未知，未按免费路线计分')
             route.update(recommendation_score=score, recommendation_reasons=reasons)
             results.append(route)
-        return sorted(results, key=lambda r: (catalog_priority(r), -r['recommendation_score']))
+        return sorted(results, key=lambda r: (bool((r.get('economy') or {}).get('blocked')),
+                                              catalog_priority(r), -r['recommendation_score']))
 
 
 def recommend(task, routes):

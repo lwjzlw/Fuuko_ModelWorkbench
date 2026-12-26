@@ -389,6 +389,65 @@ def note_blocks(notes, images_ok, emit):
     return blocks
 
 
+def _client_capabilities(interactive):
+    caps = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}
+    if interactive:
+        caps['elicitation'] = {'form': {}}
+    return caps
+
+
+def _form_cards(params, tool):
+    """Decode the Kimi AskUserQuestion form before exposing any of its fields.
+
+    In Kimi Code 2.5.3 a multi-select field is an array of items.anyOf constants.
+    The user-facing question text is in the matched tool input, not the title.
+    """
+    schema = params.get('requestedSchema')
+    if params.get('mode') != 'form' or not isinstance(schema, dict) or schema.get('type') != 'object':
+        return None
+    properties, required = schema.get('properties'), schema.get('required', [])
+    if (not isinstance(properties, dict) or not 1 <= len(properties) <= 8
+            or not isinstance(required, list) or any(not isinstance(k, str) or k not in properties for k in required)):
+        return None
+    raw = tool.get('input')
+    questions = raw.get('questions') if isinstance(raw, dict) else None
+    lines = str(params.get('message') or '').splitlines()
+    cards = []
+    for index in range(len(properties)):
+        key = f'q{index}'
+        field = properties.get(key)
+        if (not isinstance(field, dict) or field.get('type') not in ('string', 'array')
+                or field.get('format') or field.get('isSecret') or field.get('writeOnly')):
+            return None
+        multiple = field['type'] == 'array'
+        spec = field.get('items') if multiple else field
+        if not isinstance(spec, dict) or field.get('minItems', 0) not in (0, 1) or 'maxItems' in field:
+            return None
+        rows = spec.get('anyOf' if multiple else 'oneOf')
+        if rows is None and isinstance(spec.get('enum'), list):
+            rows = [{'const': value} for value in spec['enum']]
+        if not isinstance(rows, list) or not rows or any(
+                not isinstance(o, dict) or not isinstance(o.get('const'), str) or not o['const'].strip()
+                or o['const'] != o['const'].strip() or '\0' in o['const'] for o in rows):
+            return None
+        item = questions[index] if isinstance(questions, list) and len(questions) == len(properties) else {}
+        title = item.get('question') if isinstance(item, dict) else None
+        if not isinstance(title, str) or not title:
+            title = lines[index] if len(lines) == len(properties) else params.get('message')
+        if not isinstance(title, str) or not title.strip():
+            return None
+        header = field.get('title')
+        hint = f'（{header}）' if isinstance(header, str) and header else ''
+        options = [{'label': r['const'], 'description': r.get('description')} for r in rows]
+        try:
+            args = common.question_arguments('Kimi 提问' + hint + '：' + title, options,
+                native={'multi_select': multiple}, required=key in required, allow_custom=False)
+        except ValueError:
+            return None
+        cards.append((key, args))
+    return cards
+
+
 class _Acp:
     source = 'kimi'
 
@@ -397,6 +456,7 @@ class _Acp:
         self.messages, self.tail, self.pending = queue.Queue(maxsize=1024), deque(maxlen=24), []
         self.next_id, self.session, self.text, self.tools, self.commands, self.config = 0, None, [], {}, set(), []
         self.accept_updates = False
+        self._elicitation_ids = set()
         self.closed = False
         # "Send now": a session/cancel this client sent itself so a note can go out at once.
         self.interrupting = False
@@ -513,7 +573,10 @@ class _Acp:
     def _event(self, event):
         method, params = event['method'], event.get('params') or {}
         if 'id' in event:
-            if method == 'session/request_permission' and (not self.session or params.get('sessionId') == self.session):
+            if (method == 'elicitation/create' and self.source == 'kimi' and self.session
+                    and params.get('sessionId') == self.session and self.accept_updates):
+                self._elicitation(event['id'], params)
+            elif method == 'session/request_permission' and (not self.session or params.get('sessionId') == self.session):
                 result = self._permission(params)
                 self.send({'jsonrpc': '2.0', 'id': event['id'], 'result': result})
             else:
@@ -627,6 +690,58 @@ class _Acp:
                 if header: payload.update(target_agent_id=header[1], target_agent_label=header[2])
         self.emit('tool', **payload)
 
+    def _elicitation(self, request_id, params):
+        origin = params.get('toolCallId')
+        tools = getattr(self, 'tools', {})
+        tool = tools.get(origin, {}) if isinstance(origin, str) else {}
+        cards = _form_cards(params, tool)
+        message = {'jsonrpc': '2.0', 'id': request_id}
+        if not cards or not getattr(self.inbox, 'enabled', False):
+            # Unsupported schemas can use the CLI's own compatibility path.
+            self.send({**message, 'error': {'code': -32601, 'message': 'Unsupported Kimi question schema'}})
+            return
+        if request_id in self._elicitation_ids:
+            return
+        self._elicitation_ids.add(request_id)
+        ownership = {'parent_call_id': origin} if isinstance(origin, str) and 0 < len(origin) <= 300 else {}
+        content = {}
+        for key, args in cards:
+            identity, note = self._wait_reply(args, ownership)
+            if note is None:
+                self.send({**message, 'result': {'action': 'cancel'}})
+                return
+            receipt = {'answer': note['text'], 'from': 'user'}
+            if note.get('skipped'):
+                receipt.update(skipped=True, answered=False)
+            else:
+                # A comma may be part of a label. Never split a submitted string.
+                content[key] = (note.get('selections') or [note['text']]) if args['multi_select'] else note['text']
+            self.emit('input_ack', ids=[note['id']])
+            self.emit('tool', name='ask_user', arguments=args, call_id=identity, status='complete',
+                      result={'ok': True, 'result': receipt}, **ownership)
+        self.send({**message, 'result': {'action': 'accept', 'content': content}})
+
+    def _wait_reply(self, arguments, ownership):
+        identity = 'kimi-ask-' + uuid.uuid4().hex[:12]
+        # Notes queued before this card are follow-ups, never answers.
+        self._queue_notes(self._input())
+        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='waiting', **ownership)
+        held = self.awake is not None and getattr(self.awake, 'active', False)
+        if held: self.awake.release()
+        answer = None
+        try:
+            while self.process.poll() is None:
+                if self.deadline and time.monotonic() > self.deadline: break
+                answer = self._answer_for(identity)
+                if answer is not None: break
+                time.sleep(0.05)
+        finally:
+            if held: self.awake.acquire()
+        if answer is None:
+            self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error',
+                      result={'ok': False, 'error': {'message': 'Kimi 已退出或等待到限。'}}, **ownership)
+        return identity, answer
+
     def _permission(self, params):
         options = [r for r in params.get('options', []) if isinstance(r, dict) and isinstance(r.get('optionId'), str) and isinstance(r.get('name'), str)]
         cancelled = {'outcome': {'outcome': 'cancelled'}}
@@ -644,39 +759,43 @@ class _Acp:
         tool = params.get('toolCall') or {}
         prefix = 'Kimi 提问：' if is_question else 'Kimi 计划审阅：' if is_plan_review else 'Kimi 请求审批：'
         question = prefix + str(tool.get('title') or '请选择')
+        if is_question and isinstance(tool.get('content'), list):
+            for block in tool['content']:
+                content = block.get('content') if isinstance(block, dict) else None
+                if (isinstance(content, dict) and content.get('type') == 'text'
+                        and isinstance(content.get('text'), str) and content['text'].strip()):
+                    question += '\n' + content['text']
         if tool.get('rawInput'):
             question += '\n' + cli_agy.redact(json.dumps(tool['rawInput'], ensure_ascii=False), 1500)
-        arguments, choices = common.acp_choice_card(question, options)
+        # ACP replies contain one opaque optionId. A native qN_skip is a
+        # first-class skip, never a made-up free-text answer or permission.
+        skip = [r for r in options if is_question and r['optionId'].endswith('_skip')]
+        if is_question and (len(skip) > 1 or len({r['optionId'].partition('_')[0] for r in options}) != 1):
+            return cancelled
+        visible = [r for r in options if r not in skip]
+        if not visible:
+            return cancelled
+        arguments, choices = common.acp_choice_card(question, visible)
         if arguments is None:
             self.emit('status', text='Kimi 的问题过长或选项无法区分，已取消选择。')
             return cancelled
-        identity = 'kimi-ask-' + uuid.uuid4().hex[:12]
-        if not is_question:
+        if is_question:
+            arguments.update(interaction_kind='question', required=not skip)
+        else:
             arguments['interaction_kind'] = 'plan_review' if is_plan_review else 'permission'
         origin = tool.get('toolCallId')
         ownership = {'parent_call_id': origin} if isinstance(origin, str) and 0 < len(origin) <= 300 else {}
-        # Notes queued before this question are follow-ups, not authorization
-        # for a permission the user has not yet seen. Preserve them for the
-        # next prompt before displaying this question.
-        self._queue_notes(self._input())
-        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='waiting', **ownership)
-        held = self.awake is not None and getattr(self.awake, 'active', False)
-        if held: self.awake.release()
-        answer = None
-        try:
-            while self.process.poll() is None:
-                if self.deadline and time.monotonic() > self.deadline: break
-                answer = self._answer_for(identity)
-                if answer is not None: break
-                time.sleep(0.05)
-        finally:
-            if held: self.awake.acquire()
+        identity, answer = self._wait_reply(arguments, ownership)
         if answer is None:
-            self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='error', result={'ok': False, 'error': {'message': 'Kimi 已退出或等待到限。'}}, **ownership)
             return cancelled
-        match = choices.get(answer['text'].strip())
+        skipped = bool(skip and answer.get('skipped'))
+        match = skip[0] if skipped else choices.get(answer['text'].strip())
         self.emit('input_ack', ids=[answer['id']])
-        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete', result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user', 'accepted':match is not None}}, **ownership)
+        receipt = {'answer': answer['text'], 'from': 'user', 'accepted': match is not None}
+        if skipped:
+            receipt.update(skipped=True, answered=False)
+        self.emit('tool', name='ask_user', arguments=arguments, call_id=identity, status='complete',
+                  result={'ok': True, 'result': receipt}, **ownership)
         if not match:
             self.emit('status', text='Kimi ACP 此问题只接受列出的选项；本次自由文本未被当作授权，已取消选择。')
             return cancelled
@@ -774,7 +893,9 @@ def _run(request, emit, item, inbox=None, rules='', awake=None, linked=None, pro
         try:
             if probe_timeout is not None:
                 client.deadline = time.monotonic() + probe_timeout
-            hello = client.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}, 'clientInfo': {'name': 'ModelWorkbench', 'version': '1'}})
+            hello = client.request('initialize', {'protocolVersion': 1,
+                'clientCapabilities': _client_capabilities(getattr(client.inbox, 'enabled', False)),
+                'clientInfo': {'name': 'ModelWorkbench', 'version': '1'}})
             capabilities = hello.get('agentCapabilities') or {}
             if hello.get('protocolVersion') != 1:
                 raise KimiError('Kimi ACP 协议版本不匹配。')

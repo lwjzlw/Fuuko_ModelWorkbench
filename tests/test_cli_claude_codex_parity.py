@@ -77,7 +77,8 @@ class NativeSourceTests(unittest.TestCase):
         self.assertEqual([r['kind'] for r in providers.providers() if r['id']=='claude_cli'], ['api'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows MSIX discovery')
-    def test_codex_desktop_fallback_only_when_path_missing_and_caches(self):
+    @patch.object(cli_codex.local_settings, 'codex_cli_path', return_value='')
+    def test_codex_desktop_fallback_only_when_path_missing_and_caches(self, _path):
         with patch.object(cli_codex, '_DESKTOP_CACHE', {'at':0,'command':None}), \
                 patch.object(cli_codex, 'CODEX_COMMAND', None), \
                 patch.dict(os.environ, {'MODELWORKBENCH_CODEX_CLI':'1'}), \

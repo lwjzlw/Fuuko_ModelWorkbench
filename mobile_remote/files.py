@@ -94,7 +94,7 @@ def _decode(raw):
 
 
 def read(raw, project_root, messages=None, extract_document=None):
-    target = resolve(raw, project_root, messages)
+    target = raw if isinstance(raw, Path) else resolve(raw, project_root, messages)
     ext, stat = target.suffix.lower(), target.stat()
     info = {'name': target.name, 'path': str(target), 'size': stat.st_size, 'mime': mime_of(target),
             'modified': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), 'truncated': False, 'warning': '',
@@ -139,7 +139,7 @@ class Tickets:
     def __init__(self, now=time.monotonic):
         self.now, self.items, self.lock = now, {}, threading.Lock()
 
-    def issue(self, target):
+    def issue(self, target, *, single=False):
         target = Path(target)
         if target.stat().st_size > MAX_RAW:
             raise FileError(413, '文件超过 200 MiB，请在电脑上查看。')
@@ -149,7 +149,7 @@ class Tickets:
             self.items = {k: v for k, v in self.items.items() if v[1] > moment}
             while len(self.items) >= 500:
                 self.items.pop(next(iter(self.items)))
-            self.items[ticket] = (target.parent, moment + TICKET_SECONDS)
+            self.items[ticket] = (target.parent, moment + TICKET_SECONDS, target if single else None)
         return ticket
 
     def open(self, ticket, relative):
@@ -165,6 +165,8 @@ class Tickets:
             target = root.joinpath(*parts).resolve(strict=True)
         except (OSError, RuntimeError):
             raise FileError(404, '文件不存在。') from None
+        if entry[2] is not None and target != entry[2]:
+            raise FileError(404, '此链接只允许查看所选文件。')
         if not target.is_relative_to(root) or not target.is_file() or target.stat().st_size > MAX_RAW:
             raise FileError(404, '文件不存在。')
         return target

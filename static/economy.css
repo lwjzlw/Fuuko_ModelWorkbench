@@ -1,0 +1,111 @@
+/* The cost ledger opens above the director editor without discarding its draft. */
+#teamDirectorDialog .dialog-heading { display:flex;align-items:center;gap:8px;flex-wrap:wrap }
+#teamDirectorDialog .dialog-heading h2 { margin-right:auto }
+.director-links,.team-economy-entry {display:flex;align-items:center;gap:8px}
+.director-links button,.team-economy-entry button {font-size:12px;min-height:30px;white-space:nowrap;padding:5px 10px}
+.team-economy-entry {margin-bottom:12px;flex-wrap:wrap}
+.team-economy-entry .field-hint {margin:0;flex:1 1 200px}
+#teamEconomyDialog {
+  --ec-soft:color-mix(in srgb,var(--fg) 4%,transparent);
+  --ec-strong:color-mix(in srgb,var(--fg) 75%,var(--accent));
+  width:min(940px,calc(100vw - 24px));max-width:none;max-height:calc(100dvh - 24px);
+  height:min(700px,calc(100dvh - 48px));padding:18px 22px 20px;
+  color:var(--fg);overflow:hidden;line-height:1.5;font-size:13px;font-variant-numeric:tabular-nums
+}
+#teamEconomyDialog[open] {display:flex;flex-direction:column}
+#teamEconomyDialog .dialog-heading {display:flex;align-items:center;margin-bottom:10px;gap:8px;flex:none}
+#teamEconomyDialog .dialog-heading h2 {margin:0;font-size:19px;white-space:nowrap}
+#teamEconomyDialog .ec-project {font-size:12px;color:var(--text-2);margin-right:auto;max-width:50%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#teamEconomyDialog .icon-button {flex:none}
+#teamEconomyDialog button {font-size:13px;white-space:nowrap}
+#teamEconomyDialog :is(button,input,select,textarea):focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+.ec-nav {display:flex;flex:none;gap:2px;overflow:auto;border-bottom:1px solid var(--line);scrollbar-width:thin}
+.ec-tab {border:0;background:none;padding:9px 14px 10px;font-weight:500;color:var(--text-2);border-bottom:2px solid transparent}
+.ec-tab:hover {background:var(--ec-soft)}
+.ec-tab[aria-pressed=true] {color:var(--fg);font-weight:600;border-color:var(--accent)}
+#teamEconomyDialog .ec-tab:focus-visible {outline-offset:-3px}
+.ec-notice {flex:none;color:var(--text-2);margin:12px 0 0;max-height:16dvh;overflow:auto;overflow-wrap:anywhere}
+.ec-error {color:var(--danger,#b6483b)}
+.ec-body {overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;min-height:0;flex:1;padding:16px 4px 12px;scroll-padding:12px;overflow-wrap:anywhere}
+.ec-heading {display:flex;align-items:center;gap:8px;margin:18px 0 10px;flex-wrap:wrap}
+.ec-heading:first-child {margin-top:0}
+.ec-heading h3 {font-size:15px;font-weight:600;margin:0 auto 0 0;color:var(--ec-strong)}
+#teamEconomyDialog .ec-heading select {width:auto;max-width:100%;height:32px;margin:0;font-size:13px;padding:4px 8px}
+.ec-note,.ec-warning {font-size:13px;line-height:1.65;color:var(--text-2);margin:6px 0 12px}
+.ec-warning {color:var(--wait);margin:6px 0 0}
+.ec-summary {border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:10px}
+.ec-summary .ec-heading {margin-bottom:6px}
+.ec-summary .ec-heading h3 {font-size:13px;color:var(--text-2);font-weight:500}
+.ec-summary progress {display:block;background:var(--ec-soft);appearance:none;width:100%;height:5px;margin-top:10px;border-radius:4px;overflow:hidden}
+.ec-summary progress::-webkit-progress-bar {background:transparent}
+.ec-summary progress::-webkit-progress-value {background:color-mix(in srgb,var(--accent) 80%,transparent);border-radius:4px}
+.ec-totals {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0}
+.ec-totals dt {font-size:12px;color:var(--text-2);margin:0}
+.ec-totals dd {font-size:19px;font-weight:550;line-height:1.4;margin:4px 0 0}
+.ec-totals>div:last-child dd {color:var(--accent)}
+.ec-cash-totals {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:10px}
+.ec-cash-totals .ec-summary {display:grid;align-content:start;margin:0}
+.ec-cash-totals span,.ec-count {font-size:12px;color:var(--text-2)}
+.ec-cash-totals strong {color:var(--accent);font-size:19px;font-weight:550}
+.ec-cash-totals small {font-size:12px}
+.ec-filters {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) auto auto;gap:12px;align-items:end;margin-bottom:12px}
+.ec-filters .ec-count {align-self:end;padding:8px 0}
+.ec-prices .ec-table {max-height:min(370px,44dvh)}
+.ec-prices .ec-table th {position:sticky;top:0;background:var(--panel,var(--bg));box-shadow:0 1px var(--line)}
+.ec-prices .ec-table td:nth-last-child(2) {min-width:9em}
+.ec-special {border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.ec-special:not([hidden]) {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ec-special .ec-note {margin:0;flex:1 1 220px;color:var(--fg)}
+.ec-tariff-wrap {flex:1 1 100%;min-width:0}
+.ec-tariff {display:grid;gap:4px}
+.ec-tariff small {font-size:12px;color:var(--text-2)}
+.ec-tariff .ec-usage span {padding:4px 0;border-top:1px solid var(--line)}
+.ec-tariff .ec-table {margin-top:5px}
+.ec-tariff .ec-table :is(th,td) {padding:6px 8px;font-size:12px;min-width:0;white-space:nowrap}
+.ec-table {overflow:auto;max-width:100%;border:1px solid var(--line);border-radius:10px;scrollbar-width:thin}
+.ec-table table {border-spacing:0;width:100%;font-size:13px;text-align:left;line-height:1.45}
+.ec-table th,.ec-table td {padding:10px;vertical-align:middle;min-width:4.6em}
+.ec-table th {background:var(--ec-soft);color:var(--text-2);white-space:nowrap;font-weight:500;font-size:12px}
+.ec-table tr+tr td {border-top:1px solid var(--line)}
+.ec-table tbody tr:hover {background:var(--ec-soft)}
+.ec-table td:first-child {min-width:9em;max-width:20em}
+.ec-table td:has(.ec-actions) {min-width:7em}
+.ec-table td .ec-actions {justify-content:flex-start;gap:4px}
+.ec-table .ec-pair {display:grid;gap:3px}
+.ec-pair small {color:var(--text-2);font-size:12px}
+.ec-pair .ec-expired {color:var(--wait)}
+.ec-previous>summary {padding:12px 2px;cursor:pointer;color:var(--text-2)}
+.ec-usage {font-size:12px;line-height:1.6;color:var(--text-2)}
+.ec-usage summary {cursor:pointer;color:var(--ec-strong)}
+.ec-usage span {display:block;user-select:text}
+.ec-table .caption-button,.ec-heading .caption-button {color:var(--accent);padding:3px 4px}
+.ec-form {max-width:760px;margin:auto}
+.ec-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;margin:18px 0}
+.ec-field {display:grid;gap:5px;font-size:13px;color:var(--text-2);align-content:start}
+.ec-field[hidden] {display:none}
+#teamEconomyDialog .ec-field .text-input,.ec-import .text-input {color:var(--fg);width:100%;margin:0;font-size:14px;padding:7px 10px;min-width:0;max-width:100%;text-overflow:ellipsis}
+#teamEconomyDialog .ec-field .text-input:disabled,#teamEconomyDialog .ec-field .text-input:read-only:not(select) {color:var(--text-2)}
+.ec-wide {grid-column:1/-1}
+.ec-actions {display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap}
+.ec-import {grid-template-columns:minmax(0,1fr);gap:10px}
+.ec-import>code {color:var(--text-2);font-size:12px;user-select:all}
+.ec-import>textarea {font-family:ui-monospace,monospace;line-height:1.5;resize:vertical}
+.ec-import>button {justify-self:start}
+@media(max-width:610px){
+  #teamEconomyDialog {padding:12px 10px;height:calc(100dvh - 24px)}
+  .ec-tab {padding:8px}
+  .ec-grid {grid-template-columns:minmax(0,1fr);gap:10px}
+  .ec-filters {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .ec-filters button {justify-self:end}
+  .ec-totals {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .ec-totals dd {font-size:16px}
+  .ec-summary {padding:10px}
+  #teamEconomyDialog .dialog-heading h2 {font-size:17px}
+  .ec-heading {gap:5px}
+}
+@media(max-width:470px){
+  .director-links {order:3;width:100%}
+  .director-links button {flex:1;font-size:12px}
+  #teamEconomyDialog .ec-nav {display:flex;flex-wrap:wrap}
+  #teamEconomyDialog .ec-nav .ec-tab {flex:auto}
+}

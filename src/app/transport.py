@@ -665,7 +665,17 @@ class _WorkbenchSessionServices:
         return normalize_usage(raw, protocol)
 
     def sanitize_usage(self, raw):
-        return sanitize_usage(raw)
+        clean = sanitize_usage(raw)
+        # Only an explicit paid amount and unit are a receipt. Never infer prices
+        # from token counts, cash from subscriptions, or units from a hostname.
+        paid = raw.get('confirmed_cost') if isinstance(raw,dict) else None
+        if isinstance(paid,dict):
+            amount = paid.get('amount')
+            unit = paid.get('currency') or paid.get('unit')
+            if (type(amount) in (int,float) and 0 <= amount <= 10**9 and isinstance(unit,str)
+                    and re.fullmatch(r'[A-Za-z]{3}|点数?|credits|tokens',unit)):
+                clean['confirmed_cost'] = {'amount':amount,'currency':unit}
+        return clean
 
     def reset_delta_preview(self):
         return _reset_delta_preview()

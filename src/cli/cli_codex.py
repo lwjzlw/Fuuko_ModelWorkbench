@@ -23,11 +23,12 @@ import cli_links
 import cli_rules
 import cli_adapter_common as common
 import codex_history
+import local_settings
 from cli_gateway import Gateway
 
 PROTOCOL = 'cli_codex'
 LABEL = 'Codex CLI'
-CLIENT_VERSION = '0.7.0'
+CLIENT_VERSION = '0.7.4'
 SUPPORTS_INPUT = True
 SUPPORTS_IMAGES = True
 SEND_NOW_MODE = 'steer'
@@ -75,6 +76,12 @@ def find_codex():
         return list(CODEX_COMMAND)
     if os.environ.get('MODELWORKBENCH_CODEX_CLI', '').strip() == '0':
         return None
+    configured = local_settings.codex_cli_path()
+    if configured:
+        exe = Path(configured)
+        if not exe.is_absolute() or (os.name == 'nt' and exe.suffix.lower() != '.exe'):
+            return None
+        return [str(exe)] if exe.is_file() and os.access(exe, os.X_OK) else None
     found = shutil.which('codex.exe') or shutil.which('codex')
     if found and (os.name != 'nt' or Path(found).suffix.lower() == '.exe'):
         return [found]
@@ -428,6 +435,7 @@ class RPC:
         self.process, self.notify, self.approval = process, notify, approval
         self.sequence = 0
         self.responses = {}
+        self.question_requests = set()
 
     def dispatch(self, event):
         if event is None:
@@ -437,6 +445,10 @@ class RPC:
         if event.get('_idle'):
             return
         if 'method' in event and 'id' in event:
+            if event['method'] == 'item/tool/requestUserInput':
+                if event['id'] in self.question_requests:
+                    return
+                self.question_requests.add(event['id'])
             response = self.approval(event['method'], event.get('params') or {})
             self.process.send({'id': event['id'], **response})
         elif 'id' in event:
@@ -479,15 +491,16 @@ class AsyncQuestions:
             return
         self.seen.add(key)
         rows = item.get('questions')
+        if isinstance(rows, list) and any(isinstance(q, dict) and q.get('isSecret') for q in rows):
+            # The Markdown fallback may repeat the secret question too.
+            self.emit('status', text='Codex 要求秘密输入，已跳过会保存答案的普通问答卡。')
+            return
         questions = []
         for q in rows if isinstance(rows, list) else []:
             if not isinstance(q, dict) or not isinstance(q.get('title'), str) or not q['title'].strip():
                 continue
-            if q.get('isSecret'):
-                continue
             choices = q.get('options')
-            questions.append(cli_claude.question_arguments(
-                q['title'].strip(), choices if isinstance(choices, list) else []))
+            questions.append(common.question_arguments(q['title'].strip(), choices, native=q, required=False))
         # item.text is the CLI's Markdown fallback, often the same list of choices.
         # Never turn a regular message containing a list into an interactive card.
         text = '\n\n'.join('\n'.join([q['question'], *('- ' + s for s in q['options'])])
@@ -515,7 +528,14 @@ class AsyncQuestions:
         if not self.cards or self.sent or note.get('question_id') != self.cards[0]['call_id']:
             return None
         self.sent = note
-        question = self.cards[0]['arguments']['question']
+        args = self.cards[0]['arguments']
+        if note.get('skipped') and not args['required']:
+            # Notifications have no mandatory response channel. Dismiss only
+            # this card without creating an empty steer or another model turn.
+            self.emit('input_ack', ids=[note['id']])
+            self.acknowledge([note['id']])
+            return None
+        question = args['question']
         # Quote the question separately so even a free-text answer is unambiguous.
         return {**note, 'text': '回答 Codex 提问：' + json.dumps(
             {'question': question, 'answer': note['text']}, ensure_ascii=False)}
@@ -523,8 +543,9 @@ class AsyncQuestions:
     def acknowledge(self, ids):
         if self.sent and self.sent['id'] in ids:
             card = self.cards.popleft()
-            self.emit('tool', status='complete', **card,
-                      result={'ok': True, 'result': {'answer': self.sent['text'], 'from': 'user'}})
+            receipt = ({'answered': False, 'skipped': True} if self.sent.get('skipped')
+                       else {'answer': self.sent['text'], 'from': 'user'})
+            self.emit('tool', status='complete', **card, result={'ok': True, 'result': receipt})
             self.sent = None
             if self.cards:
                 self.show()
@@ -552,7 +573,7 @@ class Turn:
         self.streamed = []
         self.image_paths = []
         self.error = ''
-        self.usage = {}
+        self.reset_usage()
         self.command = ''
         self.thread_id = None
         self.children = {}
@@ -562,6 +583,50 @@ class Turn:
         self.completed_tools = set()
         self.thought = common.ThoughtTracker(emit)  # the reasoning summary Codex shows its own user
         self.quiet_since = self.thought.clock()  # last visible output of the main thread
+
+    def reset_usage(self):
+        self.usage = {}
+        self._usage_base = {}
+        self._usage_counts = {}
+
+    def update_usage(self, snapshot):
+        """Convert thread counters to this turn's spend, including intermediate tool steps."""
+        if not isinstance(snapshot, dict):
+            return
+        total, last = snapshot.get('total'), snapshot.get('last')
+        counts = self._usage_counts
+        for key in ('inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'reasoningOutputTokens'):
+            current = total.get(key) if isinstance(total, dict) else None
+            recent = last.get(key) if isinstance(last, dict) else None
+            has_last = type(recent) is int and recent >= 0
+            if type(current) is int and current >= 0:
+                # The first total includes all previous turns. Anchor at total - last;
+                # subsequent deltas also cover missing notifications. A steer can
+                # repeat the same snapshot, and stale snapshots must not undo spend.
+                if key not in self._usage_base:
+                    self._usage_base[key] = current - (recent if has_last and recent <= current else 0)
+                delta = current - self._usage_base[key]
+                if delta > 0 or (delta == 0 and has_last and recent == 0):
+                    counts[key] = max(counts.get(key, delta), delta)
+            elif has_last and key not in self._usage_base:
+                # Legacy last-only events lack a reliable response ID. Keep the
+                # latest snapshot instead of charging notification replays.
+                counts[key] = recent
+        if not counts:
+            return
+        details = {}
+        if 'cachedInputTokens' in counts:
+            details['cached_tokens'] = counts['cachedInputTokens']
+        if 'cacheWriteInputTokens' in counts:
+            details['cache_write_tokens'] = counts['cacheWriteInputTokens']
+        if 'inputTokens' in counts:
+            self.usage['input_tokens'] = counts['inputTokens']
+        if 'outputTokens' in counts:
+            self.usage['output_tokens'] = counts['outputTokens']
+        if details:
+            self.usage['input_tokens_details'] = details
+        if 'reasoningOutputTokens' in counts:
+            self.usage['output_tokens_details'] = {'reasoning_tokens': counts['reasoningOutputTokens']}
 
     def tool_progress(self, thread, item_id, kind, origin, **updates):
         identity = self.call_id(thread, item_id)
@@ -690,14 +755,20 @@ class Turn:
                 return {'error': {'code': -32602, 'message': 'Codex 提问题号重复。'}}
             for question in questions:
                 options = question.get('options')
-                rows = [x for x in options if isinstance(x, dict) and isinstance(x.get('label'), str)] if isinstance(options, list) else []
-                choices = [x['label'] for x in rows]
-                title = question['question']
-                descriptions = [x['label'] + '：' + str(x['description']) for x in rows if x.get('description')]
-                answer = self.host.ask('\n'.join(['Codex：' + title, *descriptions]), choices, origin)
+                try:
+                    answer = self.host.ask('Codex：' + question['question'], options, origin,
+                                           native=question, allow_custom=question.get('isOther') is not False,
+                                           required=params.get('isBlocking') is not False, structured=True)
+                except ValueError as error:
+                    return {'error': {'code': -32602, 'message': str(error)}}
                 if answer is None:
                     return {'error': {'code': -32000, 'message': '用户回答不可用；请继续遵守既有权限。'}}
-                answers[question['id']] = {'answers': [answer]}
+                values = list(answer.get('selections') or [])
+                if answer.get('custom'):
+                    values.append(answer['custom'])
+                if not values and not answer.get('skipped'):
+                    values = [answer['text']]
+                answers[question['id']] = {'answers': values}
             return {'result': {'answers': answers}}
         return {'error': {'code': -32601, 'message': '工作台尚未实现此 Codex 宿主请求；未自动批准。'}}
 
@@ -867,11 +938,9 @@ class Turn:
                             self.image_paths.append(item['savedPath'])
                 self.emit('tool', **event, **origin, **target)
         elif method == 'thread/tokenUsage/updated':
-            usage = (params.get('tokenUsage') or {}).get('last') or {}
-            self.usage = {'input_tokens': usage.get('inputTokens', 0), 'output_tokens': usage.get('outputTokens', 0),
-                          'input_tokens_details': {'cached_tokens': usage.get('cachedInputTokens', 0)}}
-            if type(usage.get('reasoningOutputTokens')) is int:
-                self.usage['output_tokens_details'] = {'reasoning_tokens': usage['reasoningOutputTokens']}
+            # thread/resume can replay the previous turn before turn/start replies.
+            if not self.done and (self.turn_id or not message_turn):
+                self.update_usage(params.get('tokenUsage'))
         elif method == 'turn/completed':
             self.thought.finish()
             turn = params.get('turn') or {}
@@ -935,7 +1004,7 @@ def drive_turns(rpc, state, host, session, effort, timeout):
             state.final.clear()
             state.streamed.clear()
             state.image_paths.clear()
-            state.usage = {}
+            state.reset_usage()
             call = {'threadId': session, 'input': steer_input(batch)}
             if effort:
                 call['effort'] = effort

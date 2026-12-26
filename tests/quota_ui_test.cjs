@@ -10,6 +10,7 @@ const output = env.outputDir('quota-ui');
 const token = 'isolated-browser-fixture-token';
 const evidence = {checks: [], errors: [], externalRequests: [], passed: false};
 let browser, server, origin, posts = [];
+let imageThreshold = 50, includeImage = false;
 let cached = false, busyNext = false, collapsed = [], inflight = 0, maxInflight = 0;
 
 function member(id, label) { return {id, label}; }
@@ -26,6 +27,11 @@ function micu(status) {
 }
 function payload(errorRound) {
   return {updated_at: '2026-11-03T13:36:32+08:00', accounts: [
+    ...(includeImage ? [account(['laozhang_image_quota'], ['老张 API（生图）'], 'api.laozhang.ai', 'laozhang_image',
+      {id: 'laozhang_image_quota', status: 'ok', kind: 'balance', scope: 'account',
+        balance: {amount: 2, unit: 'USD'}, used: {amount: 7.5, unit: 'USD'}, remaining_images: 40,
+        threshold_images: imageThreshold, low_balance: 40 < imageThreshold,
+        extra: ['约还能生成 40 张', '近期 5 张，平均 $0.0500/张']})] : []),
     account(['claude', 'grok', 'gemini'], ['Micu · Claude', 'Micu · Grok', 'Micu · Gemini'],
       'www.micuapi.ai', 'relay', micu(errorRound ? 'unauthorized' : 'ok')),
     account(['r-max','r-max-api'], ['4Router · ClaudeMax','4Router · API'], '4router.net', 'relay',
@@ -94,6 +100,11 @@ function reply(res, body, code = 200) {
         req.on('data', data => raw += data);
         req.on('end', () => {
           const body = JSON.parse(raw);
+          if (body.action === 'laozhang_threshold') {
+            imageThreshold = body.threshold_images;
+            posts.push(body);
+            return reply(res, {threshold_images: imageThreshold});
+          }
           if (body.action === 'collapse') {
             collapsed = collapsed.filter(key => key !== body.key).concat(body.collapsed ? [body.key] : []);
             posts.push(body);
@@ -109,6 +120,7 @@ function reply(res, body, code = 200) {
       }
       if (req.method !== 'GET') return reply(res, {error: 'Unexpected mutation'}, 400);
       if (route === '/api/bootstrap') return reply(res, {
+        laozhang_threshold_images: imageThreshold,
         providers: [{id: 'ordinary-fixture', label: '普通聊天来源', configured: true,
           model: 'ordinary-chat-model', models: []}], projects: [],
         default_provider: 'ordinary-fixture', default_model: 'ordinary-chat-model', default_mode: 'full'});
@@ -123,6 +135,9 @@ function reply(res, body, code = 200) {
       '/work_map.js': 'work_map.js', '/shell.js': 'shell.js', '/handoff.js': 'handoff.js',
       '/memory_lifecycle.js': 'memory_lifecycle.js', '/project_team.js': 'project_team.js',
       '/style.css': 'style.css', '/logo.png': 'logo.png'};
+    if (/^\/[a-z_-]+\.css$/.test(route) && fs.existsSync(path.join(app, 'static', route.slice(1)))) {
+      files[route] = route.slice(1);
+    }
     if (!files[route]) { res.writeHead(404); return res.end(); }
     const mime = route.endsWith('.js') ? 'text/javascript' : route.endsWith('.css') ? 'text/css'
       : route.endsWith('.png') ? 'image/png' : 'text/html';
@@ -277,6 +292,39 @@ function reply(res, body, code = 200) {
   assert.equal(posts.length, before, 'reopening with a cache does not probe upstream');
   assert.equal(await page.locator('#quotaStatus').innerText(), '打开显示上次结果，刷新才查询。');
   evidence.checks.push('已有缓存时重开面板不联网');
+  await page.locator('[data-close-dialog="quotaDialog"]').click();
+  includeImage = true;
+  await env.menuClick(page,'#openQuota');
+  const imageCard = page.locator('.quota-card[data-key="account|laozhang_image_quota"]');
+  await imageCard.waitFor();
+  assert.equal(posts.length, before);
+  assert.equal(await imageCard.getAttribute('data-level'), 'low');
+  const imageText = await imageCard.innerText();
+  for (const label of ['账户余额', '$2.00', '累计已用 $7.50', '约还能生成 40 张', '平均 $0.0500/张', '低于 50 张'])
+    assert(imageText.includes(label), imageText);
+  assert((await page.locator('#quotaAttention').innerText()).includes('老张 API（生图） 约还能生成 40 张'));
+  await imageCard.scrollIntoViewIfNeeded();
+  await imageCard.screenshot({path: path.join(output, 'image-alert.png')});
+  await page.locator('[data-close-dialog="quotaDialog"]').click();
+  await page.locator('#configure').evaluate(b => b.click());
+  await page.locator('#laozhangAlerts > summary').click();
+  const input = page.locator('#laozhangThreshold');
+  const save = page.locator('#laozhangAlerts button');
+  assert.equal(await input.inputValue(), '50');
+  await input.fill('0'); await save.click();
+  assert.equal(posts.length, before);
+  await input.fill('40'); await save.click();
+  await page.locator('#laozhangAlerts [role=status]', {hasText:'已保存'}).waitFor();
+  assert.deepEqual(posts.at(-1), {action:'laozhang_threshold',threshold_images:40});
+  await page.locator('#laozhangAlerts').screenshot({path: path.join(output, 'image-settings.png')});
+  await page.keyboard.press('Escape');
+  await env.menuClick(page,'#openQuota');
+  await page.waitForFunction(() => !quotaState.loading && document.querySelector('.quota-card[data-key="account|laozhang_image_quota"]')?.dataset.level === 'unknown');
+  assert(!(await page.locator('#quotaAttention').innerText()).includes('老张'));
+  assert.equal(posts.length, before + 1, 'changing preferences does not probe');
+  await imageCard.locator('[data-quota-refresh]').click(); await page.waitForFunction(() => !quotaState.pending.size);
+  assert.deepEqual(posts.at(-1), {action: 'refresh', ids: ['laozhang_image_quota']});
+  evidence.checks.push('老张余额、已用、张数与红色提醒，设置校验和修改阈值，单独刷新');
   await page.route('**/api/quota', route => route.fulfill({status: 503, contentType: 'application/json', body: JSON.stringify({error: '模拟网络异常'})}));
   await page.locator('#refreshQuota').click(); await page.waitForFunction(() => !quotaState.pending.size);
   assert.match(await page.locator('#quotaStatus').innerText(), /刷新未完成：模拟网络异常/);

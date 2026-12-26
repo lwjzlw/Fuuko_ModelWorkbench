@@ -160,8 +160,9 @@ class AutoMemory:
         return found
 
     def _batch(self,force=False):
+        from providers import muted_sources
         settings=memory_settings.read(self.store.data_dir);now_seconds=time.time()
-        cli_sources=self._cli_sources()
+        skipped_sources=self._cli_sources() | muted_sources(self.store.data_dir)
         with self.store._connection() as db:
             groups=db.execute('''SELECT c.id AS chat_id,c.project_id,m.provider,m.model,max(m.updated_at) AS latest,max(m.sequence) AS seq,
                 COALESCE(s.sequence,0) AS cursor FROM messages m JOIN chats c ON c.id=m.chat_id JOIN projects p ON p.id=c.project_id
@@ -170,7 +171,7 @@ class AutoMemory:
                 GROUP BY c.id,m.provider,m.model HAVING max(m.sequence)>COALESCE(s.sequence,0) ORDER BY latest''').fetchall()
             for group in groups:
                 if self.stop_event.is_set():return None
-                if group['provider'] in cli_sources:continue
+                if group['provider'] in skipped_sources:continue
                 try:latest=datetime.fromisoformat(group['latest'].replace('Z','+00:00')).timestamp()
                 except ValueError:continue
                 if not force and now_seconds-latest<settings['idle_seconds']:continue

@@ -40,6 +40,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import cli_adapter_common
+from cli_adapter_common import question_arguments
 import cli_agy
 import cli_links
 import cli_rules
@@ -584,6 +585,7 @@ class _Mapper:
         self.results = 0
         self.finals = []  # One per CLI turn; a late supplement adds a turn.
         self.usage = {}
+        self.cost_estimates = []
         self.turns = 0
         self.model = ''
         self.text = []
@@ -641,6 +643,9 @@ class _Mapper:
             self.results += 1
             if isinstance(event.get('result'), str) and event['result'].strip():
                 self.finals.append(event['result'])
+            cost = event.get('total_cost_usd')
+            if type(cost) in (int,float) and 0 <= cost <= 10**9:
+                self.cost_estimates.append(cost)
             usage = _usage_raw(event.get('usage'))
             for name, value in (usage or {}).items():
                 self.usage[name] = self.usage.get(name, 0) + value
@@ -988,15 +993,6 @@ def _short(value, limit):
     return _clip(redact(text, limit * 2), limit)
 
 
-def question_arguments(question, options, interaction_kind='question'):
-    """A button sends its caption verbatim. Never turn a clipped label into an answer."""
-    labels = [s.strip() for s in options if isinstance(s, str) and s.strip() and '\x00' not in s]
-    if len(labels) > 30 or any(len(s) > 2000 for s in labels) or sum(map(len, labels)) > 12000:
-        question += '\n选项过长，请在下方直接输入回答。\n' + '\n'.join(labels)
-        labels = []
-    return {'question': _clip(question, 4000), 'options': labels, 'interaction_kind': interaction_kind}
-
-
 class _Host:
     """Answers Claude Code's control requests; asks the human through the ask_user card when needed.
 
@@ -1012,6 +1008,7 @@ class _Host:
         self.always = False
         self.alive, self.sleep = alive, sleep
         self.asked = 0
+        self.question_requests = set()
         self.suspended_question = None
         self.notes_sent = 0
 
@@ -1057,8 +1054,9 @@ class _Host:
                 return None
             self.sleep(POLL_SECONDS)
 
-    def ask(self, question, options, origin=None, *, interaction_kind='question'):
-        """One ask_user card; returns the answer text, or None when nobody can answer."""
+    def ask(self, question, options, origin=None, *, interaction_kind='question', native=None,
+            allow_custom=True, required=True, structured=False):
+        """Return one fresh text or structured reply, or None when nobody can answer."""
         if not self.interactive:
             return None
         self.asked += 1
@@ -1066,7 +1064,8 @@ class _Host:
         origin = origin or {}
         if origin.get('agent_id'):
             question = '子代理 ' + origin['agent_id'] + ' · ' + question
-        arguments = question_arguments(question, options, interaction_kind)
+        arguments = question_arguments(question, options, interaction_kind, native=native,
+                                       allow_custom=allow_custom, required=required)
         # A queued supplement (even "允许") predates this question and cannot
         # authorize it. Preserve it for normal delivery after the fresh answer.
         pending_notes = self.inbox.take()
@@ -1088,9 +1087,12 @@ class _Host:
                       result={'ok': False, 'error': {'code': 'cli_exited', 'message': 'CLI 已结束，未等到回答。'}})
             return None
         self.emit('input_ack', ids=[answer['id']])
+        receipt = {'answer': answer['text'], 'from': 'user'}
+        if answer.get('skipped'):
+            receipt.update(skipped=True, answered=False)
         self.emit('tool', name='ask_user', arguments=arguments, call_id=call_id, status='complete', **origin,
-                  result={'ok': True, 'result': {'answer': answer['text'], 'from': 'user'}})
-        return answer['text']
+                  result={'ok': True, 'result': receipt})
+        return answer if structured else answer['text']
 
     # -- control requests
     def handle(self, event):
@@ -1107,6 +1109,9 @@ class _Host:
         if isinstance(tool_use, str) and tool_use:
             origin['related_call_id'] = 'cc-' + tool_use[:64]
         if tool == 'AskUserQuestion':
+            if request_id in self.question_requests:
+                return None
+            self.question_requests.add(request_id)
             return _success(request_id, self._questions(payload, origin))
         return _success(request_id, self._permission(tool, payload, request, origin))
 
@@ -1114,25 +1119,27 @@ class _Host:
         questions = payload.get('questions') if isinstance(payload.get('questions'), list) else []
         if not self.interactive:
             return _deny('这次运行无法向用户提问；请按合理假设继续，并在最终回答里说明这些假设。')
+        if not 1 <= len(questions) <= 8 or any(
+                not isinstance(q, dict) or not isinstance(q.get('question'), str) or not q['question'].strip()
+                or q.get('isSecret') for q in questions):
+            return _deny('提问内容无效或需要秘密输入，无法使用普通问答卡。')
+        if len({q['question'] for q in questions}) != len(questions):
+            return _deny('题干重复，Claude Code 无法按题干区分回答。请换用不同题干。')
         answers = {}
-        for item in questions[:8]:
-            if not isinstance(item, dict) or not isinstance(item.get('question'), str):
-                continue
-            labels = [option.get('label') for option in item.get('options') or []
-                      if isinstance(option, dict) and isinstance(option.get('label'), str)]
-            details = [f'{option["label"]}：{option["description"]}' for option in item.get('options') or []
-                       if isinstance(option, dict) and isinstance(option.get('label'), str)
-                       and isinstance(option.get('description'), str) and option['description'].strip()]
-            text = ('Claude Code 提问' + (f'（{item["header"]}）' if isinstance(item.get('header'), str) else '') + '：'
-                    + item['question'] + ('\n' + '\n'.join(details) if details else '')
-                    + ('\n（可多选，用逗号分隔）' if item.get('multiSelect') is True else ''))
-            answer = self.ask(text, labels, origin)
+        for i, item in enumerate(questions, 1):
+            index = f' {i}/{len(questions)}' if len(questions) > 1 else ''
+            header = f'（{item["header"]}）' if isinstance(item.get('header'), str) else ''
+            text = 'Claude Code 提问' + index + header + '：' + item['question']
+            answer = self.ask(text, item.get('options'), origin, native=item, structured=True)
             if answer is None:
                 return _deny('Claude Code 已结束或无法等待用户回答。')
-            answers[item['question']] = answer
-        if not answers:
-            return _deny('提问内容无效。')
-        return {'behavior': 'allow', 'updatedInput': {**payload, 'answers': answers}}
+            # AskUserQuestionInput.answers is keyed by the *unmodified* question text.
+            # The installed SDK declares comma-separated strings, not JSON arrays.
+            answers[item['question']] = answer['text']
+        updated = {**payload, 'answers': answers}
+        # A freeform response overrides the whole answer map in the native tool.
+        updated.pop('response', None)
+        return {'behavior': 'allow', 'updatedInput': updated}
 
     def _permission(self, tool, payload, request, origin=None):
         if self.mode != 'full':
@@ -1504,7 +1511,10 @@ def _finish(mapper, code, stderr, model, emit):
     result = mapper.result if isinstance(mapper.result, dict) else {}
     raw_usage = dict(mapper.usage) if any(mapper.usage.values()) else None
     if raw_usage:
-        emit('usage', raw=raw_usage, protocol='anthropic', step=1)
+        # The CLI quotes API-equivalent cost, also for subscriptions. It is not a debit.
+        estimates = getattr(mapper,'cost_estimates',[])
+        quote = {'cli_reference_usd':sum(estimates)} if estimates and len(estimates)==mapper.results else {}
+        emit('usage', raw=raw_usage, protocol='anthropic', step=1, **quote)
     final = '\n\n'.join(mapper.finals) if mapper.results > 1 else \
         (result.get('result') if isinstance(result.get('result'), str) else '')
     streamed = ''.join(mapper.text)

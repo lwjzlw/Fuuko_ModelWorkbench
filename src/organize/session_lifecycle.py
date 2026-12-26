@@ -121,7 +121,7 @@ def accept_first(store, db, chat, message_id):
     title = provisional_title(row['content']) or (current['title'] if current and current['title_source'] != 'placeholder' else automatic_title(row['content']))
     # 辅助工作 chats (tests, comparisons a model started) get no work item of their own, like a sub-agent's.
     project = db.execute('SELECT kind FROM projects WHERE id=?', (chat['project_id'],)).fetchone()
-    if project is not None and project['kind'] == 'auxiliary':
+    if chat['subagent'] or (project is not None and project['kind'] == 'auxiliary'):
         return
     if not db.execute('SELECT 1 FROM organization_chats WHERE chat_id=?',(chat['id'],)).fetchone():
         item = create_item(store.organization,db,chat['project_id'],{'title':title,'state':'triage'},'system',message_id)

@@ -12,6 +12,10 @@ ModelWorkbench.Desktop-0.6.exe --url http://127.0.0.1:<端口>/#token=<本机临
 
 此程序只承担桌面显示与原生窗口交互，所有模型 API、项目、工具与记忆逻辑仍由本地 Python 后台提供。
 
+在输入框旁点盾牌可临时开启防误发。此时按 Enter 换行，按 Ctrl + Enter 主动发送，点发送按钮时需要确认。草稿会分别保存各会话的模型和来源配置。原来源不可用时，请先重新选择。
+
+模型提出多选题时，可以先查看题目对应的图片或文件，再勾选并提交。项目费用和预算见[项目组说明](../docs/PROJECT_TEAM.md)。
+
 ## 隐私与安全边界
 
 - **独立运行环境**：桌面窗口使用系统自带的 Evergreen WebView2 Runtime（Stable 通道），专属缓存与状态存放在工作台数据目录的 `WebView2` 子目录下（默认 `%LOCALAPPDATA%\ModelWorkbench\WebView2`），不启动外部 Edge 浏览器，不读取或同步任何浏览器个人资料。

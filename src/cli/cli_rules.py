@@ -36,7 +36,7 @@ def _image_tool_available(mode):
             return False
         data_dir = scope.get('data_dir') or DATA_DIR
         import plugin_laozhang_image
-        return (plugin_laozhang_image.configured(data_dir)
+        return (plugin_laozhang_image.any_configured(data_dir)
                 and work_plugins._settings(data_dir).get('laozhang_image', True))
     except (OSError, ValueError, ImportError):
         return False
@@ -47,7 +47,7 @@ def conventions(cli, model, workspace, mode, ask=ASK_NATIVE):
     status_tool = WORKBENCH_DIR + r'\status_tool.py'
     optional_notes = ''.join(work_plugins.OPTIONAL_CLI_NOTES)
     if _image_tool_available(mode):
-        optional_notes += '需要画画或生成图片时可用 mw tool search 生图 查老张 API 工具，保存路径见回执 saved。'
+        optional_notes += '需要画画或生成图片时可用 mw tool search 生图 查生图工具（默认老张，指定 provider=openai 走 OpenAI 官方），保存路径见回执 saved。'
     lines = [
         f'工作台通用约定（CLI 版）：你通过 {cli} 在用户本机的「模型工作台」里运行，模型 {model}，'
         f'当前项目目录 {workspace}，工作台模式 {mode}。',

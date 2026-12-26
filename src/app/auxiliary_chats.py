@@ -45,17 +45,20 @@ def active_parent(app, value):
 def link(db, parent, child_chat_id, child_message_id, now):
     """Bind in the create/send transaction. Ignore stale, unrelated and ordinary calls."""
     chat_id, message_id = parent
-    db.execute("""
+    changed = db.execute("""
         INSERT INTO auxiliary_invocations (parent_message_id, child_chat_id, child_message_id, created_at)
         SELECT m.id, c.id, ?, ?
           FROM messages m JOIN chats owner ON owner.id=m.chat_id JOIN projects p ON p.id=owner.project_id
           JOIN chats c ON c.id=? JOIN projects a ON a.id=c.project_id
          WHERE m.id=? AND m.chat_id=? AND m.role='assistant' AND m.status IN ('pending','streaming')
            AND owner.origin='human' AND c.origin='human' AND c.id<>owner.id
-           AND a.kind='auxiliary' AND a.parent_project_id=coalesce(p.parent_project_id,p.id)
+           AND ((a.kind='auxiliary' AND a.parent_project_id=coalesce(p.parent_project_id,p.id))
+                OR (a.id=p.id AND a.kind='regular' AND c.subagent IN ('external','worker')))
         ON CONFLICT(parent_message_id,child_chat_id) DO UPDATE SET child_message_id=excluded.child_message_id
         WHERE excluded.child_message_id IS NOT NULL
     """, (child_message_id, now, child_chat_id, message_id, chat_id))
+    if changed.rowcount:
+        db.execute("UPDATE chats SET subagent='worker' WHERE id=? AND subagent='external'", (child_chat_id,))
 
 
 # Legacy Codex receipts are useful only when the command actually created the
@@ -133,18 +136,22 @@ def list_for_chat(store, chat_id):
               FROM projects p JOIN chats c ON c.project_id=p.id
              WHERE p.kind='auxiliary' AND p.parent_project_id=? AND c.origin='human' AND c.id<>?
         """, (family, chat_id))}
-        if not children:
-            return []
+        # Receipt inference remains scoped to the original auxiliary project
+        # family. Explicit turn links follow their parent when it is moved.
+        legacy = _legacy_candidates(store, db, chat_id, children.copy()) if children else ()
         links = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auxiliary_invocations'").fetchone():
             for row in db.execute("""
-                SELECT a.* FROM messages m JOIN auxiliary_invocations a ON a.parent_message_id=m.id
-                 WHERE m.chat_id=? AND m.role='assistant'
+                SELECT a.*,c.id,c.title,c.model,c.provider,c.archived
+                  FROM messages m JOIN auxiliary_invocations a ON a.parent_message_id=m.id
+                  JOIN chats c ON c.id=a.child_chat_id JOIN projects p ON p.id=c.project_id
+                 WHERE m.chat_id=? AND m.role='assistant' AND c.origin='human'
+                   AND (p.kind='auxiliary' OR c.subagent='worker')
             """, (chat_id,)):
-                if row['child_chat_id'] in children:
-                    links[row['parent_message_id'], row['child_chat_id']] = (
-                        row['child_message_id'], row['created_at'], None)
-        for parent_id, child_id, cutoff in _legacy_candidates(store, db, chat_id, children):
+                children.setdefault(row['child_chat_id'], row)
+                links[row['parent_message_id'], row['child_chat_id']] = (
+                    row['child_message_id'], row['created_at'], None)
+        for parent_id, child_id, cutoff in legacy:
             links.setdefault((parent_id, child_id), (None, children[child_id]['created_at'], cutoff))
         rows = []
         for (parent_id, child_id), (message_id, created, cutoff) in links.items():

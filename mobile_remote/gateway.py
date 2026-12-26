@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw
 
-VERSION = '1.10.1'
+VERSION = '1.11.0'
 QUOTA_PARALLEL = 6
 GET_ROUTES = {
     '/api/bootstrap': set(), '/api/ping': set(),
@@ -43,8 +43,8 @@ GET_ROUTES = {
     '/api/model-frequencies': set(), '/api/team/presets': {'project_id'},
     '/api/team/director': {'chat_id', 'provider', 'model'},
     '/api/quota': set(), '/api/remote/status': set(),
-    '/api/file': {'chat_id', 'path'},
-    '/api/file/ticket': {'chat_id', 'path'},
+    '/api/file': {'chat_id', 'path', 'question_id', 'run_id'},
+    '/api/file/ticket': {'chat_id', 'path', 'question_id', 'run_id'},
     '/api/effort': {'provider', 'model'},
 }
 POST_ROUTES = {
@@ -55,7 +55,8 @@ POST_ROUTES = {
                   'team_assist', 'team_assist_settings'},
     '/api/team/selection': {'chat_id', 'selection'},
     '/api/team/director': {'chat_id', 'provider', 'model', 'scope', 'revision', 'settings'},
-    '/api/run/input': {'run_id', 'text', 'call_id', 'attachment_ids', 'send_now', 'input_id'},
+    '/api/run/input': {'run_id', 'text', 'call_id', 'attachment_ids', 'send_now', 'input_id', 'selections', 'custom', 'skipped'},
+    '/api/question/draft': {'run_id', 'question_id', 'selections', 'custom'},
     '/api/cancel': {'run_id'},
     '/api/quota': {'action', 'ids', 'key', 'collapsed'},
     '/api/chat/update': {'id', 'title', 'provider', 'model', 'archived', 'effort', 'team_assist'},
@@ -409,6 +410,20 @@ class Gateway:
         if path == '/api/remote/status':
             from mobile_remote.status import snapshot
             return snapshot(self)
+        if path in ('/api/file', '/api/file/ticket') and ('question_id' in query or 'run_id' in query):
+            from mobile_remote import files
+            # The desktop resolves against its own question ledger, never a path supplied in isolation.
+            target = Path(self.client().get('/api/question/file', query)['path'])
+            try:
+                if path == '/api/file':
+                    return files.read(target, None)
+                if not hasattr(self, 'tickets'):
+                    self.tickets = files.Tickets()
+                ticket = self.tickets.issue(target, single=True)
+                return {'url': 'api/file/view/' + ticket + '/' + quote(target.name), 'name': target.name,
+                        'mime': files.mime_of(target), 'size': target.stat().st_size, 'expires_in': files.TICKET_SECONDS}
+            except (OSError, files.FileError):
+                raise RemoteError(404, '此提问文件已不可用。', 'file_error') from None
         if path == '/api/file':
             return self.view_file(query.get('chat_id', ''), query.get('path', ''))
         if path == '/api/file/ticket':
@@ -488,6 +503,11 @@ class Gateway:
             raise RemoteError(400, '请求字段无效。')
         if not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', request_id):
             raise RemoteError(400, '缺少有效的请求编号。')
+        if path == '/api/question/draft':
+            if (lookup or not isinstance(body.get('run_id'), str) or not isinstance(body.get('question_id'), str)
+                    or not isinstance(body.get('custom', ''), str) or not isinstance(body.get('selections', []), list)):
+                raise RemoteError(400, '答题草稿格式无效。')
+            return 200, self.client().post(path, body)
         if path == '/api/quota':
             if body.get('action') == 'collapse':
                 # Page preference shared with the desktop: a folded card skips "全部刷新" and hides its errors.
@@ -515,6 +535,12 @@ class Gateway:
             if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(i, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', i) for i in ids):
                 raise RemoteError(400, '附件编号无效。')
         if path == '/api/run/input':
+            if any(k in body for k in ('selections', 'custom', 'skipped')):
+                choices = body.get('selections', [])
+                if (not body.get('call_id') or not isinstance(choices, list) or len(choices) > 30
+                        or any(not isinstance(x, str) or not 1 <= len(x) <= 2000 for x in choices)
+                        or type(body.get('skipped', False)) is not bool):
+                    raise RemoteError(400, '提问编号或选项格式无效。')
             if 'send_now' in body and type(body['send_now']) is not bool:
                 raise RemoteError(400, 'send_now 必须是开关值。')
             if 'input_id' in body and (body.get('send_now') is not True or not isinstance(body['input_id'], str)
@@ -550,7 +576,7 @@ class Gateway:
                     raise RemoteError(400, '请在完整工具模式开启项目组后发送草稿模板。')
                 check_director_settings(body['team_assist_settings'])
         string_fields = {k: v for k, v in body.items() if not (path == '/api/chat/update' and k == 'archived')
-                         and k not in ('attachment_ids', 'selection', 'team_config', 'send_now',
+                         and k not in ('attachment_ids', 'selection', 'team_config', 'send_now', 'selections', 'skipped',
                                        'team_assist', 'team_assist_settings', 'revision', 'settings')}
         if any(not isinstance(v, str) for v in string_fields.values()):
             raise RemoteError(400, '请求字段必须为文本。')
@@ -594,6 +620,8 @@ class Gateway:
             if path == '/api/run/input':
                 version = str((client.ping or {}).get('version', '0'))
                 numbers = tuple(int(n) for n in version.split('.') if n.isdigit())
+                if any(k in body for k in ('selections', 'custom', 'skipped')) and numbers < (0, 7, 3):
+                    raise RemoteError(409, '请先将桌面后台更新到 0.7.3，再提交选项。', 'backend_update_required')
                 if numbers < (0, 6, 37):
                     raise RemoteError(409, '电脑后台需在空闲时更新至 0.6.37 后才能远端回答。', 'backend_update_required')
                 run = client.get('/api/run', {'id': body.get('run_id'), 'after': 0})

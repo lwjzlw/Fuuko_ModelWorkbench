@@ -2,28 +2,197 @@
 
 const composerDrafts=new Map();
 const attachmentCache=new Map();
-try{for(const [key,value] of JSON.parse(sessionStorage.getItem('workbench-composer-drafts')||'[]')){if(typeof key==='string'&&value&&Array.isArray(value.attachments))composerDrafts.set(key,{text:String(value.text||''),files:Array.isArray(value.files)?value.files:[],attachments:value.attachments.map(a=>({...a,status:a.id?'ready':'error',error:a.id?'':'上传未完成，请移除后重新选择。'})),sending:false});}}catch{}
+// Temporary and window-local. A reload keeps the protection, a fresh window
+// starts with the usual Enter-to-send behaviour.
+function composerProtected(){return document.getElementById('protectInput')?.getAttribute('aria-pressed')==='true';}
+function bindComposerProtection(){
+  const toggle=$('protectInput'),input=$('promptInput');
+  const set=enabled=>{
+    toggle.setAttribute('aria-pressed',String(enabled));
+    toggle.title=enabled?'Enter 换行，Ctrl / ⌘ + Enter 发送，点击发送需确认。再次点击关闭。':'临时防误发，Enter 换行，点击发送需确认';
+    $('sendMessage').title=enabled?'确认发送（Ctrl / ⌘ + Enter 直接发送）':'发送消息';
+  };
+  let enabled=false;
+  try{enabled=sessionStorage.getItem('workbench-protect-input')==='1';}catch{}
+  set(enabled);
+  toggle.addEventListener('click',()=>{
+    const next=!composerProtected();set(next);
+    try{sessionStorage.setItem('workbench-protect-input',next?'1':'0');}catch{}
+    toast(next?'Enter 换行，Ctrl / ⌘ + Enter 直接发送，点击发送需确认':'已恢复 Enter 发送');
+    input.focus({preventScroll:true});
+  });
+  input.addEventListener('compositionstart',()=>{input._composing=true;});
+  input.addEventListener('compositionend',()=>{input._composing=false;input._compositionEnd=performance.now();});
+}
+function composingPrompt(e){
+  const input=$('promptInput');
+  return e?.isComposing||e?.keyCode===229||input._composing||performance.now()-input._compositionEnd<80;
+}
+const composerSubmissions=new WeakSet();
+async function submitComposer(action,shortcut=false){
+  const draft=composerDraft();
+  if(composingPrompt()||composerSubmissions.has(draft))return;
+  if(!shortcut&&composerProtected()&&!window.confirm('防误发已开启。现在发送输入框中的内容？'))return;
+  composerSubmissions.add(draft);
+  try{await guarded(action);}finally{composerSubmissions.delete(draft);updateComposer();}
+}
+const draftSync={synced:new Map(),pending:new Map(),failed:new Set(),timer:null,savedAt:''};
 function currentComposerKey(){return state.project?.id?state.project.id+'|'+(state.chat?.id||'new'):'';}
-function composerDraft(key=currentComposerKey()){if(!composerDrafts.has(key))composerDrafts.set(key,{text:'',files:[],attachments:[],sending:false});return composerDrafts.get(key);}
-function persistComposerDrafts(){try{sessionStorage.setItem('workbench-composer-drafts',JSON.stringify([...composerDrafts].filter(([key,d])=>key&&(d.text||d.files.length||d.attachments.length)).map(([key,d])=>[key,{text:d.text,files:d.files,attachments:d.attachments}])));}catch{}scheduleDraftSync();}
-function saveComposerDraft(){const d=composerDraft();d.text=$('promptInput').value;d.files=state.files;persistComposerDrafts();renderDraftStatus();return d;}
-function restoreComposerDraft(){const d=composerDraft();state.files=d.files;$('promptInput').value=d.text;renderFiles();resizePrompt();renderDraftStatus();}
+function composerDraft(key=currentComposerKey()){
+  if(!composerDrafts.has(key))composerDrafts.set(key,{text:'',files:[],attachments:[],sending:false});
+  return composerDrafts.get(key);
+}
+function draftContent(d){return Boolean(d?.text.trim()||d?.files.length||d?.attachments.length);}
+function readComposerDraft(row){
+  const settings=row.settings||null;
+  const d={text:String(row.text||''),files:Array.isArray(row.files)?row.files:[],sending:false,settings,
+    questionId:settings?.question_id||null,teamAssist:settings?.team_assist===true,
+    teamSelection:settings?.team_selection,teamAssistSettings:settings?.team_assist_settings,
+    attachments:(row.attachments||[]).map(a=>({...a,localId:a.localId||'draft-'+a.id,
+      status:a.id?'ready':'error',error:a.id?'':'上传未完成，请移除后重新选择。'}))};
+  d.settingsOnly=Boolean(settings&&!draftContent(d));
+  return d;
+}
+try{
+  for(const [key,row] of JSON.parse(sessionStorage.getItem('workbench-composer-drafts')||'[]')){
+    if(typeof key==='string'&&row&&Array.isArray(row.attachments))composerDrafts.set(key,readComposerDraft(row));
+  }
+}catch{}
+function currentDraftSettings(d){
+  const team=globalThis.MWTeam,selection=team?.selection?.(),override=team?.draftEffort?.();
+  return {
+    ...(state.provider&&state.model?{provider:state.provider,model:state.model}:{}),
+    effort:(state.chat?state.chat.effort:state.effortDraft)||'',
+    team_assist:Boolean(state.chat?state.chat.team_assist:d.teamAssist),
+    ...(!state.chat&&d.teamAssistSettings?{team_assist_settings:d.teamAssistSettings}:{}),
+    ...(selection?{team_selection:selection}:{}),
+    ...(selection&&override!==undefined?{team_effort:override}:{}),
+    ...(d.questionId&&d.text.trim()?{question_id:d.questionId}:{})
+  };
+}
+function persistComposerDrafts(){
+  for(const d of composerDrafts.values())if(!draftContent(d)&&!d.settingsOnly)d.settings=null;
+  const rows=[...composerDrafts].filter(([key,d])=>key&&(draftContent(d)||d.settingsOnly))
+    .map(([key,d])=>[key,{text:d.text,files:d.files,attachments:d.attachments,settings:d.settings}]);
+  try{sessionStorage.setItem('workbench-composer-drafts',JSON.stringify(rows));}catch{}
+  scheduleDraftSync();
+}
+function saveComposerDraft(){
+  const d=composerDraft();
+  d.text=$('promptInput').value;d.files=state.files;
+  if(draftContent(d))d.settingsOnly=false;
+  if(!d.text.trim())d.questionId=null;
+  d.settings=draftContent(d)||d.settingsOnly?currentDraftSettings(d):null;
+  persistComposerDrafts();renderDraftStatus();return d;
+}
+// Only a deliberate adjustment can create a settings-only draft. Merely
+// opening a project must not pin today's defaults. Clearing a message deletes it.
+function draftSettingsChanged({turn=false}={}){
+  const d=composerDraft();
+  if(!state.chat||turn)d.settingsOnly=true;
+  saveComposerDraft();updateComposer();
+}
+function restoreComposerDraft(){
+  const d=composerDraft(),s=d.settings;
+  state.files=d.files;$('promptInput').value=d.text;
+  state.effortDraft=!state.chat?s?.effort||'':'';
+  if(s){
+    if(s.provider&&s.model){state.provider=s.provider;state.model=s.model;}
+    if(state.chat)state.chat.effort=s.effort||'';
+    globalThis.MWTeam?.restoreDraftSettings?.(s);
+    renderProvider();
+  }else if(!state.chat){
+    globalThis.MWTeam?.newDraft?.();
+    applyDefaultSelection();renderProvider();
+  }
+  renderFiles();resizePrompt();renderDraftStatus();
+}
+function draftSelectionIssue(d){
+  const s=d.settings;
+  if(!s)return '';
+  if(d.questionId&&state.runs.get(state.chat?.id)?.waiting?.call_id!==d.questionId)
+    return '这份草稿对应的提问已变化或尚未恢复。请等待原问题，或核对并编辑草稿后再发送。';
+  if(s.provider&&s.provider===state.provider&&!selectedProvider()?.configured)
+    return '草稿原来源「'+(selectedProvider()?.label||s.provider)+'」不可用。请重新连接或手动选择模型。';
+  if(unavailableDraftEffort(d))
+    return '草稿中的推理强度已不可用。请选择其他档位或改用来源默认值。';
+  return '';
+}
+function unavailableDraftEffort(d){
+  const s=d.settings,cap=state.effortCap,value=state.chat?state.chat.effort:state.effortDraft;
+  if(!value||!s||s.provider!==state.provider||s.model!==state.model||globalThis.MWTeam?.selection?.())return '';
+  if(cap?.provider!==state.provider||cap.model!==state.model||cap.mode==='variant')return '';
+  return cap.mode==='level'&&cap.options?.some(o=>o.value===value)?'':value;
+}
 // Server-side drafts survive window close, restart and the random port (localStorage is per-origin).
-const draftSync={synced:new Map(),timer:null,failed:false,savedAt:''};
-function draftWire(key,d){const [project_id,chat_key]=key.split('|');if(!/^[0-9a-f]{32}$/.test(project_id||'')||!(chat_key==='new'||/^[0-9a-f]{32}$/.test(chat_key||'')))return null;return {project_id,chat_key,text:d?.text||'',files:[...(d?.files||[])],attachment_ids:(d?.attachments||[]).filter(a=>a.id&&a.status!=='error'&&a.status!=='uploading').map(a=>a.id)};}
-function draftSignature(w){return w&&(w.text.trim()||w.files.length||w.attachment_ids.length)?JSON.stringify([w.text,w.files,w.attachment_ids]):'';}
-async function loadServerDrafts(){try{const data=await api('/api/drafts');for(const row of data.drafts||[]){const key=row.project_id+'|'+row.chat_key,existing=composerDrafts.get(key);const wire={text:row.text||'',files:row.files||[],attachment_ids:(row.attachments||[]).map(a=>a.id)};draftSync.synced.set(key,draftSignature(wire));if(existing&&(existing.text||existing.files.length||existing.attachments.length))continue;composerDrafts.set(key,{text:wire.text,files:[...wire.files],attachments:(row.attachments||[]).map(a=>({...a,localId:'draft-'+a.id,status:'ready'})),sending:false});}}catch{}renderDraftStatus();}
-function scheduleDraftSync(){clearTimeout(draftSync.timer);draftSync.timer=setTimeout(()=>syncDrafts(),600);}
-function syncDrafts(keepalive=false){clearTimeout(draftSync.timer);const keys=new Set([...composerDrafts.keys(),...draftSync.synced.keys()]);const jobs=[];for(const key of keys){const d=composerDrafts.get(key);if(d?.sending)continue;const wire=draftWire(key,d);if(!wire)continue;const signature=draftSignature(wire);if((draftSync.synced.get(key)||'')===signature)continue;const body={...wire};if(!signature){body.text='';body.files=[];body.attachment_ids=[];}
-  const sent=keepalive&&token?fetch('/api/draft',{method:'POST',keepalive:true,headers:{'X-Workbench-Token':token,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store',credentials:'omit'}).then(r=>{if(!r.ok)throw new Error('draft');}):api('/api/draft',body);
-  const had=Boolean(draftSync.synced.get(key));jobs.push(sent.then(()=>{if(signature)draftSync.synced.set(key,signature);else draftSync.synced.delete(key);if(had!==Boolean(signature)&&key!==currentComposerKey())draftSync.listChanged=true;draftSync.failed=false;draftSync.savedAt=new Date().toISOString();}).catch(()=>{draftSync.failed=true;}));}
-  if(jobs.length)Promise.all(jobs).then(()=>{renderDraftStatus();if(draftSync.listChanged&&!keepalive&&typeof renderProjects==='function'){draftSync.listChanged=false;renderProjects();}if(draftSync.failed&&!keepalive)draftSync.timer=setTimeout(()=>syncDrafts(),5000);});}
+function draftWire(key,d){
+  const [project_id,chat_key]=key.split('|');
+  if(!/^[0-9a-f]{32}$/.test(project_id||'')||!(chat_key==='new'||/^[0-9a-f]{32}$/.test(chat_key||'')))return null;
+  return {project_id,chat_key,text:d?.text||'',files:[...(d?.files||[])],
+    attachment_ids:(d?.attachments||[]).filter(a=>a.id&&a.status!=='error'&&a.status!=='uploading').map(a=>a.id),
+    settings:draftContent(d)||d?.settingsOnly?d.settings:null};
+}
+function draftSignature(w){
+  return w&&(w.text.trim()||w.files.length||w.attachment_ids.length||w.settings)?
+    JSON.stringify([w.text,w.files,w.attachment_ids,w.settings]):'';
+}
+async function loadServerDrafts(){
+  try{
+    const data=await api('/api/drafts');
+    for(const row of data.drafts||[]){
+      const key=row.project_id+'|'+row.chat_key,existing=composerDrafts.get(key),saved=readComposerDraft(row);
+      draftSync.synced.set(key,draftSignature(draftWire(key,saved)));
+      if(!draftContent(existing)&&!existing?.settingsOnly)composerDrafts.set(key,saved);
+    }
+  }catch{toast('未能读取本机草稿，请检查工作台连接。');}
+  renderDraftStatus();
+}
+function scheduleDraftSync(){clearTimeout(draftSync.timer);draftSync.timer=setTimeout(()=>syncDrafts(),450);}
+function syncOneDraft(key,keepalive){
+  // One in-flight save per draft. Re-read the live draft after the write,
+  // so a delayed response cannot overwrite a newer selection or undo a send.
+  const pending=draftSync.pending.get(key);
+  if(pending)return pending;
+  const d=composerDrafts.get(key),wire=draftWire(key,d),signature=draftSignature(wire);
+  if(!wire||d?.sending)return;
+  if((draftSync.synced.get(key)||'')===signature){draftSync.failed.delete(key);return;}
+  if(!signature){wire.text='';wire.files=[];wire.attachment_ids=[];}
+  const body=JSON.stringify(wire);
+  const sent=keepalive&&token&&new Blob([body]).size<64000?
+    fetch('/api/draft',{method:'POST',keepalive:true,headers:{'X-Workbench-Token':token,'Content-Type':'application/json'},
+      body,cache:'no-store',credentials:'omit'}).then(r=>{if(!r.ok)throw new Error('draft');}):api('/api/draft',wire);
+  const job=sent.then(()=>{
+    const had=Boolean(draftSync.synced.get(key));
+    if(signature)draftSync.synced.set(key,signature);else draftSync.synced.delete(key);
+    if(had!==Boolean(signature)&&key!==currentComposerKey())draftSync.listChanged=true;
+    draftSync.failed.delete(key);draftSync.savedAt=new Date().toISOString();
+  }).catch(()=>{draftSync.failed.add(key);}).finally(()=>draftSync.pending.delete(key))
+    .then(()=>{if(!draftSync.failed.has(key))return syncOneDraft(key,keepalive||document.hidden);});
+  draftSync.pending.set(key,job);return job;
+}
+async function syncDrafts(keepalive=false){
+  clearTimeout(draftSync.timer);
+  const keys=new Set([...composerDrafts.keys(),...draftSync.synced.keys()]);
+  await Promise.all([...keys].map(key=>syncOneDraft(key,keepalive)));
+  renderDraftStatus();
+  if(draftSync.listChanged&&!keepalive&&typeof renderProjects==='function'){draftSync.listChanged=false;renderProjects();}
+  if(draftSync.failed.size&&!keepalive)draftSync.timer=setTimeout(()=>syncDrafts(),5000);
+}
 function hasSavedDraft(key){return Boolean(draftSync.synced.get(key));}
-function renderDraftStatus(){const node=document.getElementById('draftStatus');if(!node)return;const key=currentComposerKey(),signature=draftSignature(draftWire(key,composerDrafts.get(key)));let text='';if(draftSync.failed)text='草稿暂未保存到本机，稍后自动重试';else if(signature&&draftSync.synced.get(key)===signature)text='草稿已保存'+(draftSync.savedAt?' '+new Date(draftSync.savedAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'');else if(signature){if(!node.hidden)return;text='';}node.textContent=text;node.hidden=!text;node.classList.toggle('error',draftSync.failed);}
+function renderDraftStatus(){
+  const node=document.getElementById('draftStatus');if(!node)return;
+  const key=currentComposerKey(),signature=draftSignature(draftWire(key,composerDrafts.get(key)));
+  const failed=draftSync.failed.has(key);
+  let text='';
+  if(failed)text='草稿暂未保存到本机，稍后自动重试';
+  else if(signature&&draftSync.synced.get(key)===signature)
+    text='草稿已保存'+(draftSync.savedAt?' '+new Date(draftSync.savedAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'');
+  node.textContent=text;node.hidden=!text;node.classList.toggle('error',failed);
+}
 function attachmentSize(size){if(size<1024)return size+' B';return size>=1024*1024?(size/(1024*1024)).toFixed(1)+' MiB':Math.ceil(size/1024)+' KiB';}
 function attachmentImageSupport(model){if(typeof model?.image_input==='boolean')return model.image_input;const cap=model?.capabilities;if(Array.isArray(cap)){if(cap.includes('text_only'))return false;if(cap.includes('image_input')||cap.includes('vision')||cap.includes('multimodal'))return true;}else if(cap&&typeof cap==='object'){if(typeof cap.image_input==='boolean')return cap.image_input;if(cap.text_only===true)return false;if(cap.vision===true||cap.multimodal===true)return true;}return null;}
 function draftHasImage(d=composerDraft()){return d.attachments.some(a=>a.kind==='image');}
-function draftAttachmentIssue(d=composerDraft()){const provider=globalThis.MWTeam?.selection?.()?globalThis.MWTeam.inputProvider():typeof selectedProvider==='function'?selectedProvider():null;if(provider?.supports_images===false&&(draftHasImage(d)||state.chat?.messages?.some(m=>m.attachments?.some(a=>a.kind==='image'))))return '当前来源的工作台接入尚未实现图片传输（不代表所选模型不支持图片），请移除图片或换用其他来源。';if(d.attachments.some(a=>a.status==='uploading'))return '附件正在保存到本机…';if(d.attachments.some(a=>a.status==='error'))return '有附件未上传成功，请移除后重新选择。';if((typeof composerMode!=='function'||composerMode()!=='team')&&attachmentImageSupport(currentModel())===false){if(draftHasImage(d))return '当前模型明确不支持图片，请换模型或移除图片。';if(state.chat?.messages?.some(m=>m.attachments?.some(a=>a.kind==='image')))return '当前对话包含图片，所选模型不支持图片。请换模型或新建对话。';}return '';}
+function draftAttachmentIssue(d=composerDraft()){const invalid=draftSelectionIssue(d);if(invalid)return invalid;const provider=globalThis.MWTeam?.selection?.()?globalThis.MWTeam.inputProvider():typeof selectedProvider==='function'?selectedProvider():null;if(provider?.supports_images===false&&(draftHasImage(d)||state.chat?.messages?.some(m=>m.attachments?.some(a=>a.kind==='image'))))return '当前来源的工作台接入尚未实现图片传输（不代表所选模型不支持图片），请移除图片或换用其他来源。';if(d.attachments.some(a=>a.status==='uploading'))return '附件正在保存到本机…';if(d.attachments.some(a=>a.status==='error'))return '有附件未上传成功，请移除后重新选择。';if((typeof composerMode!=='function'||composerMode()!=='team')&&attachmentImageSupport(currentModel())===false){if(draftHasImage(d))return '当前模型明确不支持图片，请换模型或移除图片。';if(state.chat?.messages?.some(m=>m.attachments?.some(a=>a.kind==='image')))return '当前对话包含图片，所选模型不支持图片。请换模型或新建对话。';}return '';}
 async function localBinary(path,options={}){if(!token)throw new Error('请从工作台快捷方式重新打开。');const response=await fetch(path,{...options,headers:{'X-Workbench-Token':token,...options.headers},credentials:'omit',cache:'no-store',redirect:'error'});if(!response.ok){let message='附件操作未完成。';try{message=(await response.json()).error||message;}catch{}throw new Error(message);}return response;}
 async function attachmentBlob(attachment){if(!attachmentCache.has(attachment.id)){const pending=(async()=>{const response=await localBinary('/api/attachment?'+new URLSearchParams({id:attachment.id}));const blob=await response.blob();const entry={blob,url:URL.createObjectURL(blob)};if(attachmentCache.size>24){const oldest=attachmentCache.keys().next().value;if(oldest!==attachment.id){const previous=attachmentCache.get(oldest);attachmentCache.delete(oldest);previous.then(value=>URL.revokeObjectURL(value.url)).catch(()=>{});}}return entry;})();attachmentCache.set(attachment.id,pending);pending.catch(()=>{if(attachmentCache.get(attachment.id)===pending)attachmentCache.delete(attachment.id);});}return attachmentCache.get(attachment.id);}
 async function previewAttachment(attachment,projectId){
@@ -59,7 +228,7 @@ function attachmentCard(attachment,remove){
   if(remove){const b=button('','close',remove,'icon-button small attachment-remove');b.title='移除待发附件';b.setAttribute('aria-label','移除附件：'+attachment.name);actions.append(b);}
   card.append(actions);return card;
 }
-function renderDraftAttachments(){const d=composerDraft(),list=$('attachmentChips'),chipSig=JSON.stringify([state.project?.id,d.attachments.map(a=>[a.localId||a.id,a.id,a.status,a.error,a.warning])]);if(list._sig!==chipSig||list._draft!==d){list._sig=chipSig;list._draft=d;list.replaceChildren();for(const attachment of d.attachments)list.append(attachmentCard(attachment,()=>{d.attachments=d.attachments.filter(a=>a!==attachment);persistComposerDrafts();renderDraftAttachments();updateComposer();}));list.hidden=!d.attachments.length;}const issue=draftAttachmentIssue(d),unknown=draftHasImage(d)&&(attachmentImageSupport(currentModel())===null||(typeof composerMode==='function'&&composerMode()==='team'&&attachmentImageSupport(currentModel())===false));const hint=$('attachmentHint');hint.textContent=issue||(unknown?'此模型的图片理解能力尚未验证，发送后将尝试图片输入。':d.attachments.length?'附件保存在本机，点击发送后才交给模型。':'');hint.classList.toggle('error',Boolean(issue&&!d.attachments.some(a=>a.status==='uploading')));hint.hidden=!hint.textContent;}
+function renderDraftAttachments(){const d=composerDraft(),list=$('attachmentChips'),chipSig=JSON.stringify([state.project?.id,d.attachments.map(a=>[a.localId||a.id,a.id,a.status,a.error,a.warning])]);if(list._sig!==chipSig||list._draft!==d){list._sig=chipSig;list._draft=d;list.replaceChildren();for(const attachment of d.attachments)list.append(attachmentCard(attachment,()=>{d.attachments=d.attachments.filter(a=>a!==attachment);saveComposerDraft();renderDraftAttachments();updateComposer();}));list.hidden=!d.attachments.length;}const issue=draftAttachmentIssue(d),unknown=draftHasImage(d)&&(attachmentImageSupport(currentModel())===null||(typeof composerMode==='function'&&composerMode()==='team'&&attachmentImageSupport(currentModel())===false));const hint=$('attachmentHint');hint.textContent=issue||(unknown?'此模型的图片理解能力尚未验证，发送后将尝试图片输入。':d.attachments.length?'附件保存在本机，点击发送后才交给模型。':'');hint.classList.toggle('error',Boolean(issue&&!d.attachments.some(a=>a.status==='uploading')));hint.hidden=!hint.textContent;}
 function renderMessageAttachments(node,attachments){if(!Array.isArray(attachments)||!attachments.length)return;const list=el('div','message-attachments');for(const attachment of attachments)list.append(attachmentCard({...attachment,status:'ready'}));node.append(list);}
 async function addAttachments(files){
   if(!state.project){openProjectDialog();return;}
@@ -69,7 +238,7 @@ async function addAttachments(files){
       kind:(file.type||'').startsWith('image/')?'image':'text',status:'uploading'};
     draft.attachments.push(item);queue.push({file,item});
   }
-  persistComposerDrafts();renderDraftAttachments();updateComposer();
+  saveComposerDraft();renderDraftAttachments();updateComposer();
   for(const {file,item} of queue){
     try{
       const response=await localBinary('/api/attachments?'+new URLSearchParams({project_id:projectId,name:file.name}),

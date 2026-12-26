@@ -23,12 +23,13 @@ import uuid
 
 import mw_paths  # module folders under src/ (entry scripts stay here)
 import auxiliary_chats
+import question_cards
 import foreground
 
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.7.0'
+VERSION = '0.7.11'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
@@ -198,6 +199,8 @@ class Workbench(TeamRuntimeMixin):
         import default_model
         self.slots = RunSlots(self.lock, self._executing_count,
                               exec_limit=default_model.preferences(self.data_dir)['parallel_limit'])
+        from economy import Economy
+        self.economy = Economy(self.data_dir)
         self.init_project_teams()
 
     def _executing_count(self):
@@ -610,11 +613,17 @@ class Workbench(TeamRuntimeMixin):
                        'delegation_enabled':False, 'source_fingerprint':record['endpoint_fingerprint'],
                        'delegation_scope':list(record['request'].get('scope') or [])}
             try:
+                from economy import account_project,task_type
+                child['economy_task'] = parent_run.get('economy_task') or task_type(record['request']['task'])
+                self.economy.reserve(account_project(self.store,request['project_id']),child['id'],
+                    request['provider'],request['model'],request.get('effort',''),child['economy_task'],
+                    message_id=assistant['id'])
                 (self.inbox_root / child['id']).mkdir(parents=True, exist_ok=True)
                 self.emit(parent_run, {'type':'status','text':'子任务执行中：'+record['request']['task'].splitlines()[0][:80],
                                       'delegation_id':record['id'],'child_chat_id':chat['id']})
                 threading.Thread(target=self.execute, args=(child,request), daemon=True).start()
             except BaseException:
+                self.economy.abort(child['id'])
                 child['cancel'] = True
                 self.kill_group(child)
                 child['status'] = 'error'
@@ -742,6 +751,11 @@ class Workbench(TeamRuntimeMixin):
     def provider(self, provider, model):
         import transport
         if provider not in {p['id'] for p in transport.providers()}:
+            import providers
+            muted=providers.muted_sources(self.data_dir)
+            if provider in muted or (muted and any(p['id']==provider and p.get('api_source_id') in muted
+                                                   for p in providers._read(self.data_dir))):
+                raise ValueError('该来源已静默，请选择其他来源或先解除静默。')
             raise ValueError('请先选择已配置的模型通道。')
         if not isinstance(model, str) or not model.strip() or len(model) > 256 or any(ord(c) < 32 for c in model):
             raise ValueError('请填写有效的精确模型名。')
@@ -915,11 +929,10 @@ class Workbench(TeamRuntimeMixin):
                     len(parts) != 2 or parts[1] != cli_command['arguments'] or ids):
                 raise ValueError('请在 MW 的 CLI 命令入口单独执行此记忆命令，或使用 mw command。')
         chat = self.store.chat_header(body.get('chat_id'))
+        if body.get('expected_project_id',chat['project_id']) != chat['project_id']:
+            raise ValueError('对话已移到其他项目，请重新打开此对话后再发送。')
         if chat.get('origin') == 'delegation':
             raise ValueError('子任务记录只供回读；请在父对话继续或新建普通对话。')
-        project = next((p for p in self.store.projects() if p['id'] == chat['project_id']), None)
-        if project is None:
-            raise ValueError('项目不存在。')
         is_cli = self._is_cli_source(provider)
         native_policy = None
         if not team_mode and not is_cli:
@@ -934,11 +947,11 @@ class Workbench(TeamRuntimeMixin):
         note, cli_text = None, text.strip()
         if cli_command and cli_command['name'] == 'mw-use':
             from cli_context import selected_note
-            note, cli_text = selected_note(self.long_memory, project['id'], provider, model, cli_command['arguments'])
+            note, cli_text = selected_note(self.long_memory, chat['project_id'], provider, model, cli_command['arguments'])
             cli_command = None  # This is a normal turn in the CLI, not a native slash command.
         import attachments
         records = [self.store.get_attachment(identity) for identity in ids]
-        if any(item['project_id'] != project['id'] for item in records):
+        if any(item['project_id'] != chat['project_id'] for item in records):
             raise ValueError('附件不属于当前项目，请重新添加。')
         for item in records:
             attachments.checked_path(self.store, item)
@@ -947,8 +960,6 @@ class Workbench(TeamRuntimeMixin):
             metadata = providers.model_metadata(model)
             if not team_mode and 'text_only' in metadata['capabilities']:
                 raise ValueError('所选模型不支持图片，请选择支持图片输入的模型。')
-        if mode != 'chat' and not Path(project['path']).is_dir():
-            raise ValueError('项目目录已不存在，请先检查目录。')
         # Reuse only the final coordinator's capability from this send, never across turns.
         effort_cap = (team_settings or {}).pop('_coordinator_capability', None) or self.effort_capability(provider, model)
         if effort_given:
@@ -966,7 +977,18 @@ class Workbench(TeamRuntimeMixin):
                 import team_director
                 team_director.prepare_members(self)
         source_fingerprint = self._source_fingerprint(provider, model)
-        with self.lock:
+        from economy import task_type
+        from team_routes import route_id
+        run_id = uuid.uuid4().hex
+        with self.lock, self.economy.launch(run_id):
+            # Bind the workspace under the same lock as project edits and run registration.
+            if self.store.chat_header(chat['id'])['project_id'] != chat['project_id']:
+                raise ValueError('对话已移动到其他项目，请重新打开后再发送。')
+            project = next((p for p in self.store.projects() if p['id'] == chat['project_id']), None)
+            if project is None:
+                raise ValueError('项目不存在。')
+            if mode != 'chat' and not Path(project['path']).is_dir():
+                raise ValueError('项目目录不存在或无法访问。请在「项目设置」中重新选择工作区文件夹。')
             if self.handoffs.busy(chat['id']):
                 raise ValueError('当前对话正在整理接续包，请等待完成或在接续面板停止。')
             if any(r['chat_id'] == chat['id'] and r['status'] == 'running' for r in self.runs.values()):
@@ -979,6 +1001,7 @@ class Workbench(TeamRuntimeMixin):
                     and self.team_selection(chat['id']) != team_settings['team_config']):
                 raise ValueError('本聊天配置已变化，请重新读取后再发送。')
             director_note = ''
+            category = task_type(text)
             if not team_mode:
                 # Older clients inherit the chat switch. Resolve the template before accepting a turn.
                 assist = body['team_assist'] if 'team_assist' in body else self.team_choice(chat['id'])['team_assist']
@@ -987,7 +1010,23 @@ class Workbench(TeamRuntimeMixin):
                     template = team_director.template(self, chat['id'], provider=provider, model=model,
                                                       draft=body.get('team_assist_settings'))
                     if not cli_command:
-                        director_note = team_director.guidance(template, cli=is_cli)
+                        category = template['settings'].get('template') or category
+                        if category == 'general':
+                            category = task_type(text)
+                        director_note = team_director.guidance(template, cli=is_cli, economy=self.economy,
+                            project=project.get('parent_project_id') or project['id'], task=category)
+            if auxiliary_parent:
+                parent = next((r for r in self.runs.values() if r.get('message_id')==auxiliary_parent[1]),{})
+                category = parent.get('economy_task') or category
+            scope = project.get('parent_project_id') or project['id']
+            settings = team_settings or self.team_routes.settings(scope)
+            profile = settings.get('route_profiles',{}).get(route_id(provider,model),{})
+            level = effort or (effort_cap.get('default','') if effort_cap.get('executor')=='agy'
+                               and effort_cap.get('mode')=='level' and reasoning_effort.agy_model_family(model)==model else '')
+            previous = self.teams.get_for_chat(chat['id']) if team_mode else None
+            self.economy.reserve(scope,run_id,provider,model,level,category,route=profile,team_id=(previous or {}).get('id'),
+                                 team_cap=settings.get('max_cash') if team_mode else None,
+                                 currency=settings.get('cash_currency','CNY'))
             self.store.update_chat(chat['id'], provider=provider, model=model, **({'effort': effort} if effort_given and not team_mode else {}))
             # Acceptance boundary: the human message and first-session metadata
             # commit atomically. Later attachment/context/launch failure retains
@@ -1020,7 +1059,7 @@ class Workbench(TeamRuntimeMixin):
                 raise
             assistant = self.store.add_message(chat['id'], 'assistant', '', provider=provider, model=model, status='pending',
                                                auxiliary_parent=auxiliary_parent)
-            run = {'id': uuid.uuid4().hex, 'chat_id': chat['id'], 'message_id': assistant['id'],
+            run = {'id': run_id, 'chat_id': chat['id'], 'message_id': assistant['id'], 'economy_task':category,
                    'status': 'running', 'events': [], 'process': None, 'group': None, 'text': '', 'cancel': False,
                    'agent': mode != 'chat', 'tools': [], 'inputs': [], 'waiting': None,
                    'mode': mode, 'project_id': project['id'], 'provider': provider}
@@ -1092,6 +1131,7 @@ class Workbench(TeamRuntimeMixin):
                         except Exception:
                             pass  # Preserve the original launch failure.
                     raise
+            self.economy.bind(run_id,assistant['id'],run.get('team_id'))
             request['interactive'] = True
             # Tells the Claude Code shell that this backend accepts answers/supplements for it. Without the
             # flag (an older backend still running) it must not raise question cards nobody can answer.
@@ -1309,7 +1349,7 @@ class Workbench(TeamRuntimeMixin):
     def _finish_replay(self, run):
         """Publish only the public input ledger, after its questions and delivery receipts."""
         with self.lock:
-            keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'consumed')
+            keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped', 'consumed')
             for item in run['inputs']:
                 self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
             run['replaying'] = False
@@ -1326,6 +1366,11 @@ class Workbench(TeamRuntimeMixin):
         kind = event.get('type')
         if kind in ('usage', 'compaction_usage', 'result'):
             self.team_usage_event(run, request, event)
+            try:
+                self.economy.observe(run['id'],event)
+            except (ValueError, sqlite3.Error, OverflowError):
+                run['economy_missing'] = True
+                self.emit(run, {'type':'status','text':'费用回执未记全，请在费用与预算中核对。'})
         if kind == 'team_request':
             self.handle_team_event(run, request, event, replay=replay)
             return True
@@ -1446,6 +1491,17 @@ class Workbench(TeamRuntimeMixin):
             status = event.get('http_status')
             outcome.error_http_status = status if type(status) is int and 100 <= status <= 599 else None
         elif kind == 'tool':
+            if event.get('name') == 'ask_user' and isinstance(event.get('arguments'), dict):
+                args = event['arguments']
+                if event.get('status') == 'waiting':
+                    run['question_workspace'] = request.get('workspace')
+                    event['arguments'] = question_cards.bind_files(args, run['question_workspace'], self.clean_reference)
+                else:
+                    # Preserve the exact card seen by the user in both history and the final event.
+                    prior = next((t for t in reversed(run['tools']) if t.get('call_id') == event.get('call_id')
+                                  and t.get('name') == 'ask_user' and t.get('status') == 'waiting'), None)
+                    event['arguments'] = prior['arguments'] if prior else {
+                        k: v for k, v in args.items() if k not in ('question_files', 'question_scope')}
             saved = {k: event[k] for k in ('name', 'arguments', 'result', 'status', 'call_id') if k in event}
             for field in ('parent_call_id', 'agent_id', 'agent_label', 'related_call_id', 'target_agent_id', 'target_agent_label'):
                 value = event.get(field)
@@ -1648,6 +1704,10 @@ class Workbench(TeamRuntimeMixin):
                 if request.get('team_context'):
                     run.update(error_code=outcome.error_code, error_stage=outcome.error_stage,
                                error_http_status=outcome.error_http_status)
+                try:
+                    self.economy.finish(run['id'],status,incomplete=run.get('economy_missing',False))
+                except (ValueError, sqlite3.Error, OverflowError):
+                    self.emit(run, {'type':'status','text':'尚未确认费用结算，原预留保留待核。'})
                 run['status'] = status
             try:
                 self.long_memory.sync(run['chat_id'])
@@ -1944,13 +2004,16 @@ class Workbench(TeamRuntimeMixin):
         flush = send_now is True and isinstance(flush_id, str) and bool(re.fullmatch(r'[0-9a-f]{32}', flush_id))
         if flush_id is not None and not flush:
             raise ValueError('待立即发送的补充编号无效。')
+        structured = any(k in body for k in question_cards.ANSWER_KEYS)
+        if structured and (not body.get('expected_waiting') or flush):
+            raise ValueError('请核对当前提问后作答。')
         if not flush and (not isinstance(text, str) or len(text) > 20000 or '\x00' in text
-                          or not (text.strip() or attachment_ids)):
+                          or not (structured or text.strip() or attachment_ids)):
             raise ValueError('补充内容须为 1 到 20000 字的文本，或带有附件。')
         if flush and (text or attachment_ids):
             raise ValueError('立即发送已有补充时不能另加正文或附件。')
         from cli_context import memory_command
-        if not flush and text.strip() and memory_command(text):
+        if not flush and not structured and not body.get('expected_waiting') and text.strip() and memory_command(text):
             raise ValueError('请在 CLI 命令入口执行记忆命令。使用笔记开始新一轮需等当前任务结束。')
         with self.lock:
             run = self.runs.get(body.get('run_id'))
@@ -1972,6 +2035,9 @@ class Workbench(TeamRuntimeMixin):
                 raise ValueError('请先回答当前提问，再发送补充。')
             if run['waiting'] and any(i.get('question_id') == run['waiting'] for i in run['inputs']):
                 raise ValueError('此提问已提交回答，请等待模型处理。')
+            detail = {}
+            if run['waiting']:
+                text, detail = question_cards.answer(question_cards.waiting_args(run), body)
             if self._is_cli_source(run.get('provider')) and not self._accepts_cli_input(run.get('provider')):
                 raise ValueError('外部 CLI 暂不支持运行中补充；请等本轮结束后发送新消息，或先停止本轮。')
             import cli_registry
@@ -2012,16 +2078,17 @@ class Workbench(TeamRuntimeMixin):
                 item['attachments'] = metadata
             if run['waiting']:
                 item['question_id'] = run['waiting']
+                item.update(detail)
             import run_journal
             target = run_journal.next_input_path(inbox)
             temporary = target.with_suffix('.tmp')
-            wire = {key: item[key] for key in ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments') if key in item}
+            wire = {key: item[key] for key in ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped') if key in item}
             if blocks:
                 wire['blocks'] = blocks
             temporary.write_text(json.dumps(wire, ensure_ascii=False), encoding='utf-8')
             os.replace(temporary, target)
             run['inputs'].append(item)
-        keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments')
+        keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped')
         self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
         return {key: item[key] for key in keys if key in item and key != 'text'}
 
@@ -2385,7 +2452,10 @@ class Workbench(TeamRuntimeMixin):
         value = str(attachment_path) if attachment_path else body.get('path')
         if not isinstance(value, str) or not value or '\x00' in value:
             raise ValueError('请提供本机文件路径。')
-        value = self.clean_reference(value)
+        if 'question_id' in body:
+            value = str(question_cards.resolve(self, body))
+        else:
+            value = self.clean_reference(value)
         if not value:
             raise ValueError('请提供本机文件路径。')
         project = next((p for p in self.store.projects() if p['id'] == body.get('project_id')), None)
@@ -2426,7 +2496,7 @@ class Workbench(TeamRuntimeMixin):
             subprocess.Popen(args, creationflags=NO_WINDOW)
             foreground.raise_later(state, foreground.names_for(path, 'folder'))
             return {'ok': True, 'path': str(path), 'action': 'folder'}
-        if path.is_file() and suffix in self.EDIT_INSTEAD:
+        if path.is_file() and (suffix in self.EDIT_INSTEAD or ('question_id' in body and suffix in {'.html', '.htm', '.svg', '.css'})):
             state = foreground.prepare()
             subprocess.Popen([self._editor(), str(path)], creationflags=NO_WINDOW)
             foreground.raise_later(state, foreground.names_for(path, 'open'))
@@ -2456,7 +2526,7 @@ class Workbench(TeamRuntimeMixin):
         raw = body.get('path')
         if not isinstance(raw, str) or not raw or len(raw) > 4096:
             return None
-        value = self.clean_reference(raw)
+        value = str(question_cards.resolve(self, body)) if 'question_id' in body else self.clean_reference(raw)
         if not value or value.replace('\\', '/').startswith('//') or '\x00' in value:
             return None
         path = Path(value)
@@ -2519,6 +2589,8 @@ class Workbench(TeamRuntimeMixin):
         path = Path(result['path'])
         if not path.is_file():
             raise ValueError('请选择图片文件。')
+        if 'question_id' in body and (path.suffix.lower() not in question_cards.IMAGES or path.stat().st_size > 32 * 1024 * 1024):
+            raise ValueError('仅支持预览不超过 32 MiB 的图片。')
         with path.open('rb') as stream:
             raw = stream.read()
         signatures = ((b'\x89PNG\r\n\x1a\n', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'),
@@ -2718,7 +2790,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authenticate(False):
                 return
             files = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/attachments.js': 'attachments.js',
+                     '/sidebar.js': 'sidebar.js', '/sidebar.css': 'sidebar.css', '/interactions.css': 'interactions.css',
                      '/cli-receipts.js': 'cli-receipts.js', '/codex_desktop.js': 'codex_desktop.js',
+                     '/economy.js': 'economy.js', '/economy.css': 'economy.css',
                      '/project_team.js': 'project_team.js', '/project_team.css': 'project_team.css',
                      '/settings.css': 'settings.css', '/themes.js': 'themes.js', '/themes.css': 'themes.css',
                      '/pet_renderer.js': 'pet_renderer.js', '/theme_pets.js': 'theme_pets.js',
@@ -2762,6 +2836,8 @@ class Handler(BaseHTTPRequestHandler):
                 path = attachments.checked_path(self.app.store, record)
                 mime = record['mime'] if record['kind'] == 'image' else 'application/octet-stream'
                 return self.respond(200, path.read_bytes(), mime)
+            elif route.path == '/api/question/file':
+                data = {'path': str(question_cards.resolve(self.app, q))}
             elif route.path == '/api/resource-thumbnail':
                 raw = self.app.resource_thumbnail(q)
                 return self.respond(200 if raw else 204, raw or b'', 'image/png')
@@ -2769,16 +2845,21 @@ class Handler(BaseHTTPRequestHandler):
                 raw, mime = self.app.resource_image(q)
                 return self.respond(200, raw, mime)
             elif route.path == '/api/bootstrap':
+                import laozhang_usage
                 sources = transport.providers()
                 import default_model
                 with self.app.lock:
                     default = default_model.effective(self.app.data_dir, sources)
                     preferences = default_model.preferences(self.app.data_dir)
                 data = {'version': VERSION, 'providers': sources, 'projects': self.app.store.projects(), 'data_path': str(self.app.data_dir),
+                        'project_path_edit': True,
+                        'sidebar_features': True,
                         'codex_desktop': self.app.codex_desktop.available(),
                         'default_provider': default['provider'], 'default_model': default['model'],
                         'default_model_source': default['source'],
                         'default_mode': 'full', 'executor': 'native', 'run_preferences': preferences}
+                if laozhang_usage.revision(self.app.data_dir) is not None:
+                    data['laozhang_threshold_images'] = laozhang_usage.threshold(self.app.data_dir)
             elif route.path == '/api/effort':
                 # Reasoning control for an exact source/model; reads settings and probe records only.
                 data = self.app.effort_capability(q.get('provider'), q.get('model'))
@@ -2886,6 +2967,18 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.app.store.recent_chats(limit=int(q.get('limit', '10')),
                     offset=int(q.get('offset', '0')), archived=q.get('archived') == 'true',
                     query=q.get('q', ''), **({'project_id': q['project_id']} if 'project_id' in q else {}))
+            elif route.path == '/api/runs/signals':
+                ids = list(dict.fromkeys(q.get('ids','').split(',')))
+                if not 1 <= len(ids) <= 64 or any(not re.fullmatch('[a-f0-9]{32}',i) for i in ids):
+                    raise ValueError('请提供 1 至 64 个有效的运行号。')
+                with self.app.lock:
+                    rows = []
+                    for identity in ids:
+                        run = self.app.runs.get(identity) or {}
+                        waiting = bool(run.get('waiting') and not run.get('replaying'))
+                        rows.append(dict(run_id=identity,chat_id=run.get('chat_id'),message_id=run.get('message_id'),
+                            status='waiting' if waiting else run.get('status','unavailable')))
+                    data = {'runs':rows}
             elif route.path == '/api/runs/active':
                 # Sidebar / phone "running" group and phone notifications: top-level human chats with a live run
                 # (any window). A sub-agent's chats and 辅助工作 (tests, probes a model started) stay out of it.
@@ -2896,13 +2989,20 @@ class Handler(BaseHTTPRequestHandler):
                 auxiliary = {p['id'] for p in self.app.store.projects() if p.get('kind') == 'auxiliary'}
                 data = {'runs': [dict(headers[c], run_id=i, waiting=w) for c, i, w in live if c in headers
                                  and headers[c].get('origin', 'human') != 'delegation' and headers[c].get('project_id') not in auxiliary]}
+                if q.get('sidebar') == '1':
+                    data['sidebar'] = self.app.store.sidebar()
             elif route.path == '/api/chats':
                 # Delegated child chats live inside their parent conversation, not the sidebar.
-                data = {'chats': [c for c in self.app.store.chats(q.get('project_id')) if c.get('origin','human') != 'delegation']}
+                agents = q.get('subagents') == '1'
+                data = {'chats': [c for c in self.app.store.chats(q.get('project_id'))
+                                  if c.get('origin','human') != 'delegation' and bool(c.get('subagent')) == agents]}
             elif route.path == '/api/delegations':
                 data = {'delegations': self.app.delegations.list_for_chat(q.get('chat_id'))}
             elif route.path == '/api/auxiliary-chats':
                 data = {'rows': auxiliary_chats.list_for_chat(self.app.store, q.get('chat_id'))}
+            elif route.path == '/api/team/economy':
+                import economy
+                data = economy.http(self.app, q)
             elif route.path == '/api/team/director':
                 import team_director
                 team_director.prepare_members(self.app)
@@ -2958,6 +3058,10 @@ class Handler(BaseHTTPRequestHandler):
                         data = {'id': run['id'], 'status': run['status'], 'instance_id': self.app.instance_id,
                                 'replaying': replaying, 'events': [] if replaying else run['events'][after:],
                                 'next': after if replaying else len(run['events'])}
+                        if not after and run.get('waiting') and not replaying:
+                            draft = question_cards.read_draft(self.app.inbox_root / run['id'], run)
+                            if draft:
+                                data['question_draft'] = draft
                 if not run:
                     return self.respond(400, {'code': 'run_missing', 'error': '任务记录不存在；请重新打开对话查看已保存内容。'})
             else:
@@ -2999,7 +3103,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('请求格式无效。')
             path = urlsplit(self.path).path
             store = self.app.store
-            if path == '/api/team/director':
+            if path == '/api/team/economy':
+                import economy
+                data = economy.http(self.app, body, write=True)
+            elif path == '/api/team/director':
                 import team_director
                 team_director.prepare_members(self.app)
                 data = team_director.template(self.app, body.get('chat_id', ''), provider=body.get('provider'),
@@ -3027,7 +3134,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'layout': ui_layout.save(self.app.data_dir, body)}
             elif path == '/api/draft':
                 data = {'updated_at': store.save_draft(body.get('project_id'), body.get('chat_key'), body.get('text', ''),
-                                                       body.get('files', []), body.get('attachment_ids', []))}
+                                                       body.get('files', []), body.get('attachment_ids', []), body.get('settings'))}
             elif path == '/api/theme':
                 import ui_theme
                 data = {'preference': ui_theme.save(self.app.data_dir, body)}
@@ -3070,6 +3177,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/bilibili-auth':
                 import bilibili_auth
                 data = bilibili_auth.action(self.app.data_dir, body)
+            elif path == '/api/quota' and body.get('action') == 'laozhang_threshold':
+                import quota
+                quota.configure(self.app.data_dir)
+                data = quota.set_laozhang_threshold(body.get('threshold_images'))
             elif path == '/api/quota' and body.get('action') == 'collapse':
                 # Page preference only: a folded card is skipped by "refresh all" and shows no errors.
                 import quota
@@ -3087,6 +3198,7 @@ class Handler(BaseHTTPRequestHandler):
                                            or not all(isinstance(value, str) and value for value in target)):
                     raise ValueError('额度来源无效。')
                 data = quota.refresh(target)
+                self.app.economy.sync_quota(data)
             elif path == '/api/extensions':
                 import mcp_plugins
                 if body.get('action')=='install':data={'job':mcp_plugins.install(self.app.data_dir,body.get('id'))}
@@ -3143,7 +3255,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/long-memory/archive':
                 data = {'item':self.app.long_memory.archive(body.get('project_id'),body.get('provider'),body.get('model'),body.get('id'),body.get('archived'))}
             elif path == '/api/project/update':
-                data = {'project': store.update_project(body.get('id'), **{k: body[k] for k in ('name', 'archived', 'kind', 'parent_project_id') if k in body})}
+                changes = {k: body[k] for k in ('name', 'path', 'archived', 'kind', 'parent_project_id') if k in body}
+                with self.app.lock:
+                    if 'path' in changes and any(r.get('project_id') == body.get('id') and r['status'] == 'running'
+                                                 for r in self.app.runs.values()):
+                        raise ValueError('这个项目还有任务在运行，请等任务结束后再更改工作区文件夹。')
+                    data = {'project': store.update_project(body.get('id'), expected_path=body.get('expected_path'), **changes)}
             elif path == '/api/providers':
                 import providers
                 fields = {'id', 'label', 'vendor', 'group', 'base_url', 'protocol', 'model', 'models', 'user_agent', 'auth', 'headers', 'options', 'timeout_seconds', 'max_output_tokens', 'context_chars', 'context_window_tokens', 'model_overrides', 'harness', 'retry_count', 'retry_interval_seconds', 'prompt_cache', 'quota_estimate', 'api_source_id', 'cli_api_protocol'}
@@ -3235,7 +3352,24 @@ class Handler(BaseHTTPRequestHandler):
                     project_id = store.auxiliary_project(project_id, body['auxiliary'])['id']
                 parent = auxiliary_chats.active_parent(self.app, self.headers.get(auxiliary_chats.HEADER))
                 data = {'chat': store.create_chat(project_id, body.get('provider'), body.get('model'),
-                                                   title=body.get('title', '新对话'), auxiliary_parent=parent)}
+                                                   title=body.get('title', '新对话'), auxiliary_parent=parent,
+                                                   subagent=body.get('subagent') is True)}
+            elif path in ('/api/chat/sidebar', '/api/chat/move'):
+                chat_id = body.get('id')
+                with self.app.lock:
+                    moving = path == '/api/chat/move'
+                    if moving or body.get('action') in ('file','restore'):
+                        if self.app.handoffs.busy(chat_id) or any(
+                                r['chat_id']==chat_id and r['status']=='running' for r in self.app.runs.values()):
+                            raise ValueError('请等此对话的任务或接续整理完成后再移动。')
+                    if moving:
+                        import chat_transfer
+                        if self.app.teams.context_for_chat(chat_id):
+                            raise ValueError('此会话关联项目组任务记录。请用「接续到其他项目」保留原项目组。')
+                        data = {'chat': chat_transfer.move(store, chat_id, body.get('project_id'),
+                                                          body.get('expected_project_id'))}
+                    else:
+                        data = {'chat': store.sidebar_action(chat_id, body.get('action'), body.get('message_id'))}
             elif path == '/api/chat/link':
                 data = {'links': store.link_chats(body.get('chat_id'), body.get('source_chat_id'))}
             elif path == '/api/chat/unlink':
@@ -3310,6 +3444,13 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.app.send(body, auxiliary_parent=parent) if parent else self.app.send(body)
             elif path == '/api/cancel':
                 data = self.app.cancel(body.get('run_id'))
+            elif path == '/api/question/draft':
+                with self.app.lock:
+                    run = self.app.runs.get(body.get('run_id'))
+                    if not run:
+                        raise ValueError('任务已结束。')
+                    question_cards.save_draft(self.app.inbox_root / run['id'], run, body)
+                data = {'ok': True}
             elif path == '/api/run/input':
                 data = self.app.run_input(body)
             elif path == '/api/open':
@@ -3435,6 +3576,7 @@ def main():
     # Runs an earlier backend handed over (or left behind) continue here; only the rest are closed as interrupted.
     adopted = app.adopt_runs()
     app.store.recover_interrupted(exclude=adopted)
+    app.economy.settle_abandoned(app)
     if not app.store.projects():
         from workspace_paths import default_workspace_path
         daily = default_workspace_path(args.data_dir)

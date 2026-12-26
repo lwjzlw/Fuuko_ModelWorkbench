@@ -97,6 +97,50 @@ class TeamRoutesTests(unittest.TestCase):
             self.assertEqual(self.routes.resolve(settings['role_bindings']['reviewer'])['route_id'], member)
             self.assertEqual(self.routes.catalog(only_route_id=owner)[0]['label'], catalog[owner]['label'])
 
+    def test_deepseek_pro_only_by_explicit_assignment(self):
+        from project_team import ProjectTeam
+        from team_runtime import TeamRuntimeMixin
+        self.sources = []
+        self.subscription('qoder', [{'id':'dmodel', 'label':'DeepSeek-V4-Pro', 'default':True},
+                                    {'id':'dfmodel', 'label':'DeepSeek-Flash'}])
+        pro, flash = 'qoder_cli::dmodel', 'qoder_cli::dfmodel'
+        self.save(allowed_routes=[pro, flash])
+        self.assertEqual(self.routes.resolve()['route_id'], flash)
+        self.assertEqual(self.routes.resolve(pro)['route_id'], pro)
+
+        # The host passes a complete pool to dispatch. Explicit assignments,
+        # unlike automatic retries, still need to find the exact old route.
+        host = TeamRuntimeMixin()
+        host.team_routes = self.routes
+        team = {'project_id': 'p', 'coordinator': {'provider':'qoder_cli', 'model':'dfmodel'},
+                'settings':self.routes.settings()}
+        routes = host._team_route_catalog(team, settings=team['settings'])
+        self.assertEqual({r['route_id'] for r in routes}, {flash, pro})
+        dispatcher = ProjectTeam(self.temp.name, None)
+        task = {'role':'backend', 'route_id':'', 'preferred_collaborator':pro}
+        auto, _ = dispatcher._assignment(team, task, routes, {})
+        self.assertEqual(auto['route_id'], flash)
+        old = [r for r in routes if r['route_id']==pro]
+        self.assertEqual(dispatcher._assignment(team, task, old, {}), (None, None))
+        for declared, args in ((task, {'route_id':pro}), (dict(task, route_id=pro), {})):
+            route, _ = dispatcher._assignment(team, declared, old, args)
+            self.assertEqual(route['route_id'], pro)
+        team['settings']['role_bindings'] = {'backend':{'route_id':pro}}
+        route, reason = dispatcher._assignment(team, task, routes, {})
+        self.assertEqual((route['route_id'], reason['source']), (pro, 'role'))
+        self.save(allowed_routes=[pro])
+        with self.assertRaises(TeamRouteError):
+            self.routes.resolve()
+
+    def test_deepseek_named_variants_and_unrelated_pro_models(self):
+        models = ['deepseek-v4-pro', 'DeepSeek-V4-Pro-0813', 'vanchin/deepseek-v4-pro',
+                  'deepseek-flash', 'deepseek-v4.1-flash', 'dmodel', 'kimi-k3.1-pro']
+        routes = [dict(route_id=m, model=m, allowed=True, available=True) for m in models]
+        routes.append(dict(route_id='opaque', model='alias', protocol='cli_qoder',
+                           label='DeepSeek-V4-Pro · Qoder', allowed=True, available=True))
+        ranked = TeamRoutes.recommend({'preferred_route':models[0]}, routes)
+        self.assertEqual([r['model'] for r in ranked], models[3:])
+
     def test_login_refresh_and_cold_cache_keep_saved_exact_models(self):
         self.sources = []
         rows = [{'id': 'auto', 'default': True}, {'id': 'route-a', 'label': 'qwen4-max'},

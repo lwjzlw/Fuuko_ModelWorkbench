@@ -1,5 +1,8 @@
 """Offline balance/quota tests: loopback stubs stand in for every vendor."""
+from contextlib import redirect_stdout
+import gzip
 import http.client
+import io
 import json
 import sys
 import tempfile
@@ -14,6 +17,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
+import laozhang_usage
+import local_settings
+import mw
 import providers
 import quota
 import server
@@ -100,6 +106,162 @@ class Stub:
                 self.end_headers()
                 self.wfile.write(body)
         return Handler
+
+
+class LaoZhangTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.data = self.root / 'runtime'
+        self.services = self.root / 'services'
+        self.enterContext(patch.object(local_settings, 'tool_services_dir', return_value=self.services))
+        self.enterContext(patch.object(providers, 'get_key', side_effect=AssertionError('no model key')))
+        self.enterContext(patch.object(providers, 'providers', return_value=[]))
+        self.enterContext(patch.object(providers, '_DATA', self.data))
+        self.enterContext(patch.object(quota, '_DATA', None))
+        self.enterContext(patch.object(quota, '_CACHE', {}))
+        self.enterContext(patch.object(quota, '_CACHE_AT', 0.0))
+        self.enterContext(patch.object(mw, '_setup_streams'))
+        self.enterContext(patch.object(mw.Client, 'connect', side_effect=AssertionError('no MW backend')))
+        self.token = 'nap_' + 'synthetic_only_' * 3
+        self.profile = {'success': True, 'data': {'quota': 1250000, 'used_quota': 500001,
+                                                  'access_token': 'response-private', 'email': 'do-not-store'}}
+        self.logs = {'success': True, 'data': [
+            {'type': 2, 'model_name': 'gpt-image-2.6-flare', 'quota': 25000, 'token_name': 'private-name'},
+            {'type': 2, 'model_name': 'gpt-image-2.6-sunburst', 'quota': 50000, 'other': '{"n":2}'},
+            {'type': 2, 'model_name': 'gpt-5-mini', 'quota': 99999},
+            {'type': 1, 'model_name': 'gpt-image-2.6-flare', 'quota': 20000},
+            {'type': 2, 'model_name': 'gpt-image-2.6-flare', 'quota': 0},
+            {'type': 2, 'model_name': 'gpt-image-2.6-flare', 'quota': 25000, 'image_count': 0}]}
+
+    def cli(self, *args):
+        output = io.StringIO()
+        with redirect_stdout(output), patch('sys.stderr', output):
+            status = mw.main(['--data-dir', str(self.data), '--json', *args])
+        self.safe(output.getvalue())
+        return status, json.loads(output.getvalue())
+
+    def safe(self, text):
+        for private in (self.token, 'response-private', 'do-not-store', 'private-name'):
+            self.assertNotIn(private, text)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'DPAPI')
+    def test_local_import_is_atomic_verified_and_create_only(self):
+        source_file = self.root / 'input'
+        raw = ('\ufeff' + self.token + '\r\n').encode('utf8')
+        source_file.write_bytes(raw)
+        path = laozhang_usage._credential(self.data)
+        with patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('no HTTP')) as network:
+            with patch.object(laozhang_usage.os, 'rename', side_effect=OSError(self.token)):
+                self.assertEqual(self.cli('laozhang-import', '--file', str(source_file))[0], 1)
+            self.assertFalse(path.exists())
+            self.assertFalse(list(path.parent.glob('*.tmp')))
+            self.assertEqual(self.cli('laozhang-import', '--file', str(source_file)), (0, {'imported': True}))
+            ciphertext = path.read_bytes()
+            self.assertNotIn(self.token.encode(), ciphertext)
+            self.assertEqual(laozhang_usage.read_token(self.data), self.token)
+            self.assertEqual(source_file.read_bytes(), raw)
+            self.assertEqual(self.cli('laozhang-import', '--file', str(source_file))[0], 1)
+            self.assertEqual(path.read_bytes(), ciphertext)
+            self.assertFalse((path.parent / 'laozhang-image.dpapi').exists())
+            network.assert_not_called()
+
+    def test_cli_only_gets_profile_and_usage_and_decodes_gzip(self):
+        stub = Stub()
+        self.addCleanup(stub.close)
+        stub.route('/api/user/self', gzip.compress(json.dumps(self.profile).encode()),
+                   headers={'Content-Encoding': 'gzip'})
+        stub.route('/api/log/self', self.logs)
+        with patch.object(laozhang_usage, 'ORIGIN', stub.base), \
+                patch.object(laozhang_usage, 'read_token', return_value=self.token):
+            status, value = self.cli('laozhang-balance')
+        self.assertEqual(status, 0)
+        self.assertEqual([req[2] for req in stub.requests], ['/api/user/self', '/api/log/self?type=2&p=0'])
+        for _, headers, _ in stub.requests:
+            self.assertEqual(headers['Authorization'], self.token)
+        self.assertEqual((value['balance_usd'], value['used_usd']), (2.5, 1.000002))
+        self.assertEqual((value['sample_images'], value['avg_usd_per_image']), (3, 0.05))
+        self.assertEqual((value['remaining_images'], value['threshold_images'], value['low_balance']), (50, 50, False))
+        self.assertIsNotNone(datetime.fromisoformat(value['checked_at']).tzinfo)
+        self.assertFalse(self.data.exists())
+
+    def test_no_credential_no_network_and_no_card(self):
+        with patch.object(quota, '_request_json') as request:
+            status, value = self.cli('laozhang-balance')
+            self.assertEqual(status, 1)
+            self.assertIsNone(value['low_balance'])
+            self.assertIn('凭据', value['error'])
+            quota.configure(self.data)
+            self.assertEqual(quota.cached()['accounts'], [])
+            request.assert_not_called()
+
+    def test_targeted_refresh_safe_cache_threshold_and_rotation(self):
+        path = laozhang_usage._credential(self.data)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'synthetic')
+        quota.configure(self.data)
+        with patch.object(laozhang_usage, 'read_token', return_value=self.token) as decrypt, \
+                patch.object(quota, '_request_json', side_effect=[(200, doc, '') for doc in
+                             (self.profile, self.logs)]) as get:
+            self.assertIsNone(quota.cached()['accounts'][0]['result'])
+            quota.refresh(['other'])
+            decrypt.assert_not_called()
+            data = quota.refresh([laozhang_usage.SOURCE_ID])
+            self.assertEqual([call.args[0] for call in get.call_args_list],
+                             ['https://api.laozhang.ai/api/user/self', 'https://api.laozhang.ai/api/log/self?type=2&p=0'])
+            card = data['accounts'][0]
+            self.assertEqual(card['members'][0]['label'], '老张 API（生图）')
+            result = card['result']
+            self.assertEqual(result['balance'], {'amount': 2.5, 'unit': 'USD'})
+            self.assertEqual(result['used']['amount'], 1.000002)
+            self.assertIn('约还能生成 50 张', result['extra'])
+            self.assertFalse(result['low_balance'])
+            self.safe(json.dumps(data))
+            self.safe((self.data / quota.CACHE_FILE).read_text('utf8'))
+            quota.set_laozhang_threshold(51)
+            self.assertTrue(quota.cached()['accounts'][0]['result']['low_balance'])
+            self.assertEqual(laozhang_usage.threshold(self.data), 51)
+            path.write_bytes(b'changed synthetic')
+            self.assertIsNone(quota.cached()['accounts'][0]['result'])
+            path.unlink()
+            self.assertEqual(quota.cached()['accounts'], [])
+            self.assertEqual(get.call_count, 2)
+
+    def test_bad_profile_redirect_or_error_does_not_leak(self):
+        with patch.object(laozhang_usage, 'read_token', return_value=self.token):
+            for status, doc, reason in [
+                (200, {'success': False, 'message': self.token, 'code': 'ACCESS_TOKEN_SCOPE_DENIED'}, 'profile:read'),
+                (200, {'success': True, 'data': {'quota': True, 'used_quota': 1}}, '字段'),
+                (302, {'message': self.token}, '跳转'),
+                (401, {'code': 'ACCESS_TOKEN_EXPIRED', 'message': self.token}, '过期')]:
+                with patch.object(quota, '_request_json', return_value=(status, doc, self.token)) as get:
+                    code, result = self.cli('laozhang-balance')
+                    self.assertEqual(code, 1)
+                    self.assertIn(reason, result['error'])
+                    self.assertIsNone(result['balance_usd'])
+                    self.assertEqual(get.call_count, 1)
+            with patch.object(quota, '_request_json', side_effect=quota.ProbeError(self.token)):
+                self.assertEqual(self.cli('laozhang-balance')[0], 1)
+
+    def test_missing_logs_keep_wallet_without_fictitious_estimate(self):
+        with patch.object(laozhang_usage, 'read_token', return_value=self.token):
+            for status, doc, reason in [
+                (403, {'code': 'ACCESS_TOKEN_SCOPE_DENIED', 'message': self.token}, 'usage:read'),
+                (200, {'success': True, 'data': []}, '生图记录'),
+                (200, {'success': False, 'message': self.token}, '查询失败')]:
+                with patch.object(quota, '_request_json', side_effect=[(200, self.profile, ''), (status, doc, '')]):
+                    code, value = self.cli('laozhang-balance')
+                    self.assertEqual((code, value['balance_usd']), (0, 2.5))
+                    self.assertIn(reason, value['note'])
+                    self.assertIsNone(value['remaining_images'])
+                    self.assertIsNone(value['low_balance'])
+
+    def test_exact_floor_and_empty_wallet(self):
+        with patch.object(laozhang_usage, 'read_token', return_value=self.token):
+            for available, remaining in [(1249999, 49), (0, 0), (-10, 0)]:
+                self.profile['data']['quota'] = available
+                with patch.object(quota, '_request_json', side_effect=[(200, self.profile, ''), (200, self.logs, '')]):
+                    value = quota.laozhang_balance(self.data)
+                    self.assertEqual((value['remaining_images'], value['low_balance']), (remaining, True))
 
 
 class QuotaProbeTests(unittest.TestCase):
@@ -1092,6 +1254,22 @@ class QuotaHttpTests(unittest.TestCase):
         self.assertEqual(code, 400)
         code, _ = self.request('POST', '/api/quota', {'action': 'refresh', 'ids': [1]})
         self.assertEqual(code, 400)
+
+    def test_laozhang_setting_round_trip_without_network(self):
+        with patch.object(local_settings, 'tool_services_dir', return_value=self.root / 'service'), \
+                patch.object(quota, '_request_json') as get:
+            path = laozhang_usage._credential(self.root)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'synthetic')
+            self.assertEqual(self.request('GET', '/api/bootstrap')[1]['laozhang_threshold_images'], 50)
+            body = {'action': 'laozhang_threshold', 'threshold_images': 21}
+            self.assertEqual(self.request('POST', '/api/quota', body), (200, {'threshold_images': 21}))
+            self.assertEqual(self.request('GET', '/api/bootstrap')[1]['laozhang_threshold_images'], 21)
+            for bad in (False, -1, 0, 1000001, '10', 4.5, None):
+                body['threshold_images'] = bad
+                self.assertEqual(self.request('POST', '/api/quota', body)[0], 400)
+            self.assertEqual(laozhang_usage.threshold(self.root), 21)
+            get.assert_not_called()
 
     def test_collapsed_cards_are_a_saved_page_preference(self):
         code, data = self.request('GET', '/api/quota')

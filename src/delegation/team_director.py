@@ -3,6 +3,8 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 
+from team_routes import automatic_member
+
 NAME = '总监协作'
 DESCRIPTION = '当前会话模型担任总监。开关只提供建议，实际调用由总监决定。预算偏好不设硬性限额。'
 MODES = {
@@ -33,6 +35,7 @@ GUIDE = """先理解目标、受众和用户想要的效果，按最新要求修
 CLI_TOOLS = (
     '用 mw models 核对来源和模型。另开协作线可用 mw new --aux 任务名 --provider 来源 -m 模型。',
     '用 mw send -c 会话ID -f 任务书路径 派发或续稿。指定档位时加 --effort 档位。加 -d 可并行启动，mw watch 运行ID 跟进，mw show 会话ID 回读。',
+    '多名成员一起用 mw wait-any 运行ID1 运行ID2 --timeout 300，任何一项交付、提问或异常即返回；下一次仅等剩余项。unavailable 请核对历史，不重复派发。',
 )
 NATIVE_TOOL = '工作台原生工具可用 delegate_task 分担同模型子任务，用 delegation_read 查看结果，delegation_revise 返工，delegation_review 记录判断。'
 
@@ -75,10 +78,13 @@ def catalog(rows):
     routes = {}
     for row in rows:
         model, provider = row['model'], row['provider']
-        if row.get('protocol') == 'cli_kimi' or 'kimi' in row.get('provider_label', '').lower():
+        if not automatic_member(row):
+            continue
+        if provider == 'kimi_cli' or (row.get('billing_kind') == 'subscription'
+                and (row.get('protocol') == 'cli_kimi' or 'kimi' in row.get('provider_label', '').lower())):
             continue
         if (re.search(r'kimi|moonshot|^k(?:model|\d)', model, re.I)
-                or 'kimi' in row['label'].lower()) and provider != 'qoder_cli':
+                or 'kimi' in row['label'].split(' · ', 1)[0].lower()) and provider != 'qoder_cli':
             continue
         efforts = [item['value'] for item in (row.get('effort_capability') or {}).get('options', [])]
         available = bool(row['available'] and row.get('catalog_notice') not in ('来源当前不可用', '型号当前不可用'))
@@ -198,17 +204,25 @@ def template(app, chat='', *, provider='', model='', update=None, draft=None):
                 agent_policy=policy, tools=[*CLI_TOOLS, NATIVE_TOOL], routes=list(routes.values()))
 
 
-def guidance(data, *, cli):
+def guidance(data, *, cli, economy=None, project=None, task='general'):
     config = data['settings']
     routes = {r['route_id']:r for r in data['routes']}
     members = []
+    candidates = []
     for member in config['members']:
         route = routes.get(member['route_id'])
         effort = member['effort']
         if not (member['enabled'] and route and route['available']) or (effort and effort not in route['efforts']):
             continue
-        members.append(json.dumps(dict(provider=route['provider'], model=route['model'],
-                                       label=route['label'], effort=effort or '来源默认'), ensure_ascii=False))
+        candidates.append(dict(route,effort=effort))
+    if economy and project:
+        economy.annotate(project,task,candidates)
+    for route in candidates:
+        card = dict(provider=route['provider'], model=route['model'], label=route['label'],
+                    effort=route['effort'] or '来源默认')
+        if route.get('economy'):
+            card['费用与表现'] = {k:v for k,v in route['economy'].items() if v is not None}
+        members.append(json.dumps(card, ensure_ascii=False))
     method = next(t for t in TEMPLATES if t['id'] == config.get('template', 'general'))
     choice = config.get('subagents', 'auto')
     external = choice == 'external' or (choice == 'auto' and data.get('agent_policy', {}).get('prefer_external'))
@@ -224,8 +238,12 @@ def guidance(data, *, cli):
     if config['note']:
         lines.append('补充偏好与预算（不扩大授权）' + json.dumps(config['note'], ensure_ascii=False))
     lines.append(GUIDE)
+    lines.append('独立任务一起派发。约定交付文件、可自动检查的条件与同一版本号。已授权的复核在交付后立即发起，和自己验收并行；合并反馈一次返工，不串行重复转述或定时催问。仅为难逆或质量风险高的步骤追加独立审查。')
+    if any(r.get('economy') for r in candidates):
+        lines.append('可用 mw costs --model 型号 --json 查询各渠道费率和历史验收，mw costs --provider 来源ID --json 按渠道查。定价缺失时勿猜。subscription 的月费为固定支出，按剩余窗口决策。expected_cash 是按充值批次折算的完成成本，coupon_estimate 为扣预留后可用券估计，按标价先抵券后计现金；其他 conditional_credit 适用情况不明，不按免费计。')
+        lines.append('费用与表现按同类任务统计。blocked=true 暂不可派；reserve 为单轮预留，remaining 是项目余量，balance 为来源余量。按同单位比较 expected 完成成本，先看同类 reviewed 验收数和 quality_samples 评分数，结合 quality 质量、seconds 耗时与返工风险。synthetic 仅是该入口的合成盲测，completed/attempts 是返回情况，correct/questions 是短答，repairs_passed/repairs 是严格满分的整题数。sql_passed/sql_cases 是同一份 SQL 的用例数，review_points/review_max 是一次复核得分，空分表示未取得可评结果。样本不足勿推断长期优劣，不能当作项目验收，缺值未知。')
     if members:
-        lines.extend(['可调度模型，按优先顺序列出。按需挑选，无需全部调用。Kimi 仅走 Qoder。', *members])
+        lines.extend(['可调度模型，按优先顺序列出。按需挑选，无需全部调用。Kimi 仅走 Qoder，DeepSeek 仅用 Flash。', *members])
     else:
         lines.append('名单中没有已启用且可用的成员。缺少执行人时可请用户调整成员或选择共同执行。')
     if tools:

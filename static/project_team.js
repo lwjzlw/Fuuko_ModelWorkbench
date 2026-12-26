@@ -152,7 +152,20 @@ function renderTeamEffort(wrap,select){
 function changeTeamEffort(){
   const key=overrideKey(),value=$('effortSelect').value;
   if(value==='inherit')overrides.delete(key);else overrides.set(key,{value});
-  renderEffort();
+  renderEffort();draftSettingsChanged({turn:true});
+}
+function draftEffort(){return overrides.get(overrideKey())?.value;}
+function restoreDraftSettings(settings){
+  const selected=normalizeSelection(settings.team_selection);
+  if(state.chat){
+    state.chat.team_selection=selected;
+    state.chat.team_assist=Boolean(!selected&&settings.team_assist);
+  }
+  selections.set(selectionKey(),selected);
+  $('modeSelect').value=selected?'team':'full';
+  const key=overrideKey();
+  if(selected&&Object.hasOwn(settings,'team_effort'))overrides.set(key,{value:settings.team_effort});
+  else overrides.delete(key);
 }
 function assistEnabled(){
   return !selection()&&Boolean(state.chat?state.chat.team_assist:composerDraft().teamAssist);
@@ -217,6 +230,7 @@ async function chooseOrdinaryMode(enabled){
       draft.teamAssist=enabled;delete draft.teamSelection;
     }
     overrides.delete(prior);selections.set(key,null);
+    if(selectionKey()===key)draftSettingsChanged();
   }finally{
     if(selectionWrites.get(key)===serial)selectionWrites.delete(key);
     if(selectionKey()===key){$('modeSelect').value=selection()?'team':'full';renderProvider();contextChanged();}
@@ -287,6 +301,7 @@ async function chooseSelection(value,{close=true,keepVersion=false}={}){
       if(chosen)composerDraft().teamAssist=false;
     }
     if(chosen?.mode==='chat'||priorKey!==JSON.stringify([key,chosen?.mode,chosen?.id||'']))overrides.delete(priorKey);
+    if(selectionKey()===key)draftSettingsChanged();
   }catch(error){
     if(selectionWrites.get(key)===serial){
       selections.set(key,previous);
@@ -408,8 +423,16 @@ const director=createDialog('teamDirectorDialog','总监设置'),directorBody=no
 const directorClose=director.querySelector('.dialog-heading button');
 directorClose.className='icon-button';
 directorClose.setAttribute('aria-label','关闭总监设置');
+directorClose.autofocus=true;
 directorClose.title='关闭总监设置（Esc）';
 directorClose.replaceChildren(icon('close'));
+function economyLink(id){
+  const link=action('费用与预算',()=>globalThis.MWEconomy.open(directorEditor?.draft?.template),'secondary-button');
+  link.id=id;link.setAttribute('aria-haspopup','dialog');link.title='查看当前项目支出、预留与绩效，维护来源单价和余额';
+  return link;
+}
+const directorLinks=node('div','director-links');
+directorLinks.append(economyLink('directorEconomy'));directorClose.before(directorLinks);
 const directorFooter=node('div','dialog-footer director-footer'),directorNotice=note('');
 directorNotice.id='directorNotice';directorNotice.setAttribute('role','status');
 director.append(directorBody,directorFooter);
@@ -652,10 +675,10 @@ function renderDirector(editor,message=''){
   if(chatId||editor.composer){
     const local=action(chatId?'仅用于本聊天':'仅用于本草稿',()=>saveDirector(editor,'chat',draft),'primary-button');
     local.id='directorSaveChat';
-    local.title=chatId?'单独保存到此聊天，保留全局模板':'启用总监建议后随首条消息发送。刷新页面会丢失未发送的模板。';
+    local.title=chatId?'单独保存到此聊天，保留全局模板':'模板随草稿保存，启用总监建议后随首条消息发送。';
     directorFooter.append(local);
   }
-  directorMessage(message||(editor.composer?'草稿模板仅在本窗口生效，刷新后丢失。':''));
+  directorMessage(message||(editor.composer?'此模板随本草稿保存在本机。':''));
 }
 function directorData(editor,data){
   // An unsent conversation has a project-scoped composer object, not a server chat id.
@@ -675,6 +698,7 @@ async function saveDirector(editor,scope,settings){
     if(scope==='chat'&&editor.composer){
       if(settings)editor.composer.teamAssistSettings=structuredClone(settings);
       else delete editor.composer.teamAssistSettings;
+      if(editor.composer===composerDraft())draftSettingsChanged();
       data={...editor.data,settings:editor.data.global_settings,scope:'global'};
     }else{
       data=await api('/api/team/director',{...(editor.chatId?{chat_id:editor.chatId}:{}),
@@ -684,7 +708,7 @@ async function saveDirector(editor,scope,settings){
     directorData(editor,data);
     const message=scope==='global'?'全局模板已更新'+(editor.data.scope==='chat'?'，此处仍使用单独模板。':'。'):
       !settings?'已跟随全局模板。':editor.chatId?'已保存到本聊天。':
-      '已存入本草稿。启用总监建议后首发带入，刷新页面会丢失草稿模板。';
+      '已存入本草稿。启用总监建议后随首条消息发送。';
     renderDirector(editor,message);
   }catch(error){
     directorMessage('未保存。'+error.message,true);
@@ -794,7 +818,7 @@ function renderRunPreferences(){
       const data=await api('/api/run-preferences',{previous:prefs,parallel_limit:number,exclude_auto_sources:ids});
       state.runPreferences=data.run_preferences;Object.assign(prefs,data.run_preferences);
       state.defaultProvider=data.default.provider;state.defaultModel=data.default.model;state.defaultModelSource=data.default.source;
-      if(!state.chat&&!selection()&&(excludedFromDefaults(state.provider)||!state.provider)){
+      if(!state.chat&&!selection()&&!composerDraft().settings&&(excludedFromDefaults(state.provider)||!state.provider)){
         applyDefaultSelection();updateComposer();
       }
       value.textContent=describe(state.runPreferences);
@@ -824,8 +848,38 @@ const cliSettings=settingsLink('CLI 设置','terminal',()=>{
   if(source)return openCliSettings(source.id);
 });
 cliSettings.id='cliSettingsButton';
+const imageAlert=node('details','team-fold');
+imageAlert.id='laozhangAlerts';
+general.append(imageAlert);
+function renderImageAlert(){
+  imageAlert.replaceChildren();imageAlert.open=false;
+  imageAlert.hidden=!Number.isInteger(state.laozhangThreshold);
+  if(imageAlert.hidden)return;
+  const summary=node('summary'),value=node('span','team-fold-value','少于 '+state.laozhangThreshold+' 张');
+  summary.append(node('span','','老张 API 生图提醒'),value,icon('chevron'));
+  imageAlert.append(summary);
+  const limit=field(imageAlert,'预计可生成张数低于此值时提醒','laozhangThreshold',state.laozhangThreshold,
+    {type:'number',min:1,step:1});
+  limit.required=true;limit.max='1000000';
+  const result=node('span','field-hint');result.setAttribute('role','status');
+  const save=action('保存',async()=>{
+    if(!limit.reportValidity())return;
+    save.disabled=limit.disabled=true;
+    result.textContent='正在保存…';
+    try{
+      const data=await api('/api/quota',{action:'laozhang_threshold',threshold_images:limit.valueAsNumber});
+      state.laozhangThreshold=data.threshold_images;
+      value.textContent='少于 '+state.laozhangThreshold+' 张';
+      result.textContent='已保存';
+    }catch(error){result.textContent=error.message||'未能保存设置。';}
+    finally{save.disabled=limit.disabled=false;}
+  });
+  const actions=node('div','team-actions');actions.append(save,result);
+  imageAlert.append(note('默认 50 张。刷新额度时按近期生图均价估算，低于设定值会在额度面板提醒。终端查询使用相同设置。'),actions);
+}
 function renderGeneral(){
   renderRunPreferences();
+  renderImageAlert();
   maintenance.open=false;
   $('openHandoff').disabled=!state.chat?.id||state.chat.origin==='delegation';
   cliSettings.hidden=!settingsCli();
@@ -1277,6 +1331,9 @@ function renderSettings(){
   });
   renderMemberPool(settingSection('teamRoutesGroup','成员模型与来源'));
 const budgets=settingSection('teamBudgetGroup','预算'),budgetGrid=node('div','team-form-grid');budgets.append(budgetGrid);
+  const projectCost=node('div','team-economy-entry');
+  projectCost.append(economyLink('teamEconomy'),note('项目总预算覆盖直接对话、总监建议和托管任务。下方限制仅用于项目托管。'));
+  budgetGrid.before(projectCost);
 field(budgetGrid,'现金预算（含估算）','teamMaxCash',data.max_cash,{type:'number',placeholder:'不设置',min:0,step:'any'});field(budgetGrid,'币种','teamCashCurrency',data.cash_currency||'CNY',{choices:[['CNY','CNY · 人民币'],['USD','USD · 美元'],['EUR','EUR · 欧元']]});
 field(budgetGrid,'累计时间（分钟）','teamMaxRuntime',data.max_runtime==null?'':Number(data.max_runtime)/60,{type:'number',placeholder:'不设置',min:0.01,step:'any'});field(budgetGrid,'模型步骤数','teamMaxSteps',data.max_steps,{type:'number',placeholder:'不设置',min:1,step:1});
   field(budgetGrid,'计费请求费用未知时','teamUnknownCost',data.pause_on_unknown_cost?'pause':'allow',{choices:[['allow','显示提醒，继续派发'],['pause','暂停派发新成员']]});
@@ -1800,6 +1857,6 @@ async function loadTeamScores(){
   if(panel.open&&view.tab==='review')renderTeam();
 }
 function renderReview(team){panelBody.append(ratingWidget(team.rating,null));const history=node('section','team-history');history.append(node('h3','','岗位历史表现'),note('按“岗位 × 模型与来源”汇总负责人验收、返工与用户评价。同一尝试只计一次，排除基础设施故障。启用加权后满 3 次才影响排序。换人建议要求候选至少 5 次且评分领先至少 0.15，不自动改绑定。'));panelBody.append(history);if(!view.scores){history.append(note('正在读取历史记录…'));if(!view.scoresLoading)loadTeamScores();return;}if(view.scores.error){history.append(note('历史评分暂不可用：'+view.scores.error));return;}const groups=view.scores.roles||[];if(!groups.length){history.append(note('还没有历史记录。项目组任务经负责人验收后会自动记录。'));return;}for(const group of groups){const box=node('section','team-score-group');box.append(node('h4','',group.role?roleName(group.role):'未指定岗位'));const table=node('table','team-score-table'),head=node('tr');for(const label of ['模型与来源','样本','首次通过','最终通过','平均返工','耗时中位数','用户评价'])head.append(node('th','',label));const thead=node('thead');thead.append(head);const body=node('tbody');for(const stat of group.routes||[]){const row=node('tr');row.append(node('td','',routeLabel(stat.route_id)||stat.label||stat.route_id),node('td','',String(stat.samples??0)+(stat.low_sample?' · 不足':'')+(stat.independent_samples!=null?'（独立审核 '+stat.independent_samples+'）':'')),node('td','',percent(stat.first_pass_rate)),node('td','',percent(stat.accept_rate)),node('td','',typeof stat.avg_revisions==='number'?stat.avg_revisions.toFixed(1):'未知'),node('td','',typeof stat.median_duration_ms==='number'?Math.round(stat.median_duration_ms/60000)+' 分钟':'未知'),node('td','',stat.user_samples?Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）':'无'));body.append(row);}table.append(thead,body);const wrap=node('div','team-score-wrap');wrap.append(table);box.append(wrap);history.append(box);}for(const tip of view.scores.suggestions||[])history.append(note('提示 · '+roleName(tip.role)+'：'+routeLabel(tip.suggested_route_id)+(tip.reason?'（'+tip.reason+'）':'')+'。可在“设置 → 项目组 → 分工与审核”中改用。'));}
-globalThis.MWTeam={openSettings,open:openTeam,contextChanged,restoreMode,refresh:refreshTeam,selection,selectionBusy,renderAssist,sendField,sent,renderTeamEffort,changeTeamEffort,ordinary,newDraft,decorateProvider,inputProvider,requestRoute};
+globalThis.MWTeam={openSettings,open:openTeam,contextChanged,restoreMode,refresh:refreshTeam,selection,selectionBusy,renderAssist,sendField,sent,renderTeamEffort,changeTeamEffort,ordinary,newDraft,decorateProvider,inputProvider,requestRoute,draftEffort,restoreDraftSettings};
 setSettingsPage('general');contextChanged();
 })();

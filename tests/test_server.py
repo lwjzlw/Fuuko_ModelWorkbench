@@ -11,6 +11,8 @@ def fake_worker():
     last = request["messages"][-1]["content"]
     if last == "FAKE_EMPTY":
         print(json.dumps({"type": "result", "text": ""}), flush=True)
+    elif last == "FAKE_WORKSPACE":
+        print(json.dumps({"type": "result", "text": request["workspace"]}), flush=True)
     elif last == "FAKE_LARGE_EVENT":
         print(json.dumps({"type": "status", "text": "x" * (13 * 1024 * 1024) + "完整"}), flush=True)
         print(json.dumps({"type": "result", "text": "large event consumed"}), flush=True)
@@ -843,6 +845,61 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST","/api/memory/restore",{"revision_id":one["id"]})[0],200)
         self.assertEqual(self.app.store.memories(self.project["id"],"claude","exact-test")["model"],"one")
         self.assertEqual(self.request("POST","/api/project/update",{"id":self.project["id"],"name":"renamed"})[0],200)
+
+    def test_rebind_renamed_directory_uses_new_workspace_in_existing_chat(self):
+        store, identity = self.app.store, self.project['id']
+        message = store.add_message(self.chat['id'], 'user', 'before rename')
+        store.save_memory(identity, 'claude', 'exact-test', 'project', 'still here')
+        store.save_draft(identity, self.chat['id'], 'draft')
+        drafts = store.drafts()
+        target = self.project_dir.rename(self.root / '移动 后')
+        code, data = self.request('POST', '/api/send', {'chat_id': self.chat['id'], 'provider': 'claude',
+                                  'model': 'exact-test', 'text': 'not accepted', 'mode': 'full'})
+        self.assertEqual(code, 400, data)
+        self.assertIn('项目设置', data['error'])
+        self.assertTrue(self.request('GET', '/api/bootstrap')[1]['project_path_edit'])
+        code, data = self.request('POST', '/api/project/update', {
+            'id': identity, 'expected_path': self.project['path'], 'path': str(target)})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data['project']['path'], str(target.resolve()))
+        self.assertEqual(store.add_project('same folder', target)['id'], identity)
+        self.assertEqual(store.drafts(), drafts)
+        self.assertEqual(store.memories(identity, 'claude', 'exact-test')['project'], 'still here')
+        self.assertEqual(self.wait_done(self.send('FAKE_WORKSPACE', mode='full')), 'complete')
+        chat = store.get_chat(self.chat['id'])
+        self.assertEqual(chat['project_id'], identity)
+        self.assertEqual(len(chat['messages']), 3)
+        self.assertEqual(chat['messages'][0]['id'], message['id'])
+        self.assertEqual(chat['messages'][-1]['content'], str(target.resolve()))
+        self.assertFalse(self.project_dir.exists())
+
+    def test_project_invalid_or_conflicting_folder_keeps_all_fields(self):
+        store = self.app.store
+        store.update_project(self.other_project['id'], archived=True)
+        before = store.projects()
+        for value in (None, '', 'relative', str(self.root / 'absent'), __file__, str(Path.home()),
+                      self.root.anchor, str(self.other_dir), str(self.other_dir / '..' / self.other_dir.name)):
+            with self.subTest(path=value):
+                code, data = self.request('POST', '/api/project/update', {
+                    'id': self.project['id'], 'name': 'should not save', 'archived': True, 'path': value})
+                self.assertEqual(code, 400, data)
+                self.assertEqual(store.projects(), before)
+
+    def test_project_folder_busy_or_stale_edit(self):
+        new = self.root / 'new'
+        new.mkdir()
+        body = {'id': self.project['id'], 'path': str(new), 'expected_path': self.project['path']}
+        run = self.send('FAKE_HANG', mode='full')
+        code, data = self.request('POST', '/api/project/update', body)
+        self.assertEqual(code, 400, data)
+        self.assertIn('任务', data['error'])
+        self.app.cancel(run['id'])
+        self.assertEqual(self.wait_done(run), 'cancelled')
+        self.assertEqual(self.request('POST', '/api/project/update', body)[0], 200)
+        code, data = self.request('POST', '/api/project/update', {**body, 'path': str(self.project_dir)})
+        self.assertEqual(code, 400, data)
+        self.assertIn('其他窗口', data['error'])
+        self.assertEqual(self.app.store.add_project('existing', new)['id'], self.project['id'])
 
     def test_tool_history_failure_still_saves_final(self):
         run = self.send("FAKE_ECHO")
