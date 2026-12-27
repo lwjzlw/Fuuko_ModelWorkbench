@@ -11,33 +11,41 @@ import uuid
 from attachments import checked_path
 from organization_store import now
 from session_lifecycle import create_item, link_item
-from store import _chat_row
+from store import _chat_row, decode_draft
 
 
-def _draft(payload):
-    try:
-        draft = json.loads(payload)
-        ids = draft.get('attachment_ids', [])
-        if isinstance(ids, list) and all(isinstance(v, str) for v in ids):
-            return draft
-    except (AttributeError, TypeError, ValueError, RecursionError):
-        pass
-    raise ValueError('草稿数据异常，未移动对话。')
+def _imported_supplements(db, chat_id):
+    """Migrated mid-turn uploads live on receipts, outside message_attachments."""
+    rows = db.execute('''SELECT t.message_id,t.payload FROM messages m
+        JOIN session_transfer_items i ON i.message_id=m.id
+        JOIN message_tools t ON t.message_id=m.id
+        WHERE m.chat_id=? AND instr(t.payload,'"user_followup"')''', (chat_id,))
+    for row in rows:
+        tools = json.loads(row['payload'])
+        files = [item for call in tools if call.get('name') == 'user_followup'
+                 and isinstance(call.get('arguments'), dict)
+                 for item in call['arguments'].get('attachments', [])]
+        if files:
+            yield row['message_id'], tools, files
 
 
-def _move_attachments(store, db, chat_id, source, target):
+def move_attachments(store, db, chat_id, source, target):
     """Move exclusive IDs. Shared uploads keep their source ID and immutable bytes."""
     if db.execute('SELECT 1 FROM composer_drafts WHERE project_id=? AND chat_key=?',
                   (target, chat_id)).fetchone():
         raise ValueError('目标项目已有同一会话的草稿，为保留双方内容，未移动。')
     row = db.execute('SELECT payload FROM composer_drafts WHERE project_id=? AND chat_key=?',
                      (source, chat_id)).fetchone()
-    draft = _draft(row['payload']) if row else None
+    draft = decode_draft(row['payload']) if row else None
     ids = {r[0] for r in db.execute('''SELECT a.attachment_id FROM message_attachments a
         JOIN messages m ON m.id=a.message_id WHERE m.chat_id=?''', (chat_id,))}
     if draft:
         ids.update(draft.get('attachment_ids', []))
-    shared = set()
+    # The original archive and the continued chat share the immutable
+    # supplement. Keep its existing ID valid for the source when moving either.
+    supplements = list(_imported_supplements(db, chat_id))
+    shared = {item['id'] for _, _, files in supplements for item in files}
+    ids.update(shared)
     if ids:
         # A draft-only upload here may already be attached to some other chat.
         shared.update(r[0] for r in db.execute('''SELECT DISTINCT a.attachment_id
@@ -47,7 +55,7 @@ def _move_attachments(store, db, chat_id, source, target):
         for other in db.execute('SELECT payload FROM composer_drafts WHERE project_id=? AND chat_key<>?',
                                 (source, chat_id)):
             try:
-                shared.update(_draft(other['payload']).get('attachment_ids', []))
+                shared.update(decode_draft(other['payload'])['attachment_ids'])
             except ValueError:
                 # An unreadable, unrelated draft must not lose any existing references.
                 shared.update(ids)
@@ -73,11 +81,19 @@ def _move_attachments(store, db, chat_id, source, target):
             FROM attachments WHERE id=?''', (new_id, target, identity))
         db.execute('''UPDATE message_attachments SET attachment_id=? WHERE attachment_id=?
             AND message_id IN (SELECT id FROM messages WHERE chat_id=?)''', (new_id, identity, chat_id))
+    for message_id, tools, files in supplements:
+        for item in files:
+            item['id'] = remapped[item['id']]
+        db.execute('UPDATE message_tools SET payload=? WHERE message_id=?',
+                   (json.dumps(tools, ensure_ascii=False, separators=(',', ':')), message_id))
     if row:
         draft['attachment_ids'] = [remapped.get(i, i) for i in draft.get('attachment_ids', [])]
         db.execute('''UPDATE composer_drafts SET project_id=?,payload=?
             WHERE project_id=? AND chat_key=?''',
                    (target, json.dumps(draft, ensure_ascii=False), source, chat_id))
+    # The materialized draft already includes the returns. Do not replay
+    # source-project attachment IDs in the destination after a move.
+    db.execute('UPDATE composer_receipts SET payload=NULL WHERE chat_id=?', (chat_id,))
     return remapped
 
 
@@ -168,7 +184,7 @@ def move(store, chat_id, project_id, expected_project_id):
                           (chat_id,)).fetchone():
                 raise ValueError('会话还有任务在运行，请结束后再移动。')
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            remapped = _move_attachments(store, db, chat_id, expected_project_id, project_id)
+            remapped = move_attachments(store, db, chat_id, expected_project_id, project_id)
             _move_work(store, db, chat, project_id, tables)
             if 'recall_documents' in tables:
                 # Re-scope searchable transcripts only. Project notes stay where authored.

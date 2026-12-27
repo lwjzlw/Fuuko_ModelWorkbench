@@ -10,6 +10,8 @@ function node(tag){return {tag,className:'',textContent:'',value:'',checked:fals
   append(...n){this.children.push(...n);},replaceChildren(...n){this.children=[...n];},setAttribute(k,v){this[k]=v;},addEventListener(k,f){this.listeners[k]=f;},
   querySelectorAll(sel){const out=[];const walk=n=>{for(const c of n.children||[]){if(c&&c.dataset&&c.dataset.cliKey)out.push(c);if(c&&c.children)walk(c);}};walk(this);return out;}};}
 const fields={};const $=id=>fields[id]??=node('div');
+const footer=node('footer');
+$('cliSaveOptions').closest=selector=>{assert.equal(selector,'.cli-dialog-footer');return footer;};
 const el=(tag,cls,text)=>{const n=node(tag);n.className=cls||'';if(text!==undefined)n.textContent=String(text);return n;};
 const button=(label,ic,action,cls)=>{const n=node('button');n.className=cls||'';n.textContent=label;n.listeners.click=action;return n;};
 const calls=[];let modelsReply={models:[{id:'gemini-x',label:'Gemini X'}]};
@@ -75,6 +77,7 @@ const lib=new Function('$','state','el','button','api','toast','guarded','normal
   // Settings panel renders the schema and posts typed values.
   await lib.openCliSettings('agy_cli');
   assert.strictEqual($('cliDialog').open,true);
+  assert.strictEqual(footer.hidden,false);
   const inputs=$('cliSettingsBody').querySelectorAll('[data-cli-key]');
   assert.deepStrictEqual(inputs.map(i=>i.dataset.cliKey),['full_mode','sandbox','print_timeout','add_dirs','settings','skip_permissions']);
   assert.match($('cliSessionInfo').textContent,/conv1/);assert.strictEqual($('cliResetSession').disabled,false);

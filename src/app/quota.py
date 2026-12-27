@@ -1116,6 +1116,8 @@ def _agy(item, timeout, result):
     windows = parse_agy_usage(document)
     if done.returncode != 0 or not windows:
         diagnostic = done.stderr.decode('utf-8', 'replace').lower()
+        if cli_agy.location_error(diagnostic):
+            raise ProbeError('Antigravity 的地区资格检查未通过，无法读取额度。普通聊天可单独通过 ACP 验证。')
         if any(marker in diagnostic for marker in ('authentication required', 'not logged', 'unauthorized', 'log in', 'login')):
             raise ProbeError('本机 agy 尚未登录或登录已失效，请在电脑端登录后刷新。', 401)
         # CLI diagnostics can contain OAuth URLs, client IDs, state and account

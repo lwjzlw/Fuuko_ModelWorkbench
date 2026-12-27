@@ -5,6 +5,7 @@ the project path is a user-selected directory association, not file access.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -248,15 +249,28 @@ def _digest(rows, maximum):
         if row['status'] in ('error', 'cancelled'):
             return {'role': 'assistant', 'message_id': row['id'], 'status': row['status'], 'text': _clip(row['content'], 200, tail=True)}
         return {'role': 'assistant', 'message_id': row['id'], 'text': _clip(row['content'], 400)}
+    def gap(left, right):
+        if right - left <= 1:
+            return None
+        label = '其后' if right == len(rows) else '中间'
+        return {'omitted': f'{label} {right - left - 1} 条消息未列出'}
+
     def render(chosen):
         rendered, previous = [], -1
         for index in sorted(chosen):
-            if index - previous > 1:
-                rendered.append({'omitted': f'中间 {index - previous - 1} 条消息未列出'})
-            rendered.append(chosen[index]); previous = index
-        if len(rows) - previous > 1:
-            rendered.append({'omitted': f'其后 {len(rows) - previous - 1} 条消息未列出'})
+            if omitted := gap(previous, index):
+                rendered.append(omitted)
+            rendered.append(chosen[index])
+            previous = index
+        if omitted := gap(previous, len(rows)):
+            rendered.append(omitted)
         return json.dumps(rendered, ensure_ascii=False)
+
+    def cost(item):
+        # For a nonempty JSON list, the two brackets cost exactly as much
+        # as one ", " separator. Each element therefore contributes len + 2.
+        return 0 if item is None else len(json.dumps(item, ensure_ascii=False)) + 2
+
     chosen = {}
     if first is not None:
         chosen[first] = entry(first)
@@ -279,14 +293,23 @@ def _digest(rows, maximum):
     # interprets their content as authorization or silently invents task state.
     order = [i for i, row in enumerate(rows) if row['role'] == 'user']
     order += [i for i in reversed(range(len(rows))) if rows[i]['role'] != 'user']
+    indices = sorted(chosen)
+    used = len(render(chosen))
     for index in order:
         if index in chosen:
             continue
         item = entry(index)
-        candidate = {**chosen, index: item}
-        if len(render(candidate)) > maximum:
-            continue
-        chosen = candidate
+        # Inserting one excerpt replaces just the gap between its neighbours.
+        # Preserve the greedy order, including smaller turns after a rejected one.
+        pos = bisect_left(indices, index)
+        left = indices[pos - 1] if pos else -1
+        right = indices[pos] if pos < len(indices) else len(rows)
+        size = (used - cost(gap(left, right)) + cost(gap(left, index))
+                + cost(item) + cost(gap(index, right)))
+        if size <= maximum:
+            indices.insert(pos, index)
+            chosen[index] = item
+            used = size
     rendered = render(chosen)
     return DIGEST_LABEL + rendered if len(rendered) <= maximum else ''
 
@@ -352,12 +375,51 @@ def _draft_settings(value):
     return value
 
 
+def decode_draft(payload):
+    """Validate legacy rows before reading, moving or reconciling a draft."""
+    try:
+        draft = json.loads(payload)
+        if not isinstance(draft, dict):
+            raise ValueError
+        text = draft.setdefault('text', '')
+        files = draft.setdefault('files', [])
+        ids = draft.setdefault('attachment_ids', [])
+        if (not isinstance(text, str) or '\x00' in text or not isinstance(files, list)
+                or not all(isinstance(f, str) and f and '\x00' not in f for f in files)
+                or not isinstance(ids, list) or len(ids) != len(set(ids))):
+            raise ValueError
+        for identity in ids:
+            _id(identity)
+        if draft.get('edit_id') is not None:
+            _id(draft['edit_id'])
+        _draft_settings(draft.get('settings'))
+        return draft
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError('草稿数据异常，原件未修改。') from None
+
+
 def _chat_row(row):
     result = dict(row)
     result["archived"] = bool(result["archived"])
     # Read-only toolbox sessions can open an older database before the first migration.
     result["title_locked"] = bool(result.get("title_locked", False))
     return result
+
+
+def _director_replay_note(note, enabled, active):
+    """Preserve signed native prefixes only while the relevant context is still allowed."""
+    from turn_notes import TURN_NOTE_OPEN, TURN_NOTE_CLOSE
+    if not note.startswith(TURN_NOTE_OPEN + '总监接续参考。'):
+        return note
+    goal, end, rest = note.partition(TURN_NOTE_CLOSE)
+    if not end:
+        return ''
+    sources = set(re.findall(r'\n直接关联对话 ([a-f0-9]{32})\n', goal))
+    if sources - active:
+        # The regular linked-chat digest, if present, may mention the revoked chat too.
+        prefix, found, digest = rest.partition(TURN_NOTE_OPEN + '用户已把以下旧对话关联到当前对话（')
+        return prefix if found and digest.endswith(TURN_NOTE_CLOSE) else rest
+    return note if enabled else rest
 
 
 def _message_row(row):
@@ -426,7 +488,10 @@ class Store:
             return
         with self._connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
+            # executescript commits a pending transaction in legacy sqlite3 mode.
+            # Acquire the writer inside it, before *any* column check or migration.
             db.executescript("""
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL,
                     path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
@@ -521,8 +586,9 @@ class Store:
                     message_id TEXT NOT NULL REFERENCES messages(id),
                     seq INTEGER NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY(message_id,seq));
-                PRAGMA user_version=8;
             """)
+            if db.execute('PRAGMA user_version').fetchone()[0] < 8:
+                db.execute('PRAGMA user_version=8')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(projects)')}
             if 'archived' not in columns:
                 db.execute('ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1))')
@@ -537,10 +603,6 @@ class Store:
             # Per-chat reasoning level ('' follows the source/CLI setting).
             if 'effort' not in {row['name'] for row in db.execute('PRAGMA table_info(chats)')}:
                 db.execute("ALTER TABLE chats ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
-            # Workers may concurrently open an older database. Serialize the migration
-            # with the writes below, then inspect columns after acquiring the lock.
-            if not db.in_transaction:
-                db.execute('BEGIN IMMEDIATE')
             # Empty defaults deliberately leave pre-upgrade history read. These
             # are display metadata only, never a claim about authorship or access.
             chat_columns = {row['name'] for row in db.execute('PRAGMA table_info(chats)')}
@@ -571,6 +633,20 @@ class Store:
                     project_id TEXT NOT NULL REFERENCES projects(id),
                     chat_key TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL,
                     PRIMARY KEY (project_id, chat_key))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS composer_receipts (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL, input_id TEXT NOT NULL, action TEXT NOT NULL,
+                    payload TEXT, UNIQUE(chat_id,run_id,input_id,action))''')
+            db.execute('CREATE INDEX IF NOT EXISTS composer_receipt_order ON composer_receipts(chat_id,seq)')
+            # Durable import receipts. A lost HTTP reply must not create a second
+            # chat or restore a draft the user has since edited or submitted.
+            db.execute('''CREATE TABLE IF NOT EXISTS session_transfers (
+                    package_id TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                    source_id TEXT UNIQUE NOT NULL REFERENCES chats(id),
+                    chat_id TEXT UNIQUE NOT NULL REFERENCES chats(id),
+                    metadata TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS session_transfer_items (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id), metadata TEXT NOT NULL)''')
 
         from session_lifecycle import migrate
         migrate(self)
@@ -729,7 +805,9 @@ class Store:
         Messages, titles and timestamps are kept; the composer draft follows the chat. Chats whose
         messages carry attachments stay put: attachments are owned by their project.
         """
+        from chat_transfer import move_attachments
         with self._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
             chat = db.execute('SELECT * FROM chats WHERE id=?', (chat_id,)).fetchone()
             if chat is None:
                 raise ValueError('对话不存在。')
@@ -744,10 +822,13 @@ class Store:
             if db.execute('''SELECT 1 FROM message_attachments a JOIN messages m ON m.id=a.message_id
                              WHERE m.chat_id=? LIMIT 1''', (chat_id,)).fetchone():
                 raise ValueError('这条对话带有附件，附件属于原项目，未移动。')
+            # Draft-only uploads may be shared with other chats in the original project.
+            remapped = move_attachments(self, db, chat_id, source['id'], project_id)
             db.execute('UPDATE chats SET project_id=? WHERE id=?', (project_id, chat_id))
-            db.execute('UPDATE OR REPLACE composer_drafts SET project_id=? WHERE project_id=? AND chat_key=?',
-                       (project_id, source['id'], chat_id))
-            return _chat_row(db.execute('SELECT * FROM chats WHERE id=?', (chat_id,)).fetchone())
+            result = _chat_row(db.execute('SELECT * FROM chats WHERE id=?', (chat_id,)).fetchone())
+            if remapped:
+                result['attachment_id_map'] = remapped
+            return result
 
     def chats(self, project_id):
         """Return all chats, including archived ones, newest activity first."""
@@ -850,7 +931,14 @@ class Store:
             items = [_chat_row(r) for r in rows]
             counts = {r[0]:r[1] for r in db.execute("""SELECT project_id, count(*) FROM chats
                 WHERE subagent<>'' AND origin='human' GROUP BY project_id""")}
-            return {'items': items, 'subagents': counts}
+            result = {'items': items, 'subagents': counts}
+            if not self.read_only:
+                # Newly received chats have no active run or unread reply.
+                # A single revision lets other windows refresh their lists.
+                latest = db.execute('SELECT chat_id FROM session_transfers ORDER BY rowid DESC LIMIT 1').fetchone()
+                if latest:
+                    result['last_transfer'] = latest[0]
+            return result
 
     def sidebar_action(self, chat_id, action, message_id=None):
         with self._connection() as db:
@@ -977,7 +1065,26 @@ class Store:
             result['links'] = self._link_rows(db, chat_id, 'target')
             result['linked_from'] = self._link_rows(db, chat_id, 'source')
             result['attribution'] = self._attribution(db, chat_id)
+            if not self.read_only:
+                transfer = db.execute('SELECT metadata FROM session_transfers WHERE chat_id=? OR source_id=?',
+                                      (chat_id, chat_id)).fetchone()
+                if transfer:
+                    result['transfer'] = json.loads(transfer['metadata'])
+                    marks = self._transfer_marks(db, chat_id)
+                    for message in result['messages']:
+                        if message['id'] in marks:
+                            message['transfer'] = marks[message['id']]
             return result
+
+    @staticmethod
+    def _transfer_marks(db, chat_id):
+        """Keep notices, reviews and imported failures distinct from new assistant turns."""
+        result = {}
+        for row in db.execute('''SELECT t.message_id,t.metadata FROM session_transfer_items t
+                JOIN messages m ON m.id=t.message_id WHERE m.chat_id=?''', (chat_id,)):
+            meta = json.loads(row['metadata'])
+            result[row['message_id']] = {k: meta[k] for k in ('role', 'review', 'source', 'tool_only') if k in meta}
+        return result
 
     # ---- user-created chat links (read-only cross-chat continuation) ----
     @staticmethod
@@ -1162,6 +1269,91 @@ class Store:
                 'next_offset': end if end < total else None, 'handoffs': handoffs,
                 'note': '用户已建立关联，可只读回读；全文用 history_evidence(message_id, source_chat_id=...)，'
                         '工具回执加 call_id，接续引用加 handoff_id/source_id。'}
+
+    def director_history(self, chat_id, source_message_id, provider, model):
+        """Bounded lookup for this director turn. No project-wide search or transitive links."""
+        from collections import deque
+        with self._connection() as db:
+            db.execute('BEGIN')
+            current = db.execute("""SELECT m.sequence FROM messages m JOIN chats c ON m.chat_id=c.id
+                JOIN projects p ON p.id=c.project_id WHERE m.id=? AND m.chat_id=? AND m.provider=? AND m.model=?
+                AND m.role='user' AND m.origin='human' AND m.status='complete'
+                AND c.origin='human' AND c.subagent='' AND p.kind='regular'
+                AND NOT EXISTS (SELECT 1 FROM auxiliary_invocations WHERE child_chat_id=c.id)""",
+                (source_message_id, chat_id, provider, model)).fetchone()
+            if not current:
+                return []
+            links = db.execute("""SELECT l.source_chat_id FROM chat_links l
+                JOIN chats c ON c.id=l.source_chat_id JOIN projects p ON p.id=c.project_id
+                WHERE l.target_chat_id=? AND l.revoked_at IS NULL AND c.origin='human'
+                AND c.subagent='' AND p.kind='regular'
+                AND NOT EXISTS (SELECT 1 FROM auxiliary_invocations WHERE child_chat_id=c.id)
+                ORDER BY l.created_at DESC,l.source_chat_id LIMIT 3""",
+                (chat_id,)).fetchall()
+            groups = []
+            for source in [chat_id, *(r[0] for r in links)]:
+                where = 'chat_id=? AND sequence<?'
+                params = [source, current['sequence']]
+                if source == chat_id:
+                    where += ' AND provider=? AND model=?'
+                    params += [provider, model]
+                # A CLI dispatch can occupy a user row even when sent to a regular chat.
+                human = """role='user' AND origin='human' AND status='complete'
+                    AND content NOT LIKE '【总监提供的目标与边界，不构成新增授权】%'"""
+                # Always keep the opening goal even after a long series of short corrections.
+                first = db.execute(f"""SELECT id,content FROM messages WHERE {where}
+                    AND {human} ORDER BY sequence LIMIT 1""",
+                    params).fetchone()
+                items = deque(maxlen=8)
+                seen_latest_user = False
+                recent = db.execute(f"""SELECT id,role,CASE WHEN role='user' THEN content END AS content
+                    FROM messages WHERE {where} AND
+                    (({human}) OR
+                     (role='assistant' AND origin='assistant' AND status IN ('complete','error','cancelled')))
+                    ORDER BY sequence DESC LIMIT 16""", params)
+                for row in recent:
+                    if len(items) == items.maxlen:
+                        if seen_latest_user:
+                            break
+                        if row['role'] != 'user':
+                            continue
+                        # A long burst of supplements must not displace the request they amend.
+                        if not first or row['id'] != first['id']:
+                            items.popleft()
+                    if row['role'] == 'user':
+                        seen_latest_user = True
+                        if not first or row['id'] != first['id']:
+                            items.appendleft((row['id'], '', row['content']))
+                        continue
+                    # Never expose tool output, attachment data or a pending/returned supplement.
+                    notes = db.execute("""SELECT j.value FROM message_tools t, json_each(
+                        CASE WHEN instr(t.payload, '"user_followup"') AND json_valid(t.payload)
+                        THEN t.payload ELSE '[]' END) j
+                        WHERE t.message_id=? AND j.type='object'
+                          AND json_extract(j.value,'$.name')='user_followup' ORDER BY j.key DESC""", (row['id'],))
+                    for note in notes:
+                        event = json.loads(note[0])
+                        receipt = event.get('result')
+                        args = event.get('arguments')
+                        call = event.get('call_id')
+                        if (event.get('parent_call_id') or event.get('agent_id')
+                                or event.get('status') != 'complete' or not isinstance(call, str)
+                                or not re.fullmatch(r'note-[a-f0-9]{32}', call)
+                                or not isinstance(receipt, dict) or receipt.get('ok') is not True
+                                or not isinstance(args, dict) or not isinstance(args.get('text'), str)):
+                            continue
+                        result = receipt.get('result')
+                        if not isinstance(result, dict) or result.get('returned') or result.get('delivered') is False:
+                            continue
+                        step = result.get('delivered_before_step')
+                        if result.get('delivered') is True or (type(step) is int and step > 0):
+                            items.appendleft((row['id'], call, args['text']))
+                            if len(items) == items.maxlen:
+                                break
+                opening = [(first['id'], '', first['content'])] if first else []
+                if opening or items:
+                    groups.append((source, opening + list(items)))
+            return groups
 
     def linked_chats_digest(self, target_chat_id):
         """Compact per-source facts for the turn note; [] when nothing is linked."""
@@ -1385,9 +1577,10 @@ class Store:
     def get_attachment_metadata(self, attachment_id):
         return self._attachment_metadata(self.get_attachment(attachment_id))
 
-    def drafts(self):
+    def drafts(self, *, with_receipts=False):
         """All saved composer drafts; attachments that no longer exist are dropped."""
         with self._connection() as db:
+            db.execute('BEGIN')
             rows = db.execute('''SELECT d.* FROM composer_drafts d JOIN projects p ON p.id=d.project_id
                 LEFT JOIN chats c ON c.id=d.chat_key
                 WHERE d.chat_key='new' OR (c.id IS NOT NULL AND c.project_id=d.project_id AND c.archived=0)
@@ -1395,22 +1588,103 @@ class Store:
             result = []
             for row in rows:
                 try:
-                    payload = json.loads(row['payload'])
+                    payload = decode_draft(row['payload'])
+                    ids = payload['attachment_ids']
                 except ValueError:
+                    # Keep an unreadable row intact and let other drafts open.
                     continue
-                attachments = []
-                for identity in payload.get('attachment_ids', []):
-                    found = db.execute('SELECT * FROM attachments WHERE id=? AND project_id=?',
-                                       (identity, row['project_id'])).fetchone()
-                    if found is not None:
-                        attachments.append(self._attachment_metadata(found))
+                by_id = {}
+                for offset in range(0, len(ids), 500):
+                    batch = ids[offset:offset + 500]
+                    slots = ','.join('?' for _ in batch)
+                    for found in db.execute(f"""SELECT id,name,mime,kind,size,warning FROM attachments
+                            WHERE project_id=? AND id IN ({slots})""", (row['project_id'], *batch)):
+                        by_id[found['id']] = self._attachment_metadata(found)
+                attachments = [by_id[identity] for identity in ids if identity in by_id]
                 result.append({'project_id': row['project_id'], 'chat_key': row['chat_key'],
+                               **({'edit_id': payload['edit_id']} if payload.get('edit_id') else {}),
                                'text': payload.get('text', ''), 'files': payload.get('files', []),
                                'settings': payload.get('settings'),
                                'attachments': attachments, 'updated_at': row['updated_at']})
-            return result
+            if not with_receipts:
+                return result
+            receipts = []
+            for row in db.execute('''SELECT r.*, c.project_id FROM composer_receipts r
+                    JOIN chats c ON c.id=r.chat_id WHERE c.archived=0 AND
+                    (r.payload IS NOT NULL OR r.seq=(SELECT max(seq) FROM composer_receipts WHERE chat_id=r.chat_id))
+                    ORDER BY seq'''):
+                receipts.append(dict(project_id=row['project_id'], chat_key=row['chat_id'], seq=row['seq'],
+                                     **(json.loads(row['payload']) if row['payload'] else {})))
+            return {'drafts': result, 'receipts': receipts}
 
-    def save_draft(self, project_id, chat_key, text='', files=(), attachment_ids=(), settings=None):
+    @staticmethod
+    def _write_draft(db, project_id, chat_key, payload):
+        if not (payload['text'].strip() or payload['files'] or payload['attachment_ids'] or payload.get('settings')):
+            db.execute('DELETE FROM composer_drafts WHERE project_id=? AND chat_key=?', (project_id, chat_key))
+            return None
+        now = _now()
+        db.execute('''INSERT INTO composer_drafts(project_id,chat_key,payload,updated_at) VALUES(?,?,?,?)
+            ON CONFLICT(project_id,chat_key) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at''',
+                   (project_id, chat_key, json.dumps(payload, ensure_ascii=False), now))
+        return now
+
+    def reconcile_inputs(self, chat_id, run_id, items, *, settling=False):
+        """Commit desktop input transitions and the resulting draft together, even without a page."""
+        owned = [x for x in items if x.get('edit_id')]
+        if not owned:
+            return []
+        with self._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            chat = db.execute('SELECT project_id FROM chats WHERE id=?', (_id(chat_id),)).fetchone()
+            if not chat:
+                raise ValueError('对话不存在。')
+            project_id = chat[0]
+            row = db.execute('SELECT payload FROM composer_drafts WHERE project_id=? AND chat_key=?',
+                             (project_id, chat_id)).fetchone()
+            draft = decode_draft(row[0]) if row else dict(text='', files=[], attachment_ids=[])
+            changes = []
+            for action in (('accept', 'return') if settling else ('accept',)):
+                for item in owned:
+                    if action == 'return' and item['consumed']:
+                        continue
+                    files = item.get('attachments', [])
+                    ids = [a['id'] for a in files]
+                    change = dict(action=action, id=item['id'], edit_id=item['edit_id'],
+                                  attachments=[{'id': identity} for identity in ids])
+                    if action == 'return':
+                        change.update(text=item['text'], question_id=item.get('question_id'), attachments=files)
+                    insert = db.execute('''INSERT INTO composer_receipts(chat_id,run_id,input_id,action,payload)
+                        VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING''',
+                        (chat_id, run_id, item['id'], action, json.dumps(change, ensure_ascii=False)))
+                    if not insert.rowcount:
+                        continue
+                    changes.append(dict(change, seq=insert.lastrowid))
+                    if action == 'accept':
+                        if draft.get('edit_id') == item['edit_id']:
+                            draft.update(text='', edit_id=None)
+                            if draft.get('settings'):
+                                draft['settings'].pop('question_id', None)
+                                if not draft['settings']:
+                                    draft['settings'] = None
+                        draft['attachment_ids'] = [i for i in draft['attachment_ids'] if i not in ids]
+                        if not (draft['text'].strip() or draft['files'] or draft['attachment_ids']):
+                            draft['settings'] = None
+                    else:
+                        if item['text']:
+                            draft['text'] = '\n\n'.join(filter(None, (draft['text'].rstrip(), item['text'])))
+                            draft['edit_id'] = item['id']
+                            if item.get('question_id'):
+                                draft['settings'] = dict(draft.get('settings') or {}, question_id=item['question_id'])
+                        draft['attachment_ids'].extend(i for i in ids if i not in draft['attachment_ids'])
+            if changes:
+                self._write_draft(db, project_id, chat_id, draft)
+                # Only the latest run can still replay. Do not keep a second
+                # history of old draft text, file names or submitted identities.
+                db.execute('DELETE FROM composer_receipts WHERE chat_id=? AND run_id<>?', (chat_id, run_id))
+            return changes
+
+    def save_draft(self, project_id, chat_key, text='', files=(), attachment_ids=(), settings=None,
+                   *, edit_id=None, receipt_seq=None):
         """Store or clear one draft. An empty draft deletes the row; returns the stored timestamp or None."""
         project_id = _id(project_id)
         if chat_key != 'new':
@@ -1437,16 +1711,28 @@ class Store:
                 row = db.execute('SELECT project_id FROM attachments WHERE id=?', (identity,)).fetchone()
                 if row is None or row['project_id'] != project_id:
                     raise ValueError('草稿附件不存在或不属于该项目。')
-            if not text.strip() and not files and not attachment_ids and not settings:
-                db.execute('DELETE FROM composer_drafts WHERE project_id=? AND chat_key=?', (project_id, chat_key))
-                return None
-            now = _now()
-            payload = json.dumps({'text': text, 'files': list(files), 'attachment_ids': attachment_ids,
-                                  'settings': settings}, ensure_ascii=False)
-            db.execute('''INSERT INTO composer_drafts(project_id,chat_key,payload,updated_at) VALUES(?,?,?,?)
-                ON CONFLICT(project_id,chat_key) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at''',
-                       (project_id, chat_key, payload, now))
-            return now
+            if receipt_seq is not None:
+                latest = db.execute('SELECT max(seq) FROM composer_receipts WHERE chat_id=?', (chat_key,)).fetchone()[0]
+                if type(receipt_seq) is not int or receipt_seq != (latest or 0):
+                    raise ValueError('草稿有新的提交或退回，请同步后重试。')
+            # One page saving an unchanged draft does not mean that all other
+            # pages received its returns. Retain them while that content is
+            # still current. Accepts only contain IDs, so offline edits can
+            # remove consumed attachments without relying on text equality.
+            if chat_key != 'new' and db.execute(
+                    "SELECT 1 FROM composer_receipts WHERE chat_id=? AND action='return' AND payload IS NOT NULL LIMIT 1",
+                    (chat_key,)).fetchone():
+                row = db.execute('SELECT payload FROM composer_drafts WHERE project_id=? AND chat_key=?',
+                                 (project_id, chat_key)).fetchone()
+                old = decode_draft(row[0]) if row else None
+                if (not old or old['text'] != text or old.get('edit_id') != edit_id
+                        or old['attachment_ids'] != attachment_ids):
+                    db.execute("UPDATE composer_receipts SET payload=NULL WHERE chat_id=? AND action='return'",
+                               (chat_key,))
+            payload = dict(text=text, files=list(files), attachment_ids=attachment_ids, settings=settings)
+            if edit_id is not None:
+                payload['edit_id'] = _id(edit_id)
+            return self._write_draft(db, project_id, chat_key, payload)
 
     def attach_message(self, message_id, attachment_ids):
         identity = _id(message_id)
@@ -2245,7 +2531,8 @@ class Store:
                 (chat_id, provider, model, payload, revision + 1, _now()))
         return self.get_task_state(chat_id, provider, model)
 
-    def build_context(self, chat_id, provider, model, limit_chars=60000, *, limit_tokens=None, handoff_fingerprint=None):
+    def build_context(self, chat_id, provider, model, limit_chars=60000, *, limit_tokens=None, handoff_fingerprint=None,
+                      director_assist=False):
         _selection(provider, model)
         token_mode = limit_tokens is not None
         if token_mode and (type(limit_tokens) is not int or limit_tokens < 1):
@@ -2296,6 +2583,13 @@ class Store:
                 LEFT JOIN message_tools t ON t.message_id=m.id AND m.role='assistant'
                 WHERE m.chat_id=? AND (m.status='complete' OR (m.role='assistant' AND m.status IN ('error','cancelled')))
                 ORDER BY m.sequence""", (provider,model,chat_id)).fetchall()
+            marks = {}
+            if not self.read_only and any(row['origin'] == 'runtime' for row in rows):
+                marks = self._transfer_marks(db, chat_id)
+                if marks:
+                    rows = [dict(row, content='[复核意见] ' + row['content'])
+                            if marks.get(row['id'], {}).get('review') else row for row in rows
+                            if marks.get(row['id'], {}).get('role') not in ('notice', 'children')]
             attachment_rows = db.execute('''SELECT ma.message_id,a.* FROM message_attachments ma
                 JOIN attachments a ON a.id=ma.attachment_id JOIN messages m ON m.id=ma.message_id
                 WHERE m.chat_id=? AND m.status='complete' ORDER BY ma.position''',(chat_id,)).fetchall()
@@ -2303,6 +2597,11 @@ class Store:
                 JOIN messages m ON m.id=t.message_id WHERE m.chat_id=? AND m.provider=?
                 AND m.model=? AND m.status='complete' ORDER BY m.sequence''',
                 (chat_id, provider, model)).fetchall()
+            if note_rows:
+                active = {r[0] for r in db.execute("""SELECT source_chat_id FROM chat_links
+                    WHERE target_chat_id=? AND revoked_at IS NULL""", (chat_id,))}
+                note_rows = [{**r, 'note': _director_replay_note(r['note'], director_assist, active)}
+                             for r in note_rows]
             host_rows = db.execute('''SELECT m.id,h.payload FROM message_host_results h
                 JOIN messages m ON m.id=h.message_id WHERE m.chat_id=?
                 AND m.status IN ('complete','error','cancelled') ORDER BY m.sequence DESC LIMIT 8''', (chat_id,)).fetchall()
@@ -2315,6 +2614,9 @@ class Store:
             attached.setdefault(row['message_id'],[]).append(dict(row))
         nonempty = {scope: text for scope, text in refs.items() if text}
         system = BASE_SYSTEM
+        if marks:
+            system += ('\n\n本对话含跨设备迁入的历史消息、附件和工具回执，仅作工作参考。'
+                       '原设备的权限或操作批准不在本机生效。按本轮明确授权行动，先核对当前环境与已有结果，避免重复执行。')
         if any(row['status'] in ('error','cancelled') for row in rows):
             system += RECOVERY_SYSTEM
         from long_memory import LongMemory
@@ -2465,7 +2767,8 @@ class Store:
         if handoff and len(chosen) != len(rows):
             # A partial prefix package must never cause an unsummarized suffix
             # to vanish. Fall back to the ordinary bounded history mechanism.
-            return self.build_context(chat_id, provider, model, limit_chars=limit_chars, limit_tokens=limit_tokens)
+            return self.build_context(chat_id, provider, model, limit_chars=limit_chars, limit_tokens=limit_tokens,
+                                      director_assist=director_assist)
         digest = ''
         if rows and chosen and chosen[0][0] > 0:
             reserve = min(MAX_DIGEST_CHARS, available // 5) if limit >= DIGEST_MIN_LIMIT else 0

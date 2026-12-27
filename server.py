@@ -29,7 +29,7 @@ import foreground
 ROOT = Path(__file__).resolve().parent
 import local_settings
 DEFAULT_DATA = local_settings.data_dir()
-VERSION = '0.7.11'
+VERSION = '0.7.20'
 # Fuuko (风子工作台) host protocol: workbench id in runtime files and /t/<token>/api/health.
 RUNTIME_APP = 'model'
 # Hub origins allowed to embed the page as a tab (Fuuko host API 1 serves on port 17800).
@@ -182,6 +182,7 @@ class Workbench(TeamRuntimeMixin):
         self.httpd = None
         self.inbox_root = self.data_dir / 'run-inbox'
         self.handover_requested = False
+        self.successor = None
         import run_journal
         # Inboxes of runs an earlier backend left running stay: adopt_runs() takes those runs over.
         self._clear_inboxes(keep={manifest['run_id'] for _, manifest in run_journal.manifests(self.data_dir)})
@@ -612,6 +613,9 @@ class Workbench(TeamRuntimeMixin):
                        'assistant_message_id':assistant['id'], 'interactive':True, 'delegation_depth':1,
                        'delegation_enabled':False, 'source_fingerprint':record['endpoint_fingerprint'],
                        'delegation_scope':list(record['request'].get('scope') or [])}
+            if parent_request.get('director_assist') is True and request['mode'] == 'full':
+                import team_director
+                request['turn_context'] = team_director.MEMBER_REVIEW
             try:
                 from economy import account_project,task_type
                 child['economy_task'] = parent_run.get('economy_task') or task_type(record['request']['task'])
@@ -637,7 +641,7 @@ class Workbench(TeamRuntimeMixin):
             time.sleep(min(.2, timeout))
             return None
         process = child.get('process')
-        if process is not None and process.poll() is None:
+        if child.get('tree_unsettled') or (process is not None and process.poll() is None):
             from delegation import DelegationError
             raise DelegationError('delegation_unsettled', '子进程退出尚未确认，不能交付或修订。')
         status = child['status']
@@ -1045,7 +1049,7 @@ class Workbench(TeamRuntimeMixin):
                     context = current_turn(self.store, cli_text, records, note)
                 else:
                     context = self.store.build_context(chat['id'], provider, model, **self._context_options(provider, model),
-                                                       handoff_fingerprint=source_fingerprint)
+                                                       director_assist=bool(director_note), handoff_fingerprint=source_fingerprint)
                 if any(isinstance(message['content'], list) for message in context['messages']):
                     import transport
                     source = next((p for p in transport.providers() if p['id'] == provider), {})
@@ -1106,7 +1110,13 @@ class Workbench(TeamRuntimeMixin):
                         '修改已有文件必须将 read_file 返回的 file_sha256 传为 expected_sha256；'
                         '新建文件使用 write_file(create_only=true)，遇冲突重新读取再合并。')
                 if director_note:
+                    run['director_assist'] = request['director_assist'] = True
                     request['workspace_context'] += '\n' + director_note
+                if (auxiliary_parent and not team_mode and not body.get('cli_command')
+                        and auxiliary_chats.director_assignment(self.store, parent, chat['id'], assistant['id'])):
+                    import team_director
+                    run['director_owner'] = parent['message_id']
+                    request['workspace_context'] += '\n' + team_director.MEMBER_REVIEW
                 request['turn_context'] = (request['turn_context'] + '\n' + request['workspace_context']).strip()
                 peers = [r for r in self.runs.values() if r is not run and r['status'] == 'running'
                          and r.get('mode') == 'full' and r.get('project_id') == project['id']
@@ -1195,7 +1205,7 @@ class Workbench(TeamRuntimeMixin):
                     previous_cut = record['cut_sequence']
                     context = self.store.build_context(run['chat_id'], request['provider'], request['model'],
                         **self._context_options(request['provider'], request['model']),
-                        handoff_fingerprint=request['source_fingerprint'])
+                        director_assist=request.get('director_assist', False), handoff_fingerprint=request['source_fingerprint'])
                     for key in ('messages', 'system', 'native_turns', 'turn_context'):
                         request[key] = context.get(key, [] if key in ('messages', 'native_turns') else '')
                     if run.get('dev_copy_context'):
@@ -1276,6 +1286,8 @@ class Workbench(TeamRuntimeMixin):
         env = os.environ.copy()
         env['PYTHONIOENCODING'] = 'utf-8'
         auxiliary_chats.worker_environment(env, self.token, run)
+        if os.name == 'nt':
+            env['MW_WORKER_JOB'] = '1'
         with open(journal_path, 'wb') as sink:
             process = subprocess.Popen([sys.executable, '-u', str(self.worker)], cwd=ROOT, env=env,
                                        stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.DEVNULL,
@@ -1283,13 +1295,25 @@ class Workbench(TeamRuntimeMixin):
         run['journal'] = journal_path
         run.setdefault('pump_lock', threading.Lock())
         pid = getattr(process, 'pid', None)
+        if os.name == 'nt' and isinstance(pid, int) and hasattr(process, '_handle'):
+            from worker_job import WorkerJob
+            try:
+                job = WorkerJob(run['id'])
+                job.assign(process)
+                run['worker_job'] = job
+            except OSError:
+                # A restrictive outer job can prevent nesting. Retain the
+                # existing live-root fallback, and flag unconfirmed cancellation.
+                run['job_unavailable'] = True
+                self.emit(run, {'type':'status','text':'系统未允许跟踪执行器后代，取消时将尝试按进程树停止。'})
         try:
             run_journal.write_manifest(manifest_path, {
                 'version': 1, 'run_id': run['id'], 'chat_id': run['chat_id'], 'message_id': run['message_id'],
                 'pid': pid, 'started': run_journal.process_started(pid),
+                'worker_job': run['worker_job'].identity if run.get('worker_job') else None,
                 'server_pid': os.getpid(), 'created_at': time.time(),
                 'request': run_journal.request_stub(request),
-                'run': {key: run.get(key) for key in ('mode', 'project_id', 'provider', 'parent_run_id', 'delegation_id')},
+                'run': {key: run.get(key) for key in ('mode', 'project_id', 'provider', 'parent_run_id', 'delegation_id', 'director_owner')},
                 'dev_copy': bool(run.get('dev_copy') or run.get('dev_copy_plan'))})
             run['manifest'] = manifest_path
         except (OSError, ValueError):
@@ -1349,7 +1373,7 @@ class Workbench(TeamRuntimeMixin):
     def _finish_replay(self, run):
         """Publish only the public input ledger, after its questions and delivery receipts."""
         with self.lock:
-            keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped', 'consumed')
+            keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped', 'consumed', 'edit_id', 'receipt_seq')
             for item in run['inputs']:
                 self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
             run['replaying'] = False
@@ -1461,7 +1485,9 @@ class Workbench(TeamRuntimeMixin):
             return True
         if kind not in ('text', 'result', 'error', 'tool', 'status', 'memory', 'input_ack', 'input_boundary', 'input_delivery'):
             return True
-        if run['cancel'] and kind not in ('tool', 'input_boundary'):
+        # Cancellation stops new work, but the worker can still confirm delivery
+        # while saving its final receipts. An acknowledgement must survive that race.
+        if run['cancel'] and kind not in ('tool', 'input_boundary', 'input_ack'):
             return True
         if kind == 'result':
             run['steps'] = event.get('steps')
@@ -1606,11 +1632,28 @@ class Workbench(TeamRuntimeMixin):
         temporary.write_text(json.dumps(reply, ensure_ascii=False), encoding='utf-8')
         os.replace(temporary, target)
 
+    @staticmethod
+    def _confirm_cancelled_tree(run):
+        if run.get('worker_job'):
+            try:
+                run['worker_job'].terminate()
+            except OSError:
+                run['tree_unsettled'] = True
+        elif run.get('job_unavailable') or (os.name == 'nt' and run.get('adopted')):
+            run['tree_unsettled'] = True
+
     def _settle(self, run, request, outcome):
         """Finish a run once its worker is gone: return undelivered supplements, save the reply."""
+        with self.lock:
+            if run.get('handed_over') or run.get('settling'):
+                return
+            run['settling'] = run['input_closed'] = True
+            cancelled = run['cancel']
         final, error = outcome.final, outcome.error
         termination_code, native_state = outcome.termination_code, outcome.native_state
         process = run.get('process')
+        if cancelled:
+            self._confirm_cancelled_tree(run)
         if process and process.poll() is None:
             try:
                 self.kill_group(run)
@@ -1621,7 +1664,7 @@ class Workbench(TeamRuntimeMixin):
                 process.wait(timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass
-        if process is not None and process.poll() is None:
+        if run.get('tree_unsettled') or (process is not None and process.poll() is None):
             error = '执行器退出尚未确认，开发副本保留且不汇入；父任务不能继续写入。'
             termination_code = ''
             self.emit(run, {'type':'error','text':error,'stage':'worker_unsettled'})
@@ -1633,6 +1676,7 @@ class Workbench(TeamRuntimeMixin):
                 except OSError:
                     pass
         with self.lock:
+            pending = [item for item in run.get('inputs', []) if not item['consumed']]
             leftover = [item['text'] for item in run.get('inputs', []) if not item['consumed'] and item['text']]
             returned_files = [a for item in run.get('inputs', []) if not item['consumed'] for a in item.get('attachments', [])]
             for item in run.get('inputs', []):
@@ -1645,8 +1689,19 @@ class Workbench(TeamRuntimeMixin):
                 run['tools'].append(receipt)
                 self.emit(run, {'type': 'tool', **receipt})
             run['waiting'] = None
+        changes = []
+        draft_committed = False
+        if any(item.get('edit_id') for item in run.get('inputs', [])):
+            try:
+                changes = self.store.reconcile_inputs(run['chat_id'], run['id'], run['inputs'], settling=True)
+                draft_committed = True
+            except (ValueError, TypeError, KeyError):
+                self.emit(run, {'type': 'error', 'stage': 'draft', 'text': '补充草稿未能写入本机，请核对输入框。'})
         if leftover or returned_files:
             self.emit(run, {'type': 'status', 'text': '有补充在任务结束前未送达，已放回输入框。', 'returned_inputs': leftover,
+                            'returned_items': [{k: item[k] for k in ('id', 'text', 'attachments', 'question_id', 'edit_id')
+                                                if k in item} for item in pending],
+                            'draft_changes': changes, 'draft_committed': draft_committed,
                             **({'returned_attachments': returned_files} if returned_files else {})})
         shutil.rmtree(self.inbox_root / run['id'], ignore_errors=True)
         if run.get('dev_copy'):
@@ -1659,12 +1714,20 @@ class Workbench(TeamRuntimeMixin):
         self._record_source_health(request, outcome,
                                    'cancelled' if run['cancel'] else ('error' if error else 'complete'))
         with self.lock:
+            # A stop may have arrived after worker exit, during draft or copy
+            # settlement. Do not close the job while a stop is still in flight.
+            if not cancelled and run['cancel']:
+                self._confirm_cancelled_tree(run)
+                if run.get('tree_unsettled'):
+                    self.emit(run, {'type':'error','stage':'worker_unsettled','text':'执行器后代退出尚未确认。'})
             status = 'cancelled' if run['cancel'] else ('error' if error else 'complete')
             content = run['text']
             if status == 'error':
                 content = (content + '\n\n' if content else '') + (error or '调用失败。')
             if status == 'cancelled':
                 content = (content + '\n\n' if content else '') + '已停止生成。'
+                if run.get('tree_unsettled'):
+                    content += '执行器后代退出尚未确认，仍可能存在写入。'
             if run.get('host_result'):
                 try:
                     self.store.save_host_result(run['message_id'], run['host_result'])
@@ -1719,6 +1782,8 @@ class Workbench(TeamRuntimeMixin):
             import run_journal
             run_journal.discard(self.data_dir, run['id'])
         self.team_after_settle(run, request)
+        if run.get('worker_job'):
+            run['worker_job'].close()
         close = getattr(run.get('process'), 'close', None)
         if close is not None:
             close()
@@ -1809,8 +1874,18 @@ class Workbench(TeamRuntimeMixin):
                    'provider': request.get('provider') or info.get('provider'),
                    'adopted': True, 'replaying': True, 'journal': journal, 'manifest': manifest_path,
                    'pump_lock': threading.Lock()}
+            if request.get('director_assist') is True:
+                run['director_assist'] = True
+            if info.get('director_owner'):
+                run['director_owner'] = info['director_owner']
             if manifest.get('dev_copy'):
                 run['adopted_dev_copy'] = True
+            if os.name == 'nt' and alive and manifest.get('worker_job'):
+                from worker_job import WorkerJob
+                try:
+                    run['worker_job'] = WorkerJob.adopt(run_id, manifest['worker_job'], process)
+                except (OSError, ValueError, TypeError):
+                    run['job_unavailable'] = True
             if request.get('team_context'):
                 run.update(team_context=request['team_context'], team_id=request['team_context']['team_id'], team_request=request)
             try:
@@ -1858,6 +1933,8 @@ class Workbench(TeamRuntimeMixin):
 
     def _handover_reason(self, run):
         """Why a running run cannot be left to the next backend ('' when it can)."""
+        if run.get('settling') or run.get('cancel'):
+            return '正在停止或结算'
         if run.get('team_id') or run.get('team_context'):
             return '项目组正在协作；结束或暂停并结算成员后再更新后台'
         if run.get('process') is None or not run.get('manifest') or run.get('pump_lock') is None:
@@ -1884,12 +1961,14 @@ class Workbench(TeamRuntimeMixin):
                     return False
                 offset = run.get('journal_offset', 0)
                 inputs = json.loads(json.dumps(run.get('inputs', []), ensure_ascii=False))
-            manifest = run_journal.read_manifest(run['manifest'])
-            if manifest is None:
-                return False
-            manifest.update(handover_offset=offset, handover_at=time.time(), handover_pid=os.getpid(), inputs=inputs)
-            run_journal.write_manifest(run['manifest'], manifest)
-            run['handed_over'] = True
+                # Snapshot, durable handoff and ownership change must be atomic
+                # with respect to both /cancel and /run/input.
+                manifest = run_journal.read_manifest(run['manifest'])
+                if manifest is None:
+                    return False
+                manifest.update(handover_offset=offset, handover_at=time.time(), handover_pid=os.getpid(), inputs=inputs)
+                run_journal.write_manifest(run['manifest'], manifest)
+                run['handed_over'] = True
             return True
         except (OSError, ValueError):
             return False
@@ -1920,8 +1999,18 @@ class Workbench(TeamRuntimeMixin):
         return labels
 
     def kill_group(self, run):
+        if run.get('worker_job'):
+            run['worker_job'].terminate()
+            return
         process = run.get('process')
         if process and process.poll() is None:
+            if os.name == 'nt' and run.get('adopted'):
+                # A missing or rejected job cannot prove descendant ownership.
+                # The replacement host itself may be in that tree. Only the
+                # worker handle was verified by PID and creation time.
+                run['tree_unsettled'] = True
+                process.kill()
+                return
             # Only the process we started and its descendants; no image-name/system-wide kill.
             if os.name == 'nt':
                 subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'], timeout=10,
@@ -1929,13 +2018,18 @@ class Workbench(TeamRuntimeMixin):
             else:
                 process.terminate()
 
-    def cancel(self, run_id):
+    def cancel(self, run_id, *, defer_stop=False):
         with self.lock:
             run = self.runs.get(run_id)
             if not run:
                 raise ValueError('该任务已结束或工作台已重启。')
             if run['status'] != 'running':
                 return {'status': run['status']}
+            if run.get('handed_over'):
+                raise ValueError('任务已由新后台接管，请刷新后重试。')
+            if run.get('stop_requested'):
+                return {'status': 'cancelling'}
+            run['stop_requested'] = True
             run['cancel'] = True
             children = [r['id'] for r in self.runs.values() if r.get('parent_run_id') == run_id and r['status'] == 'running']
         self.delegations.cancel_parent(run_id)
@@ -1943,7 +2037,16 @@ class Workbench(TeamRuntimeMixin):
             self.teams.call(run['team_context'], 'cancel', {})
         for child_id in children:
             if not self.runs[child_id]['cancel']:
-                self.cancel(child_id)
+                self.cancel(child_id, defer_stop=defer_stop)
+        if defer_stop:
+            # A team stop holds the launch lock. Do not spend one grace interval
+            # per member under it or block the worker settlement threads.
+            threading.Thread(target=self._stop_worker, args=(run,), daemon=True).start()
+        else:
+            self._stop_worker(run)
+        return {'status': 'cancelling'}
+
+    def _stop_worker(self, run):
         try:
             # Give the command owner a short chance to persist terminal receipts.
             # Network calls may wait indefinitely; the process-tree stop remains bounded.
@@ -1961,8 +2064,8 @@ class Workbench(TeamRuntimeMixin):
                 pass  # A failed grace signal must never prevent the actual stop.
             self.kill_group(run)
         except (OSError, subprocess.SubprocessError):
+            run['stop_requested'] = False
             self.emit(run, {'type': 'status', 'text': '取消信号未确认；请稍候，正在结束本次执行。'})
-        return {'status': 'cancelling'}
 
     def _run_input_blocks(self, run, attachment_ids):
         """Validated content blocks and metadata for attachments sent with a mid-run supplement."""
@@ -1996,6 +2099,14 @@ class Workbench(TeamRuntimeMixin):
 
     def run_input(self, body):
         text = body.get('text', '')
+        submission = body.get('submission_id')
+        edit_id = body.get('edit_id')
+        if submission is not None or edit_id is not None:
+            if (body.get('input_id') is not None or
+                    not all(isinstance(x, str) and re.fullmatch('[0-9a-f]{32}', x) for x in (submission, edit_id))):
+                raise ValueError('补充提交编号无效。')
+        keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections',
+                'custom', 'skipped', 'edit_id', 'receipt_seq')
         attachment_ids = body.get('attachment_ids') or []
         flush_id = body.get('input_id')
         send_now = body.get('send_now', None)
@@ -2019,6 +2130,16 @@ class Workbench(TeamRuntimeMixin):
             run = self.runs.get(body.get('run_id'))
             if not run:
                 raise ValueError('该任务已结束或工作台已重启。')
+            if run.get('handed_over'):
+                raise ValueError('任务已由新后台接管，请刷新后重试。')
+            if submission:
+                previous = next((i for i in run['inputs'] if i['id'] == submission), None)
+                if previous:
+                    if (previous.get('edit_id') != edit_id or previous['text'] != text.strip()
+                            or previous.get('question_id') != body.get('expected_waiting')
+                            or [a['id'] for a in previous.get('attachments', [])] != attachment_ids):
+                        raise ValueError('此提交编号已用于其他补充。')
+                    return {k: previous[k] for k in keys if k in previous and k != 'text'}
             if run['status'] != 'running' or run['cancel'] or run.get('input_closed'):
                 raise ValueError('任务已结束或已进入最终提交；请作为新消息发送。')
             if run.get('replaying'):
@@ -2074,6 +2195,8 @@ class Workbench(TeamRuntimeMixin):
             item = {'id': uuid.uuid4().hex, 'kind': 'answer' if run['waiting'] else 'note', 'text': text.strip(), 'consumed': False, 'state': 'received',
                     'after_segment': run.get('last_process_seq', 0),
                     'send_now': bool(send_now), 'delivery': 'immediate' if send_now else 'queued'}
+            if submission:
+                item.update(id=submission, edit_id=edit_id)
             if metadata:
                 item['attachments'] = metadata
             if run['waiting']:
@@ -2082,14 +2205,21 @@ class Workbench(TeamRuntimeMixin):
             import run_journal
             target = run_journal.next_input_path(inbox)
             temporary = target.with_suffix('.tmp')
-            wire = {key: item[key] for key in ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped') if key in item}
+            wire = {key: item[key] for key in keys if key in item}
             if blocks:
                 wire['blocks'] = blocks
             temporary.write_text(json.dumps(wire, ensure_ascii=False), encoding='utf-8')
             os.replace(temporary, target)
             run['inputs'].append(item)
-        keys = ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped')
-        self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
+            if submission:
+                # The inbox is already committed. Never report a rejected send on a draft error.
+                try:
+                    changes = self.store.reconcile_inputs(run['chat_id'], run['id'], [item])
+                    if changes:
+                        item['receipt_seq'] = changes[0]['seq']
+                except (ValueError, TypeError, KeyError):
+                    self.emit(run, {'type': 'status', 'text': '补充已提交，草稿同步将在结算时重试。'})
+            self.emit(run, {'type': 'input', **{key: item[key] for key in keys if key in item}})
         return {key: item[key] for key in keys if key in item and key != 'text'}
 
     def _clear_inboxes(self, keep=()):
@@ -2141,6 +2271,23 @@ class Workbench(TeamRuntimeMixin):
             except (OSError, ValueError, AttributeError):
                 pass
         self.runtime_files.clear()
+
+    def prepare_successor(self):
+        """A launcher inside a managed command cannot own a long-lived server.
+
+        Start only this application's server for this data directory. It waits
+        on a private pipe until the old listener and server lock are released.
+        A failed spawn must leave the current backend running.
+        """
+        with self.lock:
+            if self.successor is not None:
+                return
+            if os.name != 'nt' or not backend_stale() or self.handover_requested:
+                raise ValueError('未确认需要重启的后台。')
+            self.successor = subprocess.Popen(
+                [sys.executable, str(ROOT / 'server.py'), '--data-dir', str(self.data_dir),
+                 '--from-launcher', '--handover-stdin'], cwd=ROOT, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
 
     def shutdown(self, handover=False):
         """Stop this backend. With ``handover`` (a restart for a code update) plain running turns are
@@ -2529,6 +2676,8 @@ class Workbench(TeamRuntimeMixin):
         value = str(question_cards.resolve(self, body)) if 'question_id' in body else self.clean_reference(raw)
         if not value or value.replace('\\', '/').startswith('//') or '\x00' in value:
             return None
+        if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]+:', value):
+            return None  # file URLs have been normalized, keep drive letters
         path = Path(value)
         if not path.is_absolute():
             if path.drive or path.root or '..' in path.parts:
@@ -2782,6 +2931,15 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.respond(404, {'error': '页面不存在。'})
 
+    def _advise_director(self, run, data):
+        """Annotate a completed return only to its active director, outside member content."""
+        owner = run.get('director_owner')
+        if owner and data['status'] == 'complete' and not run.get('replaying'):
+            parent = auxiliary_chats.active_parent(self.app, self.headers.get(auxiliary_chats.HEADER))
+            if parent and parent[1] == owner:
+                import team_director
+                data.update(review_hint=team_director.REVIEW_HINT, chat_id=run['chat_id'], message_id=run['message_id'])
+
     def do_GET(self):
         route = urlsplit(self.path)
         if route.path.startswith('/t/'):
@@ -2878,7 +3036,7 @@ class Handler(BaseHTTPRequestHandler):
                 import ui_layout
                 data = {'layout': ui_layout.load(self.app.data_dir)}
             elif route.path == '/api/drafts':
-                data = {'drafts': self.app.store.drafts()}
+                data = self.app.store.drafts(with_receipts=True)
             elif route.path == '/api/theme':
                 import win_theme
                 import ui_theme
@@ -2912,7 +3070,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'ok': True, 'version': VERSION, 'pid': os.getpid(), 'instance_id': self.app.instance_id,
                         'stale': backend_stale(), 'busy': busy,
                         # A restart for a code update keeps running turns (handover); these would still stop.
-                        'handover': True, 'handover_blocked': self.app.handover_blockers() if busy else []}
+                        'handover': True, 'host_restart': os.name == 'nt',
+                        'handover_blocked': self.app.handover_blockers() if busy else []}
             elif route.path == '/api/plugins':
                 import selection_feature
                 data = selection_feature.catalog(self.app.data_dir)
@@ -2978,6 +3137,7 @@ class Handler(BaseHTTPRequestHandler):
                         waiting = bool(run.get('waiting') and not run.get('replaying'))
                         rows.append(dict(run_id=identity,chat_id=run.get('chat_id'),message_id=run.get('message_id'),
                             status='waiting' if waiting else run.get('status','unavailable')))
+                        self._advise_director(run, rows[-1])
                     data = {'runs':rows}
             elif route.path == '/api/runs/active':
                 # Sidebar / phone "running" group and phone notifications: top-level human chats with a live run
@@ -3058,6 +3218,7 @@ class Handler(BaseHTTPRequestHandler):
                         data = {'id': run['id'], 'status': run['status'], 'instance_id': self.app.instance_id,
                                 'replaying': replaying, 'events': [] if replaying else run['events'][after:],
                                 'next': after if replaying else len(run['events'])}
+                        self._advise_director(run, data)
                         if not after and run.get('waiting') and not replaying:
                             draft = question_cards.read_draft(self.app.inbox_root / run['id'], run)
                             if draft:
@@ -3092,6 +3253,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {'attachment': data})
             if length <= 0:
                 raise ValueError('请求大小无效。')
+            if route.path.startswith('/api/session/') and length > 33 * 1024**2:
+                raise ValueError('会话迁移请求过大，未导入。')
             if route.path.startswith('/api/theme'):
                 limit = 34 if route.path in ('/api/theme/pets', '/api/theme/pets/preview') else 4
                 if length > limit * 1024 * 1024:
@@ -3103,7 +3266,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('请求格式无效。')
             path = urlsplit(self.path).path
             store = self.app.store
-            if path == '/api/team/economy':
+            if path in ('/api/session/export', '/api/session/import'):
+                import session_transfer
+                data = (session_transfer.export_session if path.endswith('/export')
+                        else session_transfer.import_session)(self.app, body)
+            elif path in ('/api/session/inbox', '/api/session/receive'):
+                import session_transfer
+                data = session_transfer.staged(self.app, body, receive=path.endswith('/receive'))
+            elif path == '/api/team/economy':
                 import economy
                 data = economy.http(self.app, body, write=True)
             elif path == '/api/team/director':
@@ -3134,7 +3304,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = {'layout': ui_layout.save(self.app.data_dir, body)}
             elif path == '/api/draft':
                 data = {'updated_at': store.save_draft(body.get('project_id'), body.get('chat_key'), body.get('text', ''),
-                                                       body.get('files', []), body.get('attachment_ids', []), body.get('settings'))}
+                                                       body.get('files', []), body.get('attachment_ids', []), body.get('settings'),
+                                                       edit_id=body.get('edit_id'), receipt_seq=body.get('receipt_seq'))}
             elif path == '/api/theme':
                 import ui_theme
                 data = {'preference': ui_theme.save(self.app.data_dir, body)}
@@ -3402,7 +3573,7 @@ class Handler(BaseHTTPRequestHandler):
                         if (self.app.delegations.list_for_chat(body.get('id'))
                                 or self.app.delegations.parent_for_chat(body.get('id'))):
                             raise ValueError('这条对话有子任务关系，未移动。')
-                        store.move_chat(body.get('id'), body['project_id'])
+                        moved = store.move_chat(body.get('id'), body['project_id'])
                     if changing_model:
                         self.app.provider(body.get('provider', existing['provider']), body.get('model', existing['model']))
                     fields = {k: body[k] for k in ('title', 'title_locked', 'title_revision', 'provider', 'model', 'archived', 'effort') if k in body}
@@ -3426,6 +3597,8 @@ class Handler(BaseHTTPRequestHandler):
                         data = {'chat': existing}
                     else:
                         data = {'chat': store.update_chat(body.get('id'), select_ordinary=ordinary, **fields)}
+                        if 'project_id' in body and moved.get('attachment_id_map'):
+                            data['chat']['attachment_id_map'] = moved['attachment_id_map']
                     data['chat'].update(self.app.team_choice(existing['id']))
             elif path == '/api/memory':
                 project, provider, model = body.get('project_id'), body.get('provider'), body.get('model')
@@ -3461,6 +3634,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.app.attach_runtime_file(body.get('path'))
             elif path == '/api/shutdown':
                 # handover: the launcher restarts an outdated backend; running turns continue in the next one.
+                if body.get('handover') is True and body.get('start_successor') is True:
+                    self.app.prepare_successor()
                 data = {'ok': True}
                 self.app.shutdown(handover=body.get('handover') is True)
             else:
@@ -3544,6 +3719,9 @@ def main():
                         help='Fuuko runtime file to announce this server in (app/pid/url/control); removed on exit')
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
+    # A successor launched by the old backend blocks here, before taking any
+    # file locks. A conventional launcher already has the handover ready.
+    previous = read_desktop_handover(args.data_dir, sys.stdin.buffer) if args.handover_stdin else None
     startup_lock = None
     lock_handle = (args.data_dir / 'server.lock').open('a+b')
     if os.name == 'nt':
@@ -3567,7 +3745,6 @@ def main():
                 startup_lock.close()
             lock_handle.close()
             return 0
-    previous = read_desktop_handover(args.data_dir, sys.stdin.buffer) if args.handover_stdin else None
     # Reserve the listener before the potentially lengthy history and journal recovery.
     server, resumed_token = listen_desktop(args.port, previous)
     app = Workbench(args.data_dir, worker=args.worker)
@@ -3620,6 +3797,9 @@ def main():
         app.shutdown()
         server.server_close()
         lock_handle.close()
+        if app.successor is not None:
+            with app.successor.stdin:
+                app.successor.stdin.write(json.dumps({k: session[k] for k in ('pid', 'port', 'token')}).encode())
     return 0
 
 

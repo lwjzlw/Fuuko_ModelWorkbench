@@ -27,7 +27,7 @@ def _stamp(token, run_id):
 
 def client_headers(path):
     value = os.environ.get(ENV, '')
-    return {HEADER: value} if path in ('/api/chats', '/api/send') and _STAMP.fullmatch(value) else {}
+    return {HEADER: value} if path in ('/api/chats', '/api/send', '/api/run', '/api/runs/signals') and _STAMP.fullmatch(value) else {}
 
 
 def active_parent(app, value):
@@ -40,6 +40,20 @@ def active_parent(app, value):
                 or run.get('mode') != 'full' or run.get('parent_run_id')):
             return None
         return run['chat_id'], run['message_id']
+
+
+def director_assignment(store, parent, child_chat_id, child_message_id):
+    """Only attach advice to the exact member turn the host accepted for this director."""
+    if (parent.get('director_assist') is not True or parent.get('status') != 'running'
+            or parent.get('cancel') or parent.get('handed_over')):
+        return False
+    try:
+        with store._connection() as db:
+            return db.execute("""SELECT 1 FROM auxiliary_invocations
+                WHERE parent_message_id=? AND child_chat_id=? AND child_message_id=?""",
+                (parent['message_id'], child_chat_id, child_message_id)).fetchone() is not None
+    except ValueError:
+        return False  # Optional advice must not block an already accepted turn.
 
 
 def link(db, parent, child_chat_id, child_message_id, now):

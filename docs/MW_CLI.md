@@ -66,6 +66,7 @@ mw send "检查这个仓库的测试为什么失败"                     # 新�
 mw send -m <模型ID> --provider <来源ID> --mode read "总结 README"
 mw send -C "接着刚才的做"                                # 发往当前项目最近的对话
 mw send -c <chat_id> -f prompt.txt                       # 从 UTF-8 文件读取提示词（中文长文本推荐）
+mw send -c <chat_id> --goal-file goal.md -f task.md      # 把可分享的目标和边界附在任务书前，不自动转发主对话
 Get-Content p.txt -Encoding UTF8 | mw send -             # 加 - 从标准输入读取（PowerShell 5.1 管道注意编码）
 mw send --json --timeout 600 "…"                         # 供脚本或 AI 调用的 JSON Lines 模式
 
@@ -80,6 +81,14 @@ mw api GET "/api/quota"           # 直接调用本机后台 HTTP 接口（禁�
 ```
 
 项目参数 `-p` 支持填项目 ID、名称或路径；未指定时，会自动匹配路径包含当前工作目录且最深的项目，否则归入「日常对话」。新对话若只指定 `--provider`，会优先选择该来源仍可用的默认模型或首个对话可用模型。
+
+## 派工时附上总目标
+
+先整理获准分享的目标、边界和验收条件，再为每位成员准备具体任务书。执行 `mw send -c <chat_id> --goal-file 目标.md -f 任务书.md`，对方会在同一条消息中看到两段内容。这个选项只用于已有会话，不能与 `-C` 同用。更新要求时主动传入新摘要。主会话的历史、工具输出和附件不会自动附加。
+
+## 评价成员交回的版本
+
+已启用总监建议且能确认派工归属时，成员完成后，`mw wait-any`、`mw watch` 或前台 `mw send` 会提醒总监查看交付物。JSON 输出可包含 `review_hint` 和 `message_id`。复用同一会话时按消息 ID 核对本次结果，必要时用 `mw send -c <chat_id> -f 评改意见.md` 继续修订。收到回复后仍要检查交付物。
 
 ## 模型提问与运行中补充
 

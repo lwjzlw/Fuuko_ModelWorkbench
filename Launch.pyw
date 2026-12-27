@@ -95,6 +95,11 @@ def ask(text):
     return ctypes.windll.user32.MessageBoxW(None, text, TITLE, 0x4 | 0x20) == 6
 
 
+def _host_restart(status):
+    return (os.environ.get('MW_WORKER_JOB') == '1' and status.get('host_restart') is True
+            and status.get('handover') is True)
+
+
 def replace_outdated(session, status, confirm=ask):
     """Restart a server whose loaded backend code is older than the files on disk.
 
@@ -121,13 +126,25 @@ def replace_outdated(session, status, confirm=ask):
             if not confirm('后台仍在运行旧版本代码，新改动要重启后台才会生效。\n\n' + reason + '\n\n现在重启后台吗？选「否」则继续使用旧版本。'):
                 return session
     pid = status.get('pid', session.get('pid'))
+    body = {'handover': True} if handover else {}
+    if _host_restart(status):
+        # A native command also belongs to a short-lived, non-breakaway job.
+        # Let the authenticated owner create its own successor outside that job.
+        body['start_successor'] = True
     try:
-        _call(session, '/api/shutdown', {'handover': True} if handover else {}, timeout=5)
+        _call(session, '/api/shutdown', body, timeout=5)
     except Exception:
         pass  # the server may close the connection while stopping
     if not wait_exit(pid, 20):
         raise RuntimeError('旧的工作台后台没有在 20 秒内退出。请稍后再打开，或在任务管理器中结束它后重试。')
     return None
+
+
+def _independent_flags():
+    # A worker can request a live update. The replacement server and desktop
+    # must outlive that run, even if its new owner cancels it immediately.
+    return NO_WINDOW | (getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
+                        if os.environ.get('MW_WORKER_JOB') == '1' else 0)
 
 
 def start_server(runtime_files=(), *, handover=None):
@@ -140,7 +157,8 @@ def start_server(runtime_files=(), *, handover=None):
     process = subprocess.Popen([str(python), str(ROOT / 'server.py'), '--data-dir', str(DATA),
                                 '--from-launcher', *extra], cwd=ROOT,
                                stdin=subprocess.PIPE if handover else subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_independent_flags(),
+                               env={k:v for k,v in os.environ.items() if k != 'MW_WORKER_JOB'})
     if handover:
         # Only the authenticated session we just replaced. No secret in argv or the environment.
         try:
@@ -148,6 +166,10 @@ def start_server(runtime_files=(), *, handover=None):
                 process.stdin.write(json.dumps({key: handover[key] for key in ('pid', 'port', 'token')}).encode())
         except BrokenPipeError:
             pass  # another server may already own server.lock
+    return _wait_for_server(handover)
+
+
+def _wait_for_server(handover):
     for _ in range(80):
         time.sleep(.25)
         session = read_session()
@@ -198,6 +220,10 @@ def ensure_server(runtime_files):
         session = replace_outdated(session, status)
     else:
         session = None
+    if not session and handover and _host_restart(status):
+        session = _wait_for_server(handover)
+        if not session:
+            raise RuntimeError('后台接管未完成，请重新打开工作台以恢复任务。')
     if not session:
         session = start_server(runtime_files, handover=handover)
     elif runtime_files:
@@ -226,7 +252,8 @@ def main(argv=None):
         raise RuntimeError('工作台桌面组件缺失。请检查 desktop/bin/ModelWorkbench.Desktop-0.6.exe；不会自动改用浏览器窗口。')
     # The desktop host keeps its WebView2 cache and window state under the same data dir.
     env = dict(os.environ, MODEL_WORKBENCH_DATA_DIR=str(DATA))
-    subprocess.Popen([str(host), '--url', url], cwd=ROOT, env=env, creationflags=NO_WINDOW)
+    env.pop('MW_WORKER_JOB', None)
+    subprocess.Popen([str(host), '--url', url], cwd=ROOT, env=env, creationflags=_independent_flags())
 
 
 if __name__ == '__main__':

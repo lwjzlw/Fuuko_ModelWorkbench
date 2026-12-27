@@ -8,7 +8,7 @@ const stub = `
 const state={chat:null,project:null};
 function el(tag,cls,text){return {tag,cls,text,style:{},children:[],append(...c){this.children.push(...c);},replaceChildren(){this.children=[];},setAttribute(){},title:''};}
 function icon(){return {tag:'icon'};}
-function button(label){return {tag:'button',text:label,setAttribute(){}};}
+function button(label){return el('button','',label);}
 function guarded(f){return f;}
 function copyText(){}
 function toast(){}
@@ -17,7 +17,7 @@ const document={createTextNode:t=>({tag:'#text',text:t})};
 `;
 const h = new Function(stub + source.slice(start, end + 1).join('\n') +
   '\nreturn {renderMarkdown,splitTableRow,tableAlign,el};')();
-const textOf = n => n.tag === '#text' ? n.text : (n.text || '') + (n.children || []).map(textOf).join('');
+const textOf = n => n.tag === '#text' ? n.text : (n.textContent ?? n.text ?? '') + (n.children || []).map(textOf).join('');
 const render = md => { const box = h.el('div'); h.renderMarkdown(box, md); return box.children; };
 const tables = nodes => nodes.filter(n => n.cls === 'md-table').map(w => w.children[0]);
 const grid = table => table.children.flatMap(section => section.children.map(tr => tr.children.map(textOf)));

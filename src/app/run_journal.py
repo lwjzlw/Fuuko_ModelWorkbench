@@ -84,7 +84,7 @@ def restore_inputs(inbox, journal, saved=()):
         previous = inputs.get(item['id'], {})
         # Existing handover metadata includes attachments written by older workers' hosts.
         inputs[item['id']] = {**previous, **{key: item[key] for key in
-            ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped') if key in item},
+            ('id', 'kind', 'text', 'send_now', 'delivery', 'question_id', 'attachments', 'selections', 'custom', 'skipped', 'edit_id') if key in item},
             'consumed': previous.get('consumed') is True,
             'state': previous.get('state', 'received')}
     for control in controls:

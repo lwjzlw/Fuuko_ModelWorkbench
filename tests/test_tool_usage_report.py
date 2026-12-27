@@ -6,6 +6,8 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -50,6 +52,18 @@ class ToolUsageReportTests(unittest.TestCase):
         self.assertEqual(tools['edit_file']['error_codes'], {'conflict': 1, 'unknown': 1})
         self.assertEqual(report['tools'][0]['tool'], 'read_file')  # largest result share first
         self.assertNotIn(CANARY, json.dumps(report, ensure_ascii=False))
+
+    def test_absent_pack_never_supplies_names_from_history(self):
+        import work_plugins
+        catalog = [{'module': 'optional_example', 'id': 'optional'}]
+        with patch.object(work_plugins, 'CATALOG', catalog):
+            for module in (None, SimpleNamespace(SPECS={}),
+                           SimpleNamespace(SPECS={'optional': [{'name':'known_example'}]})):
+                with self.subTest(installed=bool(module)), patch.dict(sys.modules, optional_example=module):
+                    registry = tool_usage_report._tool_registry()
+                    self.assertEqual('known_example' in registry, bool(module and module.SPECS))
+                    self.assertEqual(tool_usage_report._identity({'name':CANARY}, registry)[0], 'unknown_tool')
+                    self.assertIn('read_file', registry)
 
     def test_filters(self):
         self.assertEqual(tool_usage_report.collect(self.db, '2026-10-20')['summary']['calls'], 3)

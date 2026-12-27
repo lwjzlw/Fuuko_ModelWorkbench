@@ -9,7 +9,7 @@ const stub = `
 const state={chat:null,project:null};
 function el(tag,cls,text){return {tag,cls,text,children:[],append(...c){this.children.push(...c);},setAttribute(){},title:''};}
 function icon(){return {tag:'icon'};}
-function button(){return {tag:'button',setAttribute(){}};}
+function button(label,icon,action,cls){return el('button',cls,label);}
 function guarded(f){return f;}
 function toast(){}
 async function api(){return {};}
@@ -20,7 +20,7 @@ const helpers = new Function(stub + source.slice(start, end + 1).join('\n') +
 function refs(text) {
   const box = helpers.el('p');
   helpers.inlineText(box, text);
-  return box.children.filter(c => c.cls === 'file-reference').map(c => c.children[1].title);
+  return box.children.filter(c => c.cls === 'file-reference').map(c => c.children.find(n => n.cls === 'file-reference-name').title);
 }
 assert.deepStrictEqual(refs('见 `D:\\Tools\\a.md`'), ['D:\\Tools\\a.md']);
 assert.deepStrictEqual(refs('改了 `static/app.js:106` 和 `STATUS.md`'), ['static/app.js:106', 'STATUS.md']);

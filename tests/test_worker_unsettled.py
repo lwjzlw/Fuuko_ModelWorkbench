@@ -78,10 +78,15 @@ class WorkerUnsettledTests(unittest.TestCase):
         self.app.inbox_root = self.data/'run-inbox'
         self.app.worker = self.root/'does-not-exist.py'
         self.app.worker_guard = None
+        self.app.token = 'fixture-only'
         self.app.lock = threading.RLock()
         self.app.store = Mock()
         self.app.long_memory = Mock()
         self.app.auto_memory = Mock()
+        # The settlement path also records the run in the local cost ledger.
+        from economy import Economy
+        self.data.mkdir(exist_ok=True)
+        self.app.economy = Economy(self.data)
         self.app.runs = {}
         self.events = []
         self.app.emit = lambda run, event: self.events.append(dict(event))

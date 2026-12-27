@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -48,7 +49,7 @@ class SourceHealthServerTests(unittest.TestCase):
         return self.kinds[identity]
 
     def run_turn(self, provider, events, status):
-        run = {'events': [], 'cancel': False, 'tools': [], 'text': ''}
+        run = {'id': uuid.uuid4().hex, 'events': [], 'cancel': False, 'tools': [], 'text': ''}
         request = {'provider': provider, 'model': 'model-a'}
         outcome = server.RunOutcome()
         for event in events:

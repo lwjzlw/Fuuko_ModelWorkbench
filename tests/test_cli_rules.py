@@ -1,4 +1,5 @@
 """CLI conventions: shell-mode CLI models receive the workbench habits and the user's rules."""
+from functools import partial
 import sys
 import unittest
 from pathlib import Path
@@ -72,7 +73,8 @@ class AgyPrefaceTests(AgyTestBase):
 
     def test_long_rules_and_prompt_are_preserved_on_stdin(self):
         with mock.patch.object(cli_agy, 'WINDOWS_COMMAND_LIMIT', 600), \
-                mock.patch.object(cli_agy.os, 'name', 'nt'):
+                mock.patch.object(cli_agy, '_check_command_length',
+                                  partial(cli_agy._check_command_length, windows=True)):
             code, events = self.run_agy('out3.jsonl', rules='规则' * 400, mode='full')
         self.assertEqual(code, 0)
         self.assertIn('--input-format', self.argv()[-1])

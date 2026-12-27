@@ -357,8 +357,10 @@ class TeamRuntimeIntegrationTests(unittest.TestCase):
             'model': 'fixture-model', 'mode': 'chat', 'text': 'extra'})
         self.assertEqual(code, 400, result)
         self.assertIn('最多同时运行', result['error'])
+        stop_started = time.monotonic()
         code, result = self.request('POST', '/api/team', {'chat_id': self.chat['id'], 'action': 'cancel'})
         self.assertEqual(code, 200, result)
+        self.assertLess(time.monotonic() - stop_started, 5, 'four grace intervals must not run serially')
         self.wait(lambda: all(self.app.runs[a['handle']['run_id']]['status'] != 'running'
             for t in self.app.teams.get_for_chat(self.chat['id'])['tasks'] for a in t['attempts']))
         team = self.app.teams.tick(team['id'])

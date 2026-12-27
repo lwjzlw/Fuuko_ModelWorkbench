@@ -23,7 +23,7 @@ class TeamRuntimeMixin:
         self.team_budget = TeamBudget(self.data_dir)
         self._team_budget_watchers = set()
         self.teams = ProjectTeam(self.data_dir, self.store, start_task=self._start_team_task,
-            stop_task=lambda handle: self.cancel(handle['run_id']) if handle.get('run_id') in self.runs else None,
+            stop_task=lambda handle: self.cancel(handle['run_id'], defer_stop=True) if handle.get('run_id') in self.runs else None,
             inspect_run=self._inspect_team_run, route_catalog=self._team_route_catalog,
             verify_evidence=self._team_evidence, verify_artifacts=self._team_artifacts,
             select_route=self._economic_routes)
@@ -1133,5 +1133,5 @@ class TeamRuntimeMixin:
             if action == 'cancel':
                 for run in list(self.runs.values()):
                     if run.get('team_id') == context['team_id'] and run['status'] == 'running':
-                        self.cancel(run['id'])
+                        self.cancel(run['id'], defer_stop=True)
         return {'result': result, 'team': self._team_with_cost(self.teams.get_for_chat(chat['id']))}

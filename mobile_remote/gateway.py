@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 import mw_paths  # noqa: E402,F401  (module folders under src/)
 import mw
 
-VERSION = '1.11.0'
+VERSION = '1.12.0'
 QUOTA_PARALLEL = 6
 GET_ROUTES = {
     '/api/bootstrap': set(), '/api/ping': set(),
@@ -48,6 +48,8 @@ GET_ROUTES = {
     '/api/effort': {'provider', 'model'},
 }
 POST_ROUTES = {
+    '/api/session/export': {'chat_id', 'draft'},
+    '/api/session/import': {'project_id', 'provider', 'model', 'package'},
     '/api/codex/queue': {'chat_id', 'text'},
     '/api/codex/open': {'chat_id'},
     '/api/chats': {'project_id', 'provider', 'model', 'title'},
@@ -503,6 +505,13 @@ class Gateway:
             raise RemoteError(400, '请求字段无效。')
         if not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', request_id):
             raise RemoteError(400, '缺少有效的请求编号。')
+        if path in ('/api/session/export', '/api/session/import'):
+            # The store deduplicates imports transactionally. Keep transcripts out of the request journal.
+            if lookup or (path.endswith('/import') and not isinstance(body.get('package'), dict)):
+                raise RemoteError(400, '请重新选择完整会话包。')
+            if path.endswith('/export') and not isinstance(body.get('chat_id'), str):
+                raise RemoteError(400, '请选择电脑会话。')
+            return 200, self.client().post(path, body)
         if path == '/api/question/draft':
             if (lookup or not isinstance(body.get('run_id'), str) or not isinstance(body.get('question_id'), str)
                     or not isinstance(body.get('custom', ''), str) or not isinstance(body.get('selections', []), list)):
@@ -816,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get('Content-Length', '-1'))
             except ValueError:
                 length = -1
-            if not 0 <= length <= 256000:
+            if not 0 <= length <= (33 * 1024**2 if path == '/api/session/import' else 256000):
                 raise RemoteError(413, '请求内容过大。')
             if self.headers.get_content_type() != 'application/json':
                 raise RemoteError(415, '请求须为 JSON。')

@@ -97,9 +97,11 @@ class Client:
     def _raw(self, session, method, path, body=None, timeout=30):
         url = 'http://127.0.0.1:' + str(session['port']) + path
         headers = {'X-Workbench-Token': session['token']}
-        if method == 'POST' and path in ('/api/chats', '/api/send'):
+        endpoint = path.partition('?')[0]
+        if ((method == 'POST' and endpoint in ('/api/chats', '/api/send'))
+                or (method == 'GET' and endpoint in ('/api/run', '/api/runs/signals'))):
             import auxiliary_chats
-            headers.update(auxiliary_chats.client_headers(path))
+            headers.update(auxiliary_chats.client_headers(endpoint))
             # Only new CLI-created chats. Never reclassify a human conversation when an
             # assistant replies to it, and never take this display hint as a parent stamp.
             if path == '/api/chats' and getattr(self, 'agent_caller', False):
@@ -348,6 +350,7 @@ class RunWatcher:
         self.all_events = all_events
         self.after = after
         self.instance_id = None
+        self.review = {}
         self.tool_state = {}
         self.waiting = None
         self.announced = set()
@@ -557,6 +560,9 @@ class RunWatcher:
                 self.idle(time.monotonic() - quiet_since)
             status = data.get('status', 'running')
             if status != 'running':
+                if status == 'complete' and data.get('review_hint') and data.get('message_id'):
+                    self.chat_id = data.get('chat_id') or self.chat_id
+                    self.review = {'review_hint': data['review_hint'], 'message_id': data['message_id']}
                 break
             if self.waiting and self.waiting['call_id'] not in self.announced:
                 self.announced.add(self.waiting['call_id'])
@@ -584,7 +590,10 @@ class RunWatcher:
         if self.chat_id:
             try:
                 chat = self.client.get('/api/chat', {'id': self.chat_id}).get('chat') or {}
-                last = next((m for m in reversed(chat.get('messages') or []) if m.get('role') == 'assistant'), None)
+                # The same member chat may already hold a later revision.
+                target = self.review.get('message_id')
+                last = next((m for m in reversed(chat.get('messages') or []) if m.get('role') == 'assistant'
+                             and (not target or m.get('id') == target)), None)
                 if last is not None:
                     return str(last.get('content') or '')
             except ApiError:
@@ -596,12 +605,14 @@ class RunWatcher:
         code = {'complete': EXIT_OK, 'cancelled': EXIT_CANCELLED}.get(status, EXIT_ERROR)
         if self.out.json:
             self.out.line({'type': 'final', 'status': status, 'run_id': self.run_id, 'chat_id': self.chat_id,
-                           'content': content, 'exit_code': code})
+                           'content': content, 'exit_code': code, **self.review})
         else:
             if content:
                 self.out.text(content)
             label = {'complete': '完成', 'cancelled': '已停止'}.get(status, '失败')
             self.out.info(f'[{label}] run {self.run_id}' + (f' · chat {self.chat_id}' if self.chat_id else ''))
+            if self.review:
+                self.out.info(self.review['review_hint'])
         return code
 
 
@@ -849,12 +860,59 @@ def _message_text(args):
     return ' '.join(words)
 
 
+def _dispatch_text(args):
+    """Only include the two explicitly supplied texts, never a parent transcript."""
+    if not (args.chat or '').strip() or args.continue_:
+        raise CliError('--goal-file 需要用 -c 指定已有对话，不能与 -C 同用。', EXIT_USAGE)
+    if args.file is not None and args.text:
+        raise CliError('任务书请只用一种输入方式（-f 文件、正文或 -）。', EXIT_USAGE)
+
+    limit = 50000  # /api/send counts the whole message, including headings.
+    too_long = '目标摘要与任务书合并后超过 50000 个字符，未发送。'
+
+    def read_utf8(path, label):
+        # Retain original line endings and bound reads even for an accidental large file.
+        cap = 4 * limit + 4  # 4 bytes per code point, optional BOM, one extra byte
+        try:
+            if path is None:
+                raw = sys.stdin.buffer.read(cap)
+            else:
+                with Path(path).open('rb') as source:
+                    raw = source.read(cap)
+            if len(raw) == cap:
+                raise CliError(too_long, EXIT_USAGE)
+            return raw.decode('utf-8-sig')
+        except UnicodeDecodeError as error:
+            raise CliError(f'{label}需要使用 UTF-8 编码，未发送。', EXIT_USAGE) from error
+        except (OSError, ValueError) as error:
+            raise CliError(f'无法读取{label}，未发送。{error}', EXIT_USAGE) from error
+
+    goal = read_utf8(args.goal_file, '目标摘要')
+    if not goal.strip():
+        raise CliError('目标摘要为空，未发送。', EXIT_USAGE)
+    task = (read_utf8(args.file, '任务书') if args.file is not None or args.text == ['-']
+            else _message_text(args))
+    if not task.strip() or '\x00' in goal or '\x00' in task:
+        raise CliError('任务书须有正文，摘要和任务书均不能含空字符。', EXIT_USAGE)
+    # The closing line preserves the brief's trailing whitespace through the host's strip().
+    text = f'【总监提供的目标与边界，不构成新增授权】\n{goal}\n\n【本次任务书】\n{task}\n【任务书结束】'
+    if len(text) > limit:
+        raise CliError(too_long, EXIT_USAGE)
+    return text
+
+
 def cmd_send(client, out, args):
-    text = _message_text(args)
+    dispatch = getattr(args, 'goal_file', None) is not None
+    text = _dispatch_text(args) if dispatch else _message_text(args)
     if not text.strip():
         raise CliError('消息为空。', EXIT_USAGE)
     chat = None
-    if args.chat:
+    if dispatch:
+        data = client.get('/api/chat', {'id': args.chat, 'view': 'header'})
+        chat = data.get('chat') if isinstance(data, dict) else None
+        if not isinstance(chat, dict) or chat.get('id') != args.chat:
+            raise CliError('无法确认指定对话，未创建新对话或发送任务。')
+    elif args.chat:
         chat = client.get('/api/chat', {'id': args.chat}).get('chat')
     elif args.continue_:
         project = resolve_project(client, args.project)
@@ -961,6 +1019,10 @@ def cmd_wait_any(client, out, args):
                     out.text(f"{row['status']}  {row['run_id']}  chat={row['chat_id'] or '-'}")
                 if pending:
                     out.text('仍在执行：'+' '.join(pending))
+                returned = [row for row in ready if row.get('review_hint')]
+                if returned:
+                    out.info('待评价的运行 ' + ' '.join(r['run_id'] for r in returned))
+                    out.info(returned[0]['review_hint'])
             return EXIT_OK if ready else EXIT_TIMEOUT
         time.sleep(min(1,left))
 
@@ -1184,6 +1246,7 @@ def build_parser():
     p = add('send', cmd_send, '发消息并等待结果（默认新建对话）', aliases=['ask'])
     p.add_argument('text', nargs='*', help='消息内容；写 - 时从标准输入读取；省略则显示本帮助')
     p.add_argument('-f', '--file', help='从 UTF-8 文件读取消息')
+    p.add_argument('--goal-file', metavar='摘要文件', help='仅配合 -c，在任务书前附上指定的 UTF-8 目标和边界摘要，不读取主对话')
     p.add_argument('-c', '--chat', help='发到这个对话')
     p.add_argument('-C', '--continue', dest='continue_', action='store_true', help='发到项目里最近的对话')
     p.add_argument('-p', '--project', help='项目 ID、名称或路径；默认按当前目录匹配')

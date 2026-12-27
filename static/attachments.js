@@ -37,6 +37,7 @@ async function submitComposer(action,shortcut=false){
   try{await guarded(action);}finally{composerSubmissions.delete(draft);updateComposer();}
 }
 const draftSync={synced:new Map(),pending:new Map(),failed:new Set(),timer:null,savedAt:''};
+function draftIdentity(){return crypto.randomUUID().replaceAll('-','');}
 function currentComposerKey(){return state.project?.id?state.project.id+'|'+(state.chat?.id||'new'):'';}
 function composerDraft(key=currentComposerKey()){
   if(!composerDrafts.has(key))composerDrafts.set(key,{text:'',files:[],attachments:[],sending:false});
@@ -46,6 +47,7 @@ function draftContent(d){return Boolean(d?.text.trim()||d?.files.length||d?.atta
 function readComposerDraft(row){
   const settings=row.settings||null;
   const d={text:String(row.text||''),files:Array.isArray(row.files)?row.files:[],sending:false,settings,
+    editId:row.edit_id,receiptSeq:row.receipt_seq||0,
     questionId:settings?.question_id||null,teamAssist:settings?.team_assist===true,
     teamSelection:settings?.team_selection,teamAssistSettings:settings?.team_assist_settings,
     attachments:(row.attachments||[]).map(a=>({...a,localId:a.localId||'draft-'+a.id,
@@ -55,7 +57,11 @@ function readComposerDraft(row){
 }
 try{
   for(const [key,row] of JSON.parse(sessionStorage.getItem('workbench-composer-drafts')||'[]')){
-    if(typeof key==='string'&&row&&Array.isArray(row.attachments))composerDrafts.set(key,readComposerDraft(row));
+    if(typeof key==='string'&&row&&Array.isArray(row.attachments)){
+      const draft=readComposerDraft(row);
+      composerDrafts.set(key,draft);
+      if(row.synced)draftSync.synced.set(key,draftSignature(draftWire(key,draft)));
+    }
   }
 }catch{}
 function currentDraftSettings(d){
@@ -70,15 +76,21 @@ function currentDraftSettings(d){
     ...(d.questionId&&d.text.trim()?{question_id:d.questionId}:{})
   };
 }
-function persistComposerDrafts(){
+function cacheComposerDrafts(){
   for(const d of composerDrafts.values())if(!draftContent(d)&&!d.settingsOnly)d.settings=null;
   const rows=[...composerDrafts].filter(([key,d])=>key&&(draftContent(d)||d.settingsOnly))
-    .map(([key,d])=>[key,{text:d.text,files:d.files,attachments:d.attachments,settings:d.settings}]);
+    .map(([key,d])=>[key,{text:d.text,files:d.files,attachments:d.attachments,settings:d.settings,
+      edit_id:d.editId,receipt_seq:d.receiptSeq,
+      synced:draftSync.synced.get(key)===draftSignature(draftWire(key,d))&&d.attachments.every(a=>a.status==='ready')}]);
   try{sessionStorage.setItem('workbench-composer-drafts',JSON.stringify(rows));}catch{}
+}
+function persistComposerDrafts(){
+  cacheComposerDrafts();
   scheduleDraftSync();
 }
 function saveComposerDraft(){
   const d=composerDraft();
+  if(d.text!==$('promptInput').value)d.editId=draftIdentity();
   d.text=$('promptInput').value;d.files=state.files;
   if(draftContent(d))d.settingsOnly=false;
   if(!d.text.trim())d.questionId=null;
@@ -128,22 +140,89 @@ function unavailableDraftEffort(d){
 function draftWire(key,d){
   const [project_id,chat_key]=key.split('|');
   if(!/^[0-9a-f]{32}$/.test(project_id||'')||!(chat_key==='new'||/^[0-9a-f]{32}$/.test(chat_key||'')))return null;
-  return {project_id,chat_key,text:d?.text||'',files:[...(d?.files||[])],
+  return {project_id,chat_key,text:d?.text||'',files:[...(d?.files||[])],edit_id:d?.editId,receipt_seq:d?.receiptSeq||0,
     attachment_ids:(d?.attachments||[]).filter(a=>a.id&&a.status!=='error'&&a.status!=='uploading').map(a=>a.id),
     settings:draftContent(d)||d?.settingsOnly?d.settings:null};
 }
 function draftSignature(w){
   return w&&(w.text.trim()||w.files.length||w.attachment_ids.length||w.settings)?
-    JSON.stringify([w.text,w.files,w.attachment_ids,w.settings]):'';
+    JSON.stringify([w.text,w.files,w.attachment_ids,w.settings,w.edit_id,w.receipt_seq]):'';
 }
-async function loadServerDrafts(){
+// Both the POST response and the poller may see the same transition. Never read the
+// active project's controls when settling an input for a background conversation.
+function reconcileDraft(key,change,defer=false){
+  const d=composerDraft(key);
+  if(change.seq&&change.seq<=(d.receiptSeq||0))return false;
+  if(change.seq)d.receiptSeq=change.seq;
+  const files=change.attachments||[];
+  if(change.action==='accept'){
+    if(d.editId===change.edit_id){
+      d.text='';d.questionId=null;d.editId=undefined;
+      if(d.settings)delete d.settings.question_id;
+    }
+    const ids=new Set(files.map(a=>a.id));
+    d.attachments=d.attachments.filter(a=>!ids.has(a.id));
+  }else if(change.action==='return'){
+    if(change.text){
+      d.text=[d.text.trimEnd(),change.text].filter(Boolean).join('\n\n');
+      d.editId=change.id;
+      if(change.question_id){
+        d.questionId=change.question_id;d.settings={...d.settings,question_id:d.questionId};
+      }
+    }
+    for(const f of files)if(f.id&&!d.attachments.some(a=>a.id===f.id))
+      d.attachments.push({...f,localId:'returned-'+f.id,status:'ready'});
+    d.settingsOnly=false;
+  }
+  if(defer)return true;
+  if(key===currentComposerKey()){
+    $('promptInput').value=d.text;
+    resizePrompt();renderDraftAttachments();
+  }else persistComposerDrafts();
+  return true;
+}
+async function loadServerDrafts(refresh=false){
   try{
     const data=await api('/api/drafts');
+    const fresh=new Set();
+    const rows=new Map((data.drafts||[]).map(row=>[row.project_id+'|'+row.chat_key,row]));
+    // Another page may have acknowledged and compacted the receipts while
+    // this one was offline. A synchronized cache may then be stale, even when
+    // the durable draft is now empty. Preserve all unsaved local edits.
+    for(const change of data.receipts||[]){
+      const key=change.project_id+'|'+change.chat_key,d=composerDrafts.get(key);
+      if(!d||d.sending||change.seq<=(d.receiptSeq||0))continue;
+      if(d.attachments.some(a=>a.status!=='ready')||
+         (draftSync.synced.get(key)||'')!==draftSignature(draftWire(key,d)))continue;
+      Object.assign(d,readComposerDraft(rows.get(key)||{}),{receiptSeq:change.seq});
+      fresh.add(key);
+    }
     for(const row of data.drafts||[]){
       const key=row.project_id+'|'+row.chat_key,existing=composerDrafts.get(key),saved=readComposerDraft(row);
-      draftSync.synced.set(key,draftSignature(draftWire(key,saved)));
-      if(!draftContent(existing)&&!existing?.settingsOnly)composerDrafts.set(key,saved);
+      if(!existing||(!refresh&&!draftContent(existing)&&!existing.settingsOnly)){
+        composerDrafts.set(key,saved);fresh.add(key);
+      }
     }
+    for(const change of data.receipts||[]){
+      const key=change.project_id+'|'+change.chat_key;
+      if(!composerDrafts.has(key))fresh.add(key);
+      if(fresh.has(key))composerDraft(key).receiptSeq=change.seq;
+      else reconcileDraft(key,change);
+    }
+    for(const key of fresh){
+      const saved=composerDraft(key);
+      draftSync.synced.set(key,draftSignature(draftWire(key,saved)));
+      if(refresh&&key===currentComposerKey())restoreComposerDraft();
+    }
+    if(fresh.size)cacheComposerDrafts();
+    if(!refresh)for(const row of data.drafts||[]){
+      const key=row.project_id+'|'+row.chat_key;
+      if(!fresh.has(key)){
+        const saved=readComposerDraft(row);saved.receiptSeq=composerDraft(key).receiptSeq;
+        draftSync.synced.set(key,draftSignature(draftWire(key,saved)));
+      }
+    }
+    if(refresh&&fresh.size&&typeof renderProjects==='function')renderProjects();
   }catch{toast('未能读取本机草稿，请检查工作台连接。');}
   renderDraftStatus();
 }
@@ -154,8 +233,8 @@ function syncOneDraft(key,keepalive){
   const pending=draftSync.pending.get(key);
   if(pending)return pending;
   const d=composerDrafts.get(key),wire=draftWire(key,d),signature=draftSignature(wire);
-  if(!wire||d?.sending)return;
-  if((draftSync.synced.get(key)||'')===signature){draftSync.failed.delete(key);return;}
+  if(!wire||d?.sending)return false;
+  if((draftSync.synced.get(key)||'')===signature){draftSync.failed.delete(key);return true;}
   if(!signature){wire.text='';wire.files=[];wire.attachment_ids=[];}
   const body=JSON.stringify(wire);
   const sent=keepalive&&token&&new Blob([body]).size<64000?
@@ -164,10 +243,15 @@ function syncOneDraft(key,keepalive){
   const job=sent.then(()=>{
     const had=Boolean(draftSync.synced.get(key));
     if(signature)draftSync.synced.set(key,signature);else draftSync.synced.delete(key);
+    if(signature)cacheComposerDrafts();
     if(had!==Boolean(signature)&&key!==currentComposerKey())draftSync.listChanged=true;
     draftSync.failed.delete(key);draftSync.savedAt=new Date().toISOString();
-  }).catch(()=>{draftSync.failed.add(key);}).finally(()=>draftSync.pending.delete(key))
-    .then(()=>{if(!draftSync.failed.has(key))return syncOneDraft(key,keepalive||document.hidden);});
+  }).catch(async error=>{
+    draftSync.failed.add(key);
+    if(!keepalive&&error.message?.includes('草稿有新的提交或退回'))await loadServerDrafts(true);
+  }).finally(()=>draftSync.pending.delete(key))
+    // A submitter joining a pending autosave must see the final write result.
+    .then(()=>!draftSync.failed.has(key)&&syncOneDraft(key,keepalive||document.hidden));
   draftSync.pending.set(key,job);return job;
 }
 async function syncDrafts(keepalive=false){

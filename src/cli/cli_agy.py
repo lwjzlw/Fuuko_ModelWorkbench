@@ -113,19 +113,33 @@ def _models_fresh():
     return cached['models'] is not None and time.monotonic() - cached['at'] < cached['ttl']
 
 
+def location_error(diagnostic):
+    message = diagnostic.lower()
+    return ('not eligible for antigravity' in message
+            and 'not currently available in your location' in message)
+
+
 def list_models(refresh=False, timeout=MODELS_TIMEOUT):
-    """Exact model ids from ``agy models``; cached briefly, failures cached shorter."""
+    """Discover exact IDs. The interactive ACP catalog can outlive print availability."""
     # Serialize discovery without blocking ordinary source listings on a slow CLI.
     with _MODELS_FETCH_LOCK:
         with _MODELS_LOCK:
             if not refresh and _models_fresh():
                 return [dict(row) for row in _MODELS_CACHE['models']]
+        started = time.monotonic()
+        region_error = False
         try:
             command = find_agy()
             if command is None:
                 raise FileNotFoundError()
             done = subprocess.run(command + ['models'], timeout=timeout, **_popen_kwargs())
             rows = parse_models(done.stdout.decode('utf-8', 'replace')) if done.returncode == 0 else []
+            if done.returncode and location_error((done.stderr or b'').decode('utf-8', 'replace')):
+                region_error = True
+                remaining = timeout - (time.monotonic() - started) if timeout else MODELS_TIMEOUT
+                if remaining > 0:
+                    import cli_agy_acp
+                    rows = cli_agy_acp.catalog_models(command, remaining)
         except (OSError, subprocess.SubprocessError):
             rows = []
         with _MODELS_LOCK:
@@ -133,6 +147,8 @@ def list_models(refresh=False, timeout=MODELS_TIMEOUT):
                 rows = _MODELS_CACHE['models'] or []
                 _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_FAILURE_TTL, models=rows)
                 if refresh:
+                    if region_error:
+                        raise ValueError('agy models 未通过地区资格检查，ACP 也未返回可用目录。')
                     raise ValueError('agy models 未返回有效目录，请检查本机 CLI 登录。')
             else:
                 _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_TTL, models=rows)
@@ -140,7 +156,7 @@ def list_models(refresh=False, timeout=MODELS_TIMEOUT):
 
 
 def cached_models():
-    """Cached ``agy models`` rows without ever starting agy (possibly stale or empty)."""
+    """Cached native catalog without ever starting agy (possibly stale or empty)."""
     with _MODELS_LOCK:
         rows = _MODELS_CACHE['models']
         return [dict(row) for row in rows] if rows else []
@@ -393,6 +409,13 @@ def info(what, timeout=30):
     """Run one read-only agy subcommand on demand (version/models/agents/mcp/plugins/changelog)."""
     if what not in INFO_COMMANDS:
         raise ValueError('不支持的 agy 查询。')
+    if what == 'models':
+        try:
+            rows = list_models(refresh=True, timeout=timeout)
+        except ValueError as error:
+            return {'ok': False, 'text': str(error)}
+        listing = '\n'.join(row['id'] + '\t' + row['label'] for row in rows)
+        return {'ok': True, 'text': _redact_lines(listing)}
     command = find_agy()
     if command is None:
         return {'ok': False, 'text': '未找到 agy。'}
@@ -403,11 +426,6 @@ def info(what, timeout=30):
     out = done.stdout.decode('utf-8', 'replace')
     err = done.stderr.decode('utf-8', 'replace')
     text = _redact_lines(out if out.strip() else err)
-    if what == 'models' and done.returncode == 0:
-        rows = parse_models(out)
-        if rows:
-            with _MODELS_FETCH_LOCK, _MODELS_LOCK:
-                _MODELS_CACHE.update(at=time.monotonic(), ttl=MODELS_TTL, models=rows)
     return {'ok': done.returncode == 0, 'text': text or '（无输出）'}
 
 
@@ -1184,7 +1202,7 @@ def probe(model, timeout=MODELS_TIMEOUT):
                 'latency_ms': int((time.monotonic() - started) * 1000)}
     latency = int((time.monotonic() - started) * 1000)
     if model not in {row['id'] for row in rows}:
-        return {'ok': False, 'error_type': 'AgyModelMissing', 'error': '所选模型不在 agy models 列表中。',
+        return {'ok': False, 'error_type': 'AgyModelMissing', 'error': '所选模型不在 agy 返回的模型目录中。',
                 'latency_ms': latency}
     return {'ok': True, 'returned_model': model, 'status': 'completed', 'stop_reason': 'listed',
-            'reply': 'agy models 列表包含该模型（未发送对话）。', 'latency_ms': latency, 'usage': {}}
+            'reply': 'agy 返回的目录包含该模型（未发送对话）。', 'latency_ms': latency, 'usage': {}}

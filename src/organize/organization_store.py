@@ -68,7 +68,10 @@ class OrganizationStore:
     def __init__(self, store):
         self.store = store
         with self.connection() as db:
+            # executescript ends the connection's implicit transaction. Hold the
+            # new write lock through the column inspection and ALTER below.
             db.executescript('''
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS organization_items (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
                     title TEXT NOT NULL, kind TEXT NOT NULL, workstream TEXT NOT NULL,
@@ -91,8 +94,9 @@ class OrganizationStore:
                     id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES organization_items(id), operation TEXT NOT NULL,
                     actor TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, revision INTEGER NOT NULL,
                     undoes_event_id TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(item_id,revision));
-                PRAGMA user_version=10;
             ''')
+            if db.execute('PRAGMA user_version').fetchone()[0] < 10:
+                db.execute('PRAGMA user_version=10')
             if 'source_message_id' not in {r['name'] for r in db.execute('PRAGMA table_info(organization_events)')}:
                 db.execute("ALTER TABLE organization_events ADD COLUMN source_message_id TEXT NOT NULL DEFAULT ''")
 

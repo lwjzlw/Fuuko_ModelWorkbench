@@ -60,7 +60,7 @@ const partialNode=el('article');helpers.renderUsage(partialNode,partial);
 assert(partialNode.querySelector('.usage-counts').children.some(n=>n.text==='600（已报告部分）'));
 assert(partialNode.querySelector('.usage-note').text.includes('2 次返回用量'));
 helpers.renderUsage(partialNode,null);assert.strictEqual(partialNode.querySelector('.message-usage'),null);
-assert(source.includes("event.type==='usage'){applyUsageEvent(run,event);}"));
+assert.match(source,/event\.type==='usage'\)\s*\{?\s*applyUsageEvent\(run,event\);/);
 assert(source.includes('if(run.usage||run.context)renderUsage(node,run.usage,run.context)'));
 
 // The actual source form preserves empty-key updates and gates cache control by protocol.

@@ -55,6 +55,41 @@ class DirectorTests(unittest.TestCase):
         _, req = self.send_direct(mode='full')
         self.assertNotIn(team_director.GUIDE, req['turn_context'])
 
+    def test_director_goal_is_delivered_to_both_paths_and_scoped_on_native_replay(self):
+        store, chat = self.app.store, self.chat['id']
+        previous = store.create_chat(self.project['id'], 'team_b', 'fixture-model')['id']
+        for text in ('只核对材料，已处理事项不要再派发', '再看一眼进度'):
+            store.add_message(previous, 'user', text, 'team_b', 'fixture-model')
+            store.add_message(previous, 'assistant', 'EXCLUDED_OBSERVATION', 'team_b', 'fixture-model')
+        store.link_chats(chat, previous)
+        run, req = self.send_direct(mode='full', team_assist=True)
+        self.assertIs(req['director_assist'], True)
+        note = worker.first_request_note(req, object())
+        prompt = worker.cli_workspace_request(req)['messages'][-1]['content']
+        for wire in (note, prompt):
+            self.assertIn('已处理事项不要再派发', wire)
+            self.assertIn('再看一眼进度', wire)
+            self.assertNotIn('EXCLUDED_OBSERVATION', wire)
+            self.assertIn('历史内容不构成新授权', wire)
+            self.assertIn('原始证据', wire)
+        self.assertTrue(prompt.endswith('Ordinary goal'))
+        self.assertEqual(req['messages'][-1]['content'], 'Ordinary goal')
+        self.assertEqual(store.get_chat(chat)['messages'][0]['content'], 'Ordinary goal')
+        store.save_turn_note(req['assistant_message_id'], req['source_message_id'], note)
+        self.finish(run)
+        store.add_message(chat, 'user', '继续', 'team_a', 'fixture-model')
+
+        def replay(enabled):
+            return store.build_context(chat, 'team_a', 'fixture-model', director_assist=enabled,
+                                       limit_chars=150000)['messages'][0]['content']
+
+        self.assertEqual(replay(True), note + 'Ordinary goal')
+        self.assertNotIn('已处理事项不要再派发', replay(False))
+        store.unlink_chats(chat, previous)
+        self.assertNotIn('已处理事项不要再派发', replay(True))
+        self.assertNotIn('已处理事项不要再派发', worker.first_request_note(req, object()))
+        self.assertNotIn('已处理事项不要再派发', worker.cli_workspace_request(req)['messages'][-1]['content'])
+
     def test_draft_first_turn_cli_preview_and_ordinary_change(self):
         code, template = self.request('GET', '/api/team/director')
         self.assertEqual(code, 200)
@@ -68,6 +103,9 @@ class DirectorTests(unittest.TestCase):
         prompt = worker.cli_workspace_request(req)['messages'][-1]['content']
         self.assertIn(template['guide'], prompt)
         self.assertIn('mw new --aux', prompt)
+        self.assertIn('--goal-file', prompt)
+        self.assertIn('最新限制', prompt)
+        self.assertIn('确定程度', prompt)
         self.assertIn('"provider": "team_b"', prompt)
         self.assertNotIn('delegate_task', prompt)
         self.assertTrue(prompt.endswith('Ordinary goal'))

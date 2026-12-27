@@ -37,6 +37,10 @@ class DevCopyCapacityHostTests(unittest.TestCase):
         self.app.store = Store(self.data)
         self.app.long_memory = Mock()
         self.app.auto_memory = Mock()
+        # The settlement path also records the run in the local cost ledger.
+        from economy import Economy
+        self.data.mkdir(exist_ok=True)
+        self.app.economy = Economy(self.data)
         self.app.runs = {}
         project = self.app.store.add_project('Synthetic copy fixture', str(self.project))
         self.chat = self.app.store.create_chat(project['id'], 'fixture', 'fixture-model')['id']

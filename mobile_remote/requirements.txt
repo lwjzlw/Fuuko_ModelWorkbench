@@ -1,0 +1,2 @@
+# Optional Windows dependencies for mailbox decryption and USB profile transfer.
+cryptography>=46

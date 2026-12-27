@@ -11,13 +11,14 @@ by 风子 (Fuuko)
 - **工作树**　在「工作地图」里按事项串起多次对话，查看进度、成果和下一步。
 - **长期记忆**　记住你的偏好和项目经验，在新对话里按需调取。
 - **对话接续**　保留原对话，换个模型也能接着之前的要求做下去。
+- **手机与电脑互传**　把对话、工具记录、附件、模型设置和草稿带到另一端。电脑关机时可先加密暂存，恢复后由你决定何时发送。
 - **跨模型协作**　让不同模型分头执行、互相复核，省去来回复制和转述。
 - **项目托管**　负责人拆分任务、分配成员，工作台记录进度、用量和交付结果。
 - **费用与预算**　按来源和计费单位核对余额、预留、估算和账单，分开查看充值实付与项目消耗。见[项目组说明](docs/PROJECT_TEAM.md)。
 
 ## 怎么用
 
-1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.7.11/ModelWorkbench-0.7.11.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
+1. [下载 Windows 版 ZIP](https://github.com/lwjzlw/Fuuko_ModelWorkbench/releases/download/v0.7.20/ModelWorkbench-0.7.20.zip)，解压后双击 `desktop\bin\ModelWorkbench.exe`。升级时先退出旧版，解压到新目录。
 2. 新建项目，选一个文件夹和模型。点模型旁的「直接对话」，可切换到「总监建议」或「项目托管」。
 3. 说出你想要的结果，过程中可以随时补充要求。
 
@@ -32,6 +33,10 @@ by 风子 (Fuuko)
 ## 在手机上使用
 
 [Android 应用](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile)有自己的源码、版本和[下载页](https://github.com/lwjzlw/Fuuko_ModelWorkbench_Mobile/releases/latest)。桌面与手机可以分别升级，无需配套安装。希望从手机操作电脑时，再按[自建 Workstation 说明](mobile_remote/README.md)配置网关和网页。
+
+双向迁移需要 Windows 0.7.20 和 Android 1.7.0 或更新版本。已自建 Workstation 的用户请同步更新网关、网页和反向代理配置。手机在「⋯ → 完整会话迁移」选择目标电脑项目，电脑转到手机时在 Workstation 选「⋯ → 接续到 Mobile」。接收端新建会话，保留原始记录，模型密钥和执行权限留在原设备。
+
+离线暂存需要另行部署自建收件箱。在电脑侧栏打开目标会话的菜单，选「从自建站点导入手机会话」。核对目标、附件和草稿后再手动发送。导入、恢复和重试不会自动调用模型。
 
 [配置技能](skills/workbench-setup/SKILL.md) · [MIT 许可](LICENSE) · [第三方组件](NOTICE.md)
 

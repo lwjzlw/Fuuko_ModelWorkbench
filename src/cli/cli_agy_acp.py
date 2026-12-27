@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import queue
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -318,6 +319,51 @@ class Acp(cli_kimi._Acp):
         return self.process.returncode
 
 
+def _initialize(client):
+    hello = client.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {
+        'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
+        'clientInfo': {'name': 'ModelWorkbench', 'version': '1'}})
+    if hello.get('protocolVersion') != 1:
+        raise ValueError('agy ACP 协议版本不匹配。')
+
+
+def catalog_models(command, timeout):
+    """Read the official ACP catalog without a prompt or a new user-history entry."""
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix='mw-agy-catalog-') as folder:
+        # session/new writes state even without a prompt. Use a disposable store
+        # and let agy use its own authentication. Never copy credentials into it.
+        args = [*command, 'acp', '--gemini-dir', str(Path(folder) / 'gemini'),
+                '--disable-telemetry', '--include-default-customizations=false']
+        client = Acp(args, folder, lambda *a, **kw: None, None, 'chat', {})
+        try:
+            client.deadline = deadline
+            _initialize(client)
+            state = client.request('session/new', {'cwd': folder, 'mcpServers': [], 'additionalDirectories': []})
+            session = state.get('sessionId')
+            if not isinstance(session, str) or not cli_agy._CONVERSATION_ID.fullmatch(session):
+                return []
+            client.session = session
+            catalog = state.get('models')
+            models = catalog.get('availableModels') if isinstance(catalog, dict) else None
+            if not isinstance(models, list):
+                return []
+            rows, seen = [], set()
+            for item in models:
+                identity = item.get('modelId') if isinstance(item, dict) else None
+                if not isinstance(identity, str) or not cli_agy._MODEL_ID.fullmatch(identity) or identity in seen:
+                    continue
+                seen.add(identity)
+                name = item.get('name')
+                label = ' '.join(name.split()) if isinstance(name, str) else ''
+                rows.append({'id': identity, 'label': (label or identity)[:200]})
+        except (cli_kimi.KimiError, ValueError):
+            return []
+        finally:
+            code = client.close(cancel=False)
+        return rows if code == 0 else []
+
+
 def run(request, emit, inbox, rules='', linked=None, awake=None):
     client = None
     try:
@@ -347,10 +393,7 @@ def run(request, emit, inbox, rules='', linked=None, awake=None):
         started = time.monotonic()
         client = Acp(command, cwd, emit, inbox, mode, options, awake)
         client.deadline = started + options['print_timeout'] if options['print_timeout'] else None
-        hello = client.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {
-            'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
-            'clientInfo': {'name': 'ModelWorkbench', 'version': '1'}})
-        if hello.get('protocolVersion') != 1: raise ValueError('agy ACP 协议版本不匹配。')
+        _initialize(client)
         session = cli_agy.load_conversation(request['data_dir'], request.get('chat_id', ''), model=model) if options['resume'] else None
         resumed = bool(session)
         if session:

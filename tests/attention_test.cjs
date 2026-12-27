@@ -7,7 +7,7 @@ const end = source.findIndex(l => l.startsWith('async function openChatFromNotic
 assert(start >= 0 && end > start, 'attention helpers not found');
 
 function load(webview) {
-  const state = {chat: {id: 'c1', title: '当前对话'}, projectChats: new Map([['p1', [{id: 'c2', title: '另一个对话'}]]])};
+  const state = {runs: new Map([['child', {subagent:true}]]), chat: {id: 'c1', title: '当前对话'}, projectChats: new Map([['p1', [{id: 'c2', title: '另一个对话'}]]])};
   const window = {chrome: webview ? {webview} : undefined};
   const body = source.slice(start, end).join('\n');
   return new Function('state', 'window', body + '\nreturn {attentionMessage, notifyAttention};')(state, window);
@@ -34,6 +34,7 @@ assert.strictEqual(api.notifyAttention('error', 'c1', '空响应'), true);
 assert.strictEqual(posted.length, 1);
 assert.strictEqual(posted[0].kind, 'error');
 assert.strictEqual(api.notifyAttention('unknown', 'c1'), false);
+assert.strictEqual(api.notifyAttention('complete', 'child'), false);
 assert.strictEqual(posted.length, 1);
 
 // Hooks are wired where runs finish, fail, lose the backend, or wait for the user.

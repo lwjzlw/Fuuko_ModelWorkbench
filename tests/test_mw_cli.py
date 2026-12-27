@@ -320,6 +320,72 @@ class MwCliTests(unittest.TestCase):
         chat = self.app.store.get_chat(final['chat_id'])
         self.assertEqual(len(chat['messages']), 4)
 
+    def test_goal_file_reuses_one_auxiliary_chat_with_explicit_text_only(self):
+        code, out, err = self.mw('new', '-p', self.project['id'], '--aux', 'goal-fixture',
+                                 '--provider', 'fixture', '-m', 'fixture-model')
+        self.assertEqual(code, 0, err)
+        child = out.strip()
+        goal, brief = self.root / '总目标.md', self.root / '任务书.md'
+        task = '  只读检查\r\n  核对旧版与新版\n'
+        brief.write_bytes(task.encode('utf-8-sig'))
+        expected = []
+        for version, (words, stdin, body) in enumerate([
+                (['-f', str(brief)], None, task),
+                (['-'], '\ufeff更新核对项', '更新核对项'),
+                (['检查', '最新稿'], None, '检查 最新稿')]):
+            summary = f'版本 {version}\r\n验收依据\n'
+            goal.write_bytes(summary.encode('utf-8-sig'))
+            code, out, err = self.send('--json', '-c', child, '--goal-file', str(goal), *words, stdin=stdin)
+            self.assertEqual(code, 0, err or out)
+            expected.append(f'【总监提供的目标与边界，不构成新增授权】\n{summary}\n\n【本次任务书】\n{body}\n【任务书结束】')
+            self.assertEqual(self.lines(out)[-1]['chat_id'], child)
+            self.assertEqual(self.lines(out)[-1]['content'], 'echo:' + expected[-1])
+        code, out, err = self.send('--json', '-c', child, '单独发给成员')
+        self.assertEqual(code, 0, err or out)
+        expected.append('单独发给成员')
+        self.assertEqual([m['content'] for m in self.app.store.get_chat(child)['messages']
+                          if m['role'] == 'user'], expected)
+
+    def test_goal_file_rejects_bad_input_before_contacting_backend(self):
+        import mw
+        parser, client = mw.build_parser(), Mock()
+        goal, fail = self.root / 'goal.md', self.root / 'bad.md'
+        goal.write_bytes(b'goal')
+        fail.write_bytes(b'\xff')
+        for name, words in [(goal, ['text']), (goal, ['-C', 'text']), (goal, ['-c', 'id', '-C', 'text']),
+                            (goal, ['-c', 'id']), (goal, ['-c', 'id', '  ']),
+                            (goal, ['-c', 'id', '-f', str(goal), 'also-text']),
+                            (goal, ['-c', 'id', '-f', str(fail)]), (fail, ['-c', 'id', 'text']),
+                            (self.root/'absent', ['-c', 'id', 'text'])]:
+            with self.subTest(name=name, words=words), self.assertRaises(mw.CliError) as caught:
+                mw.cmd_send(client, Mock(), parser.parse_args(['send', '--goal-file', str(name), *words]))
+            self.assertEqual(caught.exception.code, mw.EXIT_USAGE)
+        for content in (b'  \r\n', b'bad\x00goal', b'x'*200004):
+            goal.write_bytes(content)
+            with self.assertRaises(mw.CliError):
+                mw.cmd_send(client, Mock(), parser.parse_args(['send', '-c', 'id', '--goal-file', str(goal), 'task']))
+        self.assertEqual(client.mock_calls, [])
+
+    def test_goal_file_checks_exact_chat_and_combined_length(self):
+        import mw
+        goal = self.root / 'goal-bound.md'
+        goal.write_bytes(b'goal')
+        args = mw.build_parser().parse_args(['send', '-c', 'child', '--goal-file', str(goal), 'x'])
+        for response in (None, {}, {'chat': None}, {'chat': {'id': 'another'}}):
+            client = Mock()
+            client.get.return_value = response
+            with self.assertRaises(mw.CliError):
+                mw.cmd_send(client, Mock(), args)
+            client.get.assert_called_once_with('/api/chat', {'id': 'child', 'view': 'header'})
+            client.post.assert_not_called()
+        args.text = ['测' * (50001 - len(mw._dispatch_text(args)))]
+        self.assertEqual(len(mw._dispatch_text(args)), 50000)
+        args.text[0] += '尾'
+        client = Mock()
+        with self.assertRaisesRegex(mw.CliError, '50000'):
+            mw.cmd_send(client, Mock(), args)
+        self.assertEqual(client.mock_calls, [])
+
     def test_failure_exit_code(self):
         code, out, err = self.send('fail')
         self.assertEqual(code, 1)

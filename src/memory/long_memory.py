@@ -28,8 +28,8 @@ class LongMemory:
     def __init__(self,store):
         self.store=store
         with store._connection() as db:
-            had_fts=db.execute("SELECT 1 FROM sqlite_master WHERE name='recall_fts'").fetchone() is not None
             db.executescript('''
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS recall_documents(
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL,
                     project_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -42,15 +42,18 @@ class LongMemory:
                     actor TEXT NOT NULL,source_chat TEXT NOT NULL,created_at TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS recall_scope ON recall_documents(project_id,provider,model,scope,archived);
                 CREATE INDEX IF NOT EXISTS recall_source_message ON recall_documents(message_id);
-                CREATE VIRTUAL TABLE IF NOT EXISTS recall_fts USING fts5(title,content,content='recall_documents',content_rowid='rowid',tokenize='trigram');
-                CREATE TRIGGER IF NOT EXISTS recall_insert AFTER INSERT ON recall_documents BEGIN
-                    INSERT INTO recall_fts(rowid,title,content) VALUES(new.rowid,new.title,new.content); END;
-                CREATE TRIGGER IF NOT EXISTS recall_delete AFTER DELETE ON recall_documents BEGIN
-                    INSERT INTO recall_fts(recall_fts,rowid,title,content) VALUES('delete',old.rowid,old.title,old.content); END;
-                CREATE TRIGGER IF NOT EXISTS recall_update AFTER UPDATE ON recall_documents BEGIN
-                    INSERT INTO recall_fts(recall_fts,rowid,title,content) VALUES('delete',old.rowid,old.title,old.content);
-                    INSERT INTO recall_fts(rowid,title,content) VALUES(new.rowid,new.title,new.content); END;
             ''')
+            # Inspect and install FTS under the same writer lock. A second
+            # executescript would commit before the column migrations below.
+            had_fts=db.execute("SELECT 1 FROM sqlite_master WHERE name='recall_fts'").fetchone() is not None
+            db.execute('''CREATE VIRTUAL TABLE IF NOT EXISTS recall_fts USING fts5(title,content,content='recall_documents',content_rowid='rowid',tokenize='trigram');''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS recall_insert AFTER INSERT ON recall_documents BEGIN
+                    INSERT INTO recall_fts(rowid,title,content) VALUES(new.rowid,new.title,new.content); END;''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS recall_delete AFTER DELETE ON recall_documents BEGIN
+                    INSERT INTO recall_fts(recall_fts,rowid,title,content) VALUES('delete',old.rowid,old.title,old.content); END;''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS recall_update AFTER UPDATE ON recall_documents BEGIN
+                    INSERT INTO recall_fts(recall_fts,rowid,title,content) VALUES('delete',old.rowid,old.title,old.content);
+                    INSERT INTO recall_fts(rowid,title,content) VALUES(new.rowid,new.title,new.content); END;''')
             if not had_fts:
                 # A pre-existing content table may already contain notes. Build
                 # external-content FTS before migration updates fire its triggers.

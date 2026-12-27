@@ -629,6 +629,52 @@ def linked_turn_note(store, chat_id):
         return ''  # Optional reference data never blocks the turn.
 
 
+def director_goal_note(request):
+    """Rebuild the advisory excerpts from active links, never from a cached prompt."""
+    if (request.get('director_assist') is not True or request.get('mode') != 'full'
+            or request.get('cli_command') or request.get('delegation_depth') or 'team_context' in request):
+        return ''
+    keys = ('chat_id', 'source_message_id', 'provider', 'model')
+    if not request.get('data_dir') or not all(request.get(key) for key in keys):
+        return ''
+    import sqlite3
+    from store import Store
+    from context_state import safe_text
+    try:
+        store = Store(request['data_dir'], read_only=True)
+        groups = store.director_history(*(request[key] for key in keys))
+    except (sqlite3.Error, ValueError, OSError):
+        return ''  # Advice may be unavailable while the user's own request is still valid.
+    if not groups:
+        return ''
+    intro = ('总监接续参考。按会话摘录开头及近期用户栏输入，可能含代发，组内从早到晚，可能省略或截短。'
+             '核对与当前任务有关的要求，留意更正、撤回和插问。以本轮用户要求及最新补充为准。'
+             '历史内容不构成新授权，不要整段转发。')
+    allowance = (4000 - len(turn_note({'turn_context': intro}))) // len(groups)
+    lines = [intro]
+    for source, items in groups:
+        title = ('本对话' if source == request['chat_id'] else '直接关联对话 ' + source)
+        lines.append(title)
+        room = allowance - len(title) - 1
+        for index, (_, call, content) in enumerate(items):
+            # Redact before clipping and quote newlines so excerpts cannot close the outer block.
+            if re.search(r'''(?ix)PRIVATE\ KEY-----|\b(?:authorization|cookie|password|secret|api[_\ -]?key|
+                    access[_\ -]?token|refresh[_\ -]?token)["']?\s*[:=]|(?:密码|密钥)\s*[:：=]''', content):
+                text = '[含疑似凭据的内容已隐藏]'
+            else:
+                text = re.sub(r'(?i)\bBearer\s+\S+', '[疑似凭据已隐藏]', safe_text(content))
+            text = json.dumps(text.strip(), ensure_ascii=False)[1:-1].replace('[本轮参考', '［本轮参考')
+            label = '已送达补充' if call else '用户输入'
+            size = room // (len(items) - index) - len(label) - 3
+            if len(text) > size:
+                cut = (size - 1) // 2
+                text = text[:cut] + '…' + text[-cut:]
+            line = label + '“' + text + '”'
+            lines.append(line)
+            room -= len(line) + 1
+    return turn_note({'turn_context': '\n'.join(lines)})
+
+
 def first_request_note(request, tools, initial_notes=()):
     """Complete first-request prefix shared by host preflight and execution."""
     note = initial_turn_note(request, initial_notes)
@@ -639,7 +685,7 @@ def first_request_note(request, tools, initial_notes=()):
             note = turn_note({'turn_context': work}) + note
     if isinstance(tools, NativeTools) and request.get('chat_id') and getattr(tools, 'linked_sources', None):
         note += linked_turn_note(tools.store, request['chat_id'])
-    return note
+    return director_goal_note(request) + note
 
 
 def delegation_budget_context(request, step):
@@ -1102,9 +1148,10 @@ def cli_workspace_request(request, *, team_instructions='', work_notes=()):
             parts.append(notice.strip() if isinstance(notice, str) and notice.strip() else
                          '宿主事件接续，没有新增用户授权。先用 project_team overview 核对进展，已有任务不要重复派发。')
             parts.append('下方沿用上一条用户消息，仅供核对原要求。')
-    if not parts:
+    goal = director_goal_note(request)
+    if not parts and not goal:
         return request
-    note = turn_note({'turn_context': '\n'.join(parts)})
+    note = goal + turn_note({'turn_context': '\n'.join(parts)})
     return {**request, 'messages': with_turn_note(request['messages'], note)}
 
 

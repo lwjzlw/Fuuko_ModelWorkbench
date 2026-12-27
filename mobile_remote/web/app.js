@@ -3,7 +3,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const BASE = new URL('./', location.href);
-  const WEB_VERSION = '1.20.1';
+  const WEB_VERSION = '1.21.0';
   let native = window.MWNative || null; // New APKs inject the trusted-main-frame wrapper after loading.
   const APP_VERSION = /\bMWRemote\/([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(navigator.userAgent)?.[1] || null;
   // An older cached HTML document can briefly coexist with a new script.
@@ -2883,6 +2883,20 @@ const mwQuota = (() => {
       return true;
     };
     window.mwWorkspaceMenu.shared=true;
+    // Only the selected identifier and unsent composer state cross into the signed app.
+    window.mwSessionSource=()=>{
+      if(!state.connected || !state.chatReady || !state.chat || state.selected!==state.chat.id || state.busy || state.chat.archived ||
+         $('workspace').hidden || !$('workspace').classList.contains('show-chat') ||
+         isRunning() || isCodex(state.selected) || state.view==='settings' || document.querySelector('dialog[open]') ||
+         !$('fileViewer').hidden || (!draftMatchesTarget() && $('prompt').value) || pendingRequest())
+        return {ok:false,error:'请先同步普通电脑会话并处理正在运行或待核对的任务'};
+      const files=draftFiles();
+      if(files.some(x=>x.status!=='ready'))return {ok:false,error:'请先完成附件上传'};
+      const text=$('prompt').value;
+      const draft=text||files.length?{text,attachment_ids:files.map(x=>x.id),
+        settings:{provider:state.chat.provider,model:state.chat.model,effort:state.chat.effort||''}}:null;
+      return {ok:true,chat_id:state.selected,title:state.chat.title,...(draft?{draft}:{})};
+    };
     // Android's mwBack closes this transient sheet directly. Do not push it
     // onto WebView history over the dialogs that its buttons open.
     menu.addEventListener('click', event => {

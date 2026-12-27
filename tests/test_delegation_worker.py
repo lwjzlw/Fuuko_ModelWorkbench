@@ -96,7 +96,15 @@ class DelegationWorkerTests(unittest.TestCase):
             self.assertEqual(peak[0],2,case)
             self.assertCountEqual(completed,['c0','c1'])
         self.assertEqual(worker.scope_overlap([{'arguments':{'scope':['ui']}},{'arguments':{'scope':['server.py']}}]),[])
-        self.assertEqual(worker.scope_overlap([{'arguments':{'scope':['ui/app.js']}},{'arguments':{'scope':['UI']}}]),['ui/app.js'])
+        # Windows scope matching is case-insensitive. Keep the worker module's
+        # platform fixture local and exercise case-sensitive hosts as well.
+        with patch.object(worker, 'os') as platform:
+            platform.name = 'nt'
+            self.assertEqual(worker.scope_overlap([{'arguments':{'scope':['ui/app.js']}},{'arguments':{'scope':['UI']}}]),['ui/app.js'])
+            platform.name = 'posix'
+            self.assertEqual(worker.scope_overlap(calls), [])
+        self.assertEqual(worker.scope_overlap([{'arguments':{'scope':['ui/app.js']}},
+                                               {'arguments':{'scope':['ui']}}]), ['ui/app.js'])
         self.assertEqual(worker.scope_overlap([{'arguments':{'scope':['ui2']}},{'arguments':{'scope':['ui']}}]),[])
         self.assertEqual(worker.scope_overlap([{'arguments':{}},{'arguments':{'mode':'read'}}]),[])
         self.assertEqual(worker.scope_overlap([{'arguments':{}},{'arguments':{'scope':['a']}}]),['a'])

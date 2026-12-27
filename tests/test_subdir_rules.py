@@ -8,7 +8,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-    import mw_paths  # noqa: E402,F401  (module folders under src/)
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 from native_tools import NativeTools, ToolError  # noqa: E402
 from store import Store  # noqa: E402
@@ -135,7 +135,8 @@ class SubdirRulesTest(unittest.TestCase):
 
     def test_large_rule_requires_complete_same_version_pages(self):
         rule = self.sub / 'AGENTS.md'
-        rule.write_text('规则正文\n' * 3000, encoding='utf-8')
+        # Exercise the Windows-size fixture on every platform (18,000 characters).
+        rule.write_text('规则正文\n' * 3000, encoding='utf-8', newline='\r\n')
         self.make()
         self.assert_write_blocked()
         self.assert_write_blocked()

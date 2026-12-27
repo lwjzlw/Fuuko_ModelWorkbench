@@ -25,7 +25,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-    import mw_paths  # noqa: E402,F401  (module folders under src/)
+import mw_paths  # noqa: E402,F401  (module folders under src/)
 
 CODE = re.compile(r'^[a-z][a-z0-9_]{0,39}$')   # only fixed identifiers, never free text
 
@@ -46,8 +46,15 @@ def _tool_registry():
     packs = {row['name']: ('extensions' if row['name'] in EXTENSION_TOOLS else
                            'toolbox' if row['name'] in ENTRY_TOOLS else 'core') for row in SCHEMAS}
     for pack in CATALOG:
-        module = importlib.import_module(pack['module'])
-        for spec in module.SPECS[pack['id']]:
+        try:
+            module = importlib.import_module(pack['module'])
+        except ModuleNotFoundError as exc:
+            if exc.name != pack['module']:
+                raise
+            continue
+        # Optional integrations can retain a catalog entry with no installed
+        # definitions. Treat their wire names as unknown, never infer from history.
+        for spec in module.SPECS.get(pack['id'], ()):
             packs[spec['name']] = pack['id']
     packs.update({name: 'core' for name in ('ask_user', 'report_progress', 'user_followup')})
     return packs

@@ -3,7 +3,7 @@
 // completed reply on screen, never an earlier stream or a background prefetch.
 globalThis.MWSidebar=(()=>{
   let items=new Map(),counts={},signature='',seenTimer=0,viewKey='',ack='',catchingUp='';
-  let drag=null,hover=null,moving=false;
+  let drag=null,hover=null,moving=false,lastTransfer='';
   const expanded=new Set();
   const list=$('chatList');
   function sync(snapshot){
@@ -12,6 +12,14 @@ globalThis.MWSidebar=(()=>{
     if(changed){
       signature=next;counts=snapshot.subagents||{};
       items=new Map((snapshot.items||[]).map(c=>[c.id,c]));
+    }
+    if(snapshot.last_transfer&&snapshot.last_transfer!==lastTransfer){
+      // Imports never create running jobs. Update cached lists only, without
+      // switching the current selection or touching its unsent input.
+      lastTransfer=snapshot.last_transfer;
+      const visible=[...state.projectChats.keys()].filter(id=>state.expandedProjects.has(id)||state.project?.id===id);
+      Promise.all([...visible.map(id=>refreshChats(id,{recent:false})),refreshRecentChats(),loadServerDrafts(true)])
+        .catch(()=>{lastTransfer='';});
     }
     const chat=state.chat,mid=items.get(chat?.id)?.unread_message_id;
     // Another window may have started and finished a short turn between polls.
@@ -161,6 +169,44 @@ globalThis.MWSidebar=(()=>{
       move.disabled=file.disabled=true;move.title=file.title='任务结束后可用';
     }
     menu.insertBefore(move,end);menu.insertBefore(file,end);
+    menu.insertBefore(button('从自建站点导入手机会话','share',()=>guarded(()=>mobileInbox(chat))),end);
+  }
+  async function mobileInbox(chat){
+    closeMenu();
+    const project=state.projects.find(p=>p.id===chat.project_id&&!p.archived);
+    if(!project||!chat.provider||!chat.model)throw new Error('请先打开已选择模型的普通对话。');
+    const dialog=dialogFor('从自建站点导入手机会话');
+    const intro=el('p','dialog-description','将在「'+project.name+'」新建对话，使用 '+providerLabel(chat.provider)+' · '+chat.model+'。保留历史、工具回执、附件和草稿。导入后请核对，再手动发送。');
+    const list=el('div','sidebar-choices'),status=el('p','field-hint','正在检查自建站点…');
+    status.setAttribute('role','status');dialog.append(intro,list,status);
+    const target={project_id:project.id,provider:chat.provider,model:chat.model};
+    let busy=false;
+    try{
+      const {items}=await api('/api/session/inbox',{});
+      if(!dialog.open)return;
+      for(const item of items){
+        const pick=button('',null,()=>guarded(async()=>{
+          if(busy||!dirtyCanLeave())return;
+          const label=pick.firstChild.textContent;
+          if(!confirm('导入「'+label+'」的会话包？成功保存到电脑后将通知自建站点移除暂存副本。'))return;
+          busy=true;for(const b of list.children)b.disabled=true;
+          status.textContent='正在校验并保存到电脑…';
+          try{
+            const result=await api('/api/session/receive',{...target,id:item.id});
+            const message=result.warning||(result.duplicate?'此包已导入，保留电脑端最新内容。':'已导入，尚未向模型发送。');
+            if(dialog.open){dialog.close();await refreshChats(result.chat.project_id);await loadChat(result.chat.id);}
+            toast(message);
+          }catch(error){
+            status.textContent=error.message||'领取失败，请重试。';
+            busy=false;for(const b of list.children)b.disabled=false;
+          }
+        }),'sidebar-choice');
+        pick.append(el('strong','',new Date(item.created*1000).toLocaleString()),
+          el('small','',Math.ceil(item.size/1024)+' KiB · '+item.id.slice(0,12)+' · 点击领取'));
+        list.append(pick);
+      }
+      status.textContent=items.length?'请选择要领取的会话包。':'自建站点暂无待领取的手机会话。';
+    }catch(error){status.textContent=error.message||'未能连接自建站点。';}
   }
   function pickTarget(chat){
     closeMenu();

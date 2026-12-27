@@ -10,6 +10,7 @@ importing this module puts every group folder on sys.path. Other programs that u
 from __future__ import annotations
 
 from pathlib import Path
+from importlib.util import find_spec
 import sys
 
 ROOT = Path(__file__).resolve().parent
@@ -36,6 +37,12 @@ def setup():
         entry = str(folder)
         if entry not in sys.path:
             sys.path.insert(0, entry)
+    # The bundled Office runtime also ships Pillow. Keep installed packages
+    # ahead of it and keep Office optional on machines without that runtime.
+    office = ROOT / 'vendor' / 'office'
+    if ((office / 'PIL' / '__init__.py').is_file() and str(office) not in sys.path
+            and 'PIL' not in sys.modules and find_spec('PIL') is None):
+        sys.path.append(str(office))
     return ROOT
 
 
