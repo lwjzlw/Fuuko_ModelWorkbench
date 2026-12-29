@@ -12,7 +12,7 @@ import sys
 
 import providers
 import transport
-from usage_stats import normalize_usage, sanitize_usage, summarize_usages
+from usage_stats import normalize_usage, summarize_usages
 from token_estimation import estimate_text
 
 MAX_INPUT_CHARS = 120000
@@ -124,7 +124,9 @@ def run(request):
     usage_records, raw_usage = [], []
 
     def metering(raw, protocol):
-        raw_usage.append(sanitize_usage(raw))
+        # The token-only sanitizer discards explicit paid amounts. Use the
+        # same amount/unit allowlist as a normal native request over IPC.
+        raw_usage.append(services.sanitize_usage(raw))
         usage_records.append(normalize_usage(raw, protocol))
 
     protocol = 'unknown'

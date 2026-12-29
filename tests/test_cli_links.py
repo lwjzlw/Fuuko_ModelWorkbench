@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +68,83 @@ class ExportTests(unittest.TestCase):
         self.assertIn('MSG39', text)
         self.assertIn('较早的消息因长度未导出', text)
         self.assertEqual(count, 42)
+
+    @staticmethod
+    def note(text, result, **changes):
+        return dict({'name': 'user_followup', 'call_id': 'note-' + uuid.uuid4().hex,
+                     'status': 'complete', 'result': {'ok': True, 'result': result},
+                     'arguments': {'text': text, 'attachments': [{'name': 'EXCLUDED_FILE'}]}}, **changes)
+
+    def test_only_text_from_delivered_top_level_human_notes_is_exported(self):
+        source = self.source['id']
+        reply = self.store.add_message(source, 'assistant', 'AFTER_NOTE', status='cancelled')
+        sent = {'delivered': True, 'more': 'EXCLUDED_RESULT'}
+        returned = self.note('EXCLUDED_LATE_RETURN', sent)
+        self.store.save_tools(reply['id'], [
+            returned,
+            dict(returned, status='cancelled', result={'ok': False, 'result': {'returned': True}}),
+            self.note('改为按周列出 password=EXCLUDED_SECRET_1234', sent),
+            self.note('Bearer EXCLUDED_BEARER\nCookie: EXCLUDED_COOKIE\n密钥：EXCLUDED_KEY', sent),
+            self.note('撤回附表', {'delivered_before_step': 1}),
+            self.note('EXCLUDED_TOOL', sent, name='run_command'),
+            self.note('EXCLUDED_CHILD', sent, parent_call_id='parent'),
+            self.note('EXCLUDED_AGENT', sent, agent_id='child'),
+            self.note('EXCLUDED_CALL', sent, call_id='note-bad'),
+            self.note('EXCLUDED_PENDING', sent, status='pending'),
+            self.note('EXCLUDED_RETURNED', dict(sent, returned=True)),
+            self.note('EXCLUDED_FALSE', {'delivered': False, 'delivered_before_step': 1}),
+            self.note('EXCLUDED_BAD_STEP', {'delivered_before_step': True}),
+            self.note('EXCLUDED_ZERO', {'delivered_before_step': 0}),
+            self.note('EXCLUDED_UNKNOWN', {}),
+            self.note('EXCLUDED_BAD', 'malformed'),
+            self.note('EXCLUDED_ARGUMENT', sent, arguments='EXCLUDED_ARGUMENT'),
+            dict(self.note('EXCLUDED_FAILED', sent), result={'ok': False, 'result': sent}),
+        ])
+        runtime = self.store.add_message(source, 'assistant', 'system text', origin='runtime')
+        self.store.save_tools(runtime['id'], [self.note('EXCLUDED_RUNTIME', sent)])
+        entries = cli_links.prepare(self.store, self.data, self.target['id'])
+        text = Path(entries[0]['path']).read_text(encoding='utf-8')
+        self.assertLess(text.index('改为按周列出'), text.index('撤回附表'))
+        self.assertLess(text.index('撤回附表'), text.index('AFTER_NOTE'))
+        self.assertNotIn('EXCLUDED_', text)
+        self.assertNotIn('撤回附表', cli_links.note(entries))
+        self.assertNotIn('完整文字', cli_links.note(entries))
+        self.assertEqual(entries[0]['message_count'], 4)
+
+    def test_single_and_double_oversize_messages_retain_both_ends(self):
+        source = self.grand['id']
+        opening = self.store.get_chat(source)['messages'][0]
+        self.store.update_message(opening['id'], content='目标' + '甲' * 401000 + '用户尾部')
+        for size in (1, 2):
+            if size == 2:
+                self.store.add_message(source, 'assistant', '答复头部' + '乙' * 700000 + '答复尾部')
+            text, count = cli_links.transcript(self.store, source, '')
+            self.assertLessEqual(len(text), cli_links.FILE_LIMIT)
+            self.assertEqual(count, size)
+            self.assertIn('目标', text)
+            self.assertIn('用户尾部', text)
+            self.assertEqual(text.count('正文已截断'), size)
+            if size == 2:
+                self.assertIn('答复头部', text)
+                self.assertTrue(text.endswith('答复尾部'))
+
+    def test_oversize_opening_and_latest_reply_do_not_displace_withdrawal(self):
+        source = self.source['id']
+        opening, reply = self.store.get_chat(source)['messages']
+        self.store.update_message(opening['id'], content='要求附表' + '长' * 201000 + '只保留公开材料' + '长' * 200000 + '原始边界')
+        self.store.save_tools(reply['id'], [self.note('撤回附表', {'delivered': True})])
+        for i in range(45):
+            self.store.add_message(source, 'user', '进度 ' + str(i))
+            self.store.add_message(source, 'assistant', '长' * 13000)
+        self.store.add_message(source, 'user', '最新要求继续')
+        self.store.add_message(source, 'assistant', '末答开始' + '长' * 401000 + '末答结束')
+        text, count = cli_links.transcript(self.store, source, '')
+        self.assertEqual(count, 94)
+        self.assertLessEqual(len(text), cli_links.FILE_LIMIT)
+        ordered = ['要求附表', '只保留公开材料', '原始边界', '撤回附表', '最新要求继续', '末答开始', '末答结束']
+        self.assertEqual(sorted(ordered, key=text.index), ordered)
+        self.assertIn('已截断', text)
+        self.assertIn('0 条中途补充', text)
 
     def test_notes(self):
         entries = cli_links.prepare(self.store, self.data, self.target['id'])

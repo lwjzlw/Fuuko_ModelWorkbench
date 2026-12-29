@@ -50,6 +50,28 @@ class CommandLaunchContextTests(unittest.TestCase):
         self.assertEqual(first['launch_context'], final['launch_context'])
         self.assertEqual(final['stdout'].strip(), 'COPY')
 
+    def test_explicit_copy_target_digest_survives_yield_and_detects_rewrites(self):
+        import hashlib
+        from unittest.mock import Mock
+        # The regular copy fixture intentionally has no real chat binding.
+        # Isolate persistence while running the real command/session path.
+        tools=self.tools
+        tools.chat_id='chat'
+        tools.assistant_message_id='message'
+        tools.store.save_tools=Mock(side_effect=lambda _,rows:rows)
+        tools.store.save_command_output=Mock(return_value={'id':'output'})
+        args=dict(script='Start-Sleep -Seconds 3\nGet-Content marker.txt',verify_paths=['marker.txt'],yield_seconds=1)
+        first=tools.call_bound('run_command',args,'original')
+        self.assertTrue(first['running'])
+        final=tools.command_session(first['session_id'],wait_seconds=10)
+        self.assertEqual(final['verification_files'],{'marker.txt':hashlib.sha256(b'COPY').hexdigest()})
+        self.assertEqual(final['launch_context']['development_copy_id'],'copy-fixture')
+        first=tools.call_bound('run_command',args,'modified')
+        self.assertTrue(first['running'])
+        (self.copy/'marker.txt').write_bytes(b'edited')
+        final=tools.command_session(first['session_id'],wait_seconds=10)
+        self.assertEqual(final['verification_files'],{'marker.txt':None})
+
     def test_cancel_retains_launch_context(self):
         first = self.tools.run_command('Start-Sleep -Seconds 30', yield_seconds=1)
         final = self.tools.command_session(first['session_id'], action='cancel', wait_seconds=2)

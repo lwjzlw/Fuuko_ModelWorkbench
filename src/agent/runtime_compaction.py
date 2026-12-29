@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from context_checkpoint import build_checkpoint, _completed_receipts, _trace_notes
 from context_state import safe_text, unsigned_thinking_allowed
@@ -191,6 +192,7 @@ class RuntimeCompactor:
         self.listener, self.usage_listener, self.allowed, self.runner = listener, usage_listener, allowed, runner
         self.last_key, self.cached, self.attempts = None, None, 0
         self.status = 'not_requested'
+        self.last_elapsed_ms = None
 
     def __call__(self, initial, trace, protocol, *, task_state, max_chars, binding):
         unsigned = unsigned_thinking_allowed(binding)
@@ -212,9 +214,16 @@ class RuntimeCompactor:
                                                max_input_tokens=self.max_input_tokens, model=self.request['model'])
                 if self.listener:
                     self.listener('上下文接近上限，正在整理已完成事项和下一步，随后继续。')
-                answer = self.runner({**self.request, 'model_input': encoded})
-                if self.usage_listener:
-                    self.usage_listener(answer.get('usage', {}), answer.get('protocol'), self.attempts)
+                started = time.monotonic()
+                answer = None
+                try:
+                    answer = self.runner({**self.request, 'model_input': encoded})
+                finally:
+                    self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
+                    if self.usage_listener:
+                        # A failed worker may have reached the model. Missing usage stays unknown.
+                        receipt = answer if isinstance(answer, dict) else {}
+                        self.usage_listener(receipt.get('usage', {}), receipt.get('protocol'), self.attempts)
                 if answer.get('ok') is not True:
                     raise ValueError('运行中接续未完成。')
                 self.cached = validate_summary(answer.get('derived_summary'), packet['sources'])

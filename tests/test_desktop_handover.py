@@ -46,6 +46,27 @@ class DesktopHandoverTests(unittest.TestCase):
         (self.data / 'session.json').write_text('invalid', encoding='utf-8')
         self.assertIsNone(read(previous))
 
+    def test_loopback_listener_accepts_two_webview_bursts_without_retry(self):
+        # Keep accept paused until two six-connection browser pools have connected.
+        # No backend or credentials, and each synthetic byte is sent exactly once.
+        from contextlib import ExitStack
+        listener, token = server.listen_desktop(0)
+        with listener, ExitStack() as clients:
+            self.assertEqual(listener.server_address[0], '127.0.0.1')
+            self.assertIsNone(token)
+            self.assertGreaterEqual(listener.request_queue_size, 12)
+            listener.socket.settimeout(3)
+            for i in range(12):
+                sock = clients.enter_context(socket.create_connection(listener.server_address, timeout=3))
+                sock.sendall(bytes([i]))
+            received = []
+            for _ in range(12):
+                sock, _ = listener.get_request()
+                with sock:
+                    sock.settimeout(3)
+                    received.append(sock.recv(1))
+            self.assertCountEqual(received, [bytes([i]) for i in range(12)])
+
     def test_reserved_port_falls_back_to_fresh_origin_and_credentials(self):
         with server.WorkbenchHTTPServer(('127.0.0.1', 0), server.Handler) as holder:
             if os.name == 'nt':

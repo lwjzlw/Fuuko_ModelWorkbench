@@ -12,6 +12,7 @@ import time
 
 from usage_stats import normalize_usage, summarize_usages
 import cost_rules
+import handoff_usage
 
 RATES = ('input_per_million', 'cached_input_per_million', 'output_per_million', 'per_request')
 TASKS = ('general', 'development', 'research', 'creative')
@@ -166,6 +167,8 @@ class Economy:
                     reserved INTEGER,released INTEGER DEFAULT 0,success INTEGER,quality REAL,rework INTEGER,
                     message_id TEXT,team_id TEXT,usage TEXT);
                 CREATE INDEX IF NOT EXISTS by_project ON runs(project,unit);
+                CREATE TABLE IF NOT EXISTS run_checkpoints (
+                    run_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS events (
                     run_id TEXT,id TEXT,usage TEXT,unit TEXT,amount INTEGER,PRIMARY KEY(run_id,id));
                 CREATE TABLE IF NOT EXISTS receipts (
@@ -664,6 +667,16 @@ class Economy:
             db.execute("DELETE FROM runs WHERE run_id=? AND status='running' AND NOT EXISTS "
                        "(SELECT 1 FROM events WHERE run_id=?)",(run_id,run_id))
 
+    def checkpoint(self, run_id, count):
+        # The native worker emits cumulative counts. Replays and out-of-order
+        # status delivery must not create extra checkpoints or billable calls.
+        if type(count) is not int or not 1 <= count <= 2**53 - 1:
+            return
+        with self.db(True) as db:
+            db.execute('''INSERT INTO run_checkpoints SELECT run_id,? FROM runs
+                          WHERE run_id=? AND status='running'
+                          ON CONFLICT(run_id) DO UPDATE SET count=MAX(count,excluded.count)''', (count,run_id))
+
     def observe(self, run_id, event):
         kind = event.get('type')
         if kind not in ('usage','compaction_usage','result'):
@@ -675,11 +688,15 @@ class Economy:
             identity = 'result'
         elif isinstance(event.get('event_id'),str) and event['event_id']:
             identity = kind + ':id:' + _text(event['event_id'])
-        elif type(step) is int and 1 <= step <= 1024:
+        elif type(step) is int and 1 <= step <= 2**53 - 1:
             identity = f'{kind}:{step}'
         else:
             return
         usage = normalize_usage(event.get('raw',event.get('usage')),event.get('protocol'))
+        if event.get('usage_missing') is True:
+            usage['usage_missing'] = True
+        if kind == 'compaction_usage':
+            handoff_usage.mark_summary(usage,event)
         if event.get('aggregate') or kind=='result':
             usage['aggregate']=True
         receipt = event.get('confirmed_cost')
@@ -696,9 +713,12 @@ class Economy:
                 return
             if unit:
                 unit=self._billing_unit(db,run['provider'],unit)
-            if kind=='result' and db.execute('SELECT 1 FROM events WHERE run_id=? AND id LIKE "usage:%"',(run_id,)).fetchone():
+            # Worker aggregates include runtime compaction but never host preflight jobs.
+            if kind=='result' and db.execute(
+                    "SELECT 1 FROM events WHERE run_id=? AND id NOT GLOB 'compaction_usage:id:preflight:*'",
+                    (run_id,)).fetchone():
                 return
-            if kind=='usage':
+            if kind=='usage' or (kind=='compaction_usage' and usage['purpose']!='preflight'):
                 db.execute("DELETE FROM events WHERE run_id=? AND id='result'",(run_id,))
             quote = event.get('cli_reference_usd')
             if type(quote) in (int,float) and 0 <= quote <= 10**9:
@@ -797,15 +817,36 @@ class Economy:
         for (provider,model,effort,task,unit),rows in groups.items():
             rows = rows[:60]
             reviewed = [r for r in rows if r['success'] is not None]
+            unreviewed = [r for r in rows if r['success'] is None]
+            failed = [r for r in unreviewed if r['status'] in ('failed','error','interrupted')]
+            def cost(row):
+                return row['actual'] if row['actual'] is not None else row['estimated']
+            def subtotal(group):
+                known = [cost(r) for r in group if cost(r) is not None]
+                return round(sum(known),9) if known else None
+            missing = sum(cost(r) is None for r in rows)
+            # Multiple reviewed attempts for one assignment cannot qualify a
+            # route for ranking by themselves. Standalone runs remain separate.
+            reviewed_tasks = len({r.get('_assignment',r['run_id']) for r in reviewed})
             rate = _mean(r['success'] for r in reviewed)
             quality = _mean(r['quality'] for r in reviewed)
-            costs = [r['actual'] if r['actual'] is not None else r['estimated'] for r in reviewed]
+            costs = [cost(r) for r in reviewed]
             rework = _mean(r['rework'] for r in reviewed)
             # Independent retries until acceptance. Never equate execution success with quality.
             expected = None
             if rate and all(v is not None for v in costs):
                 expected = (_mean(costs)+(rework if rework is not None else 0))/rate
+            # Preserve the reviewed-only statistic. Also show a cost including
+            # terminal failures with no review. No implied verdict for a run.
+            with_failures = None
+            if expected is not None and not missing:
+                with_failures = expected + (subtotal(failed) or 0) / sum(r['success'] for r in reviewed)
             stats.append(dict(provider=provider,model=model,effort=effort,task=task,unit=unit,
+                              reviewed_tasks=reviewed_tasks,review_coverage=len(reviewed)/len(rows),
+                              unreviewed=len(unreviewed),unreviewed_cost=subtotal(unreviewed),
+                              unreviewed_failures=len(failed),unreviewed_failure_cost=subtotal(failed),
+                              unpriced_failures=sum(cost(r) is None for r in failed),
+                              known_cost=subtotal(rows),unpriced=missing,expected_with_failures=with_failures,
                               samples=len(rows),reviewed=len(reviewed),success_rate=rate,quality=quality,
                               quality_samples=sum(r['quality'] is not None for r in reviewed),
                               seconds=_mean(r['seconds'] for r in rows),rework=rework,expected=expected,
@@ -829,8 +870,37 @@ class Economy:
                 r['amount']=(r['amount']*10+r.pop('digit'))/(10*SCALE)
                 r['stale']=bool(r['stale'] or (r['expires'] and r['expires']<=time.time()))
                 balances.append(r)
-            runs = [self._run(r) for r in db.execute(
-                'SELECT * FROM runs WHERE project=? ORDER BY started DESC LIMIT 2000',(project,))]
+            runs = []
+            visible = {}
+            for i,row in enumerate(db.execute("""SELECT r.*,c.count AS checkpoints FROM runs r
+                    LEFT JOIN run_checkpoints c USING(run_id) WHERE r.project=? ORDER BY r.started DESC LIMIT 2000""",
+                    (project,))):
+                run = self._run(row)
+                runs.append(run)
+                if i < 150 or run['reserved'] is not None:
+                    visible[run['run_id']] = (run,row['checkpoints'])
+            # Read live records and settled summary subsets in batches. Never
+            # re-add them to the aggregate or reprice them using today's rates.
+            ids = list(visible)
+            for offset in range(0,len(ids),400):
+                batch = ids[offset:offset+400]
+                marks = ','.join('?' for _ in batch)
+                summaries,live = defaultdict(list),defaultdict(list)
+                for key,name,payload,status in db.execute(f"""SELECT e.run_id,e.id,e.usage,r.status
+                         FROM events e JOIN runs r USING(run_id) WHERE e.run_id IN ({marks})
+                         AND (r.status='running' OR e.id GLOB 'compaction_usage:*')""",batch):
+                    record = json.loads(payload)
+                    if name.startswith('compaction_usage:'):
+                        summaries[key].append(record)
+                    if status=='running':
+                        live[key].append(record)
+                for key in batch:
+                    run,checkpoints = visible[key]
+                    if summaries[key] or checkpoints:
+                        run['handoff'] = dict(handoff_usage.breakdown(summaries[key]) or {},checkpoints=checkpoints)
+                    if run['status']=='running':
+                        run['seconds'] = round(max(0,time.time()-run['started']),3)
+                        run['usage'] = summarize_usages(live[key])
             quotes = {r['run_id']:r['amount'] for r in db.execute(
                  'SELECT q.* FROM quotes q JOIN runs r ON q.run_id=r.run_id WHERE r.project=?',(project,))}
             spends = [dict(r,amount=_value(r['amount'])) for r in db.execute(
@@ -841,8 +911,11 @@ class Economy:
             row.update(run_split.get(row['run_id'],{}))
             row['cli_reference_usd'] = quotes.get(row['run_id'])
         self._apply_reviews(project,runs)
-        return dict(**funding,profiles=profiles,totals=totals,balances=balances,account_usage=spends,stats=self._stats(runs),
-                    runs=[r for i,r in enumerate(runs) if i<150 or r['reserved'] is not None],receipts=receipts)
+        stats = self._stats(runs)
+        for row in runs:
+            row.pop('_assignment',None)
+        return dict(**funding,profiles=profiles,totals=totals,balances=balances,account_usage=spends,stats=stats,
+                    runs=[r for r,_ in visible.values()],receipts=receipts)
 
     def _apply_reviews(self, project, runs):
         # Use explicit managed-team verdicts only. Manual calibrations take priority.
@@ -854,12 +927,18 @@ class Economy:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='team_evaluations'").fetchone():
                 return
             results = {}
-            for handle,verdict in db.execute('''SELECT a.handle,e.verdict FROM team_evaluations e
-                    JOIN team_attempts a ON e.attempt_id=a.id WHERE e.project_id=?
-                    AND e.verdict IN ('accepted','rejected','needs_revision')
-                    ORDER BY e.created_at,e.rowid''',(project,)):
-                results[json.loads(handle).get('run_id')] = verdict
+            assignments = {}
+            for handle,verdict,team_id,task_id in db.execute('''SELECT a.handle,e.verdict,e.team_id,e.task_id
+                    FROM team_evaluations e JOIN team_attempts a ON e.attempt_id=a.id
+                    WHERE e.project_id=? ORDER BY e.created_at,e.rowid''',(project,)):
+                run_id = json.loads(handle).get('run_id')
+                if run_id:
+                    assignments[run_id] = (team_id,task_id)
+                    if verdict in ('accepted','rejected','needs_revision'):
+                        results[run_id] = verdict
         for row in runs:
+            if row['run_id'] in assignments:
+                row['_assignment'] = assignments[row['run_id']]
             if row['success'] is None and row['run_id'] in results:
                 row['success'] = results[row['run_id']]=='accepted'
                 row['managed_review'] = True
@@ -913,12 +992,13 @@ class Economy:
             if unit=='%' and wallet.get('unit')=='%' and not wallet.get('stale') and wallet.get('remaining') is not None:
                 bal={'amount':wallet['remaining'],'unit':'%'}
             cash_rate=wallet.get('cash_rate') if wallet.get('unit')==unit and not wallet.get('conditional_credit') else None
-            cash=round(s['expected']*cash_rate,9) if cash_rate is not None and s.get('expected') is not None else None
+            comparison = s.get('expected')
+            cash=round(comparison*cash_rate,9) if cash_rate is not None and comparison is not None else None
             credit=wallet.get('credit_available') if wallet.get('credit_first') and unit==wallet['unit'] else None
             if credit is not None:
                 bal=None
-                if s.get('expected') is not None:
-                    cash=round(max(0,s['expected']-credit),9)
+                if comparison is not None:
+                    cash=round(max(0,comparison-credit),9)
             cap = caps.get(unit)
             hold = p.get('reserve')
             if not p and not s and not caps and not bal and not wallet:
@@ -936,7 +1016,9 @@ class Economy:
                 reserve=hold,remaining=cap['available'] if cap else None,blocked=blocked,
                 balance=bal['amount'] if bal else None,balance_unit=bal['unit'] if bal else None,
                 rates=rates or None,
-                task=task,**{k:s.get(k) for k in ('reviewed','quality','quality_samples','expected','success_rate','seconds','rework')})
+                task=task,**{k:s.get(k) for k in ('reviewed','quality','quality_samples','expected','success_rate','seconds','rework',
+                     'samples','reviewed_tasks','review_coverage','unreviewed','unreviewed_cost','unreviewed_failures',
+                     'unreviewed_failure_cost','unpriced_failures','known_cost','unpriced','expected_with_failures')})
         return routes
 
 

@@ -298,6 +298,7 @@ class HandoffManager:
         signature = None
         attempt_reserved = False
         job = None
+        started = time.monotonic()
         try:
             with self.app.lock:
                 if self.stopped or not self._owner_active(owner_run):
@@ -366,6 +367,31 @@ class HandoffManager:
             if result['status'] != 'cancelled':
                 event('当前历史暂不适合自动接续，继续使用原有历史选择。', 'unavailable')
         finally:
+            if attempt_reserved:
+                # Job identity is separate from business request sequence numbers
+                # and from runtime compaction. Never charge manual handoffs here.
+                identity = owner_run.get('handoff_job_id')
+                handle = self.owned.get(identity, {})
+                if handle.get('owner_run_id') == owner_run['id'] and handle.get('process') is not None:
+                    observed = dict(type='compaction_usage', stage='preflight',
+                                    event_id='preflight:' + identity, installed=result['installed'],
+                                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                                    raw=handle.get('usage_raw', {}), protocol=handle.get('protocol'))
+                    if handle.get('confirmed_cost') is not None:
+                        observed['confirmed_cost'] = handle['confirmed_cost']
+                    elif not observed['raw']:
+                        observed['usage_missing'] = True
+                    if getattr(self.app, 'economy', None) is not None:
+                        try:
+                            self.app.economy.observe(owner_run['id'], observed)
+                        except Exception:
+                            owner_run['economy_missing'] = True
+                            event('接续摘要未能计入成本，完整费用未知。', 'usage_unavailable')
+                    if request.get('team_context'):
+                        try:
+                            self.app.team_usage_event(owner_run, request, observed)
+                        except Exception:
+                            event('接续摘要未能计入项目组用量。', 'usage_unavailable')
             if signature is not None and attempt_reserved:
                 with self.store._connection() as db:
                     db.execute('UPDATE handoff_auto_attempts SET status=?,updated_at=? WHERE signature=?',
@@ -423,7 +449,11 @@ class HandoffManager:
             answer = json.loads(stdout.decode('utf-8'))
             if not isinstance(answer, dict):
                 raise ValueError('output_invalid')
-            usage = summarize_usages([normalize_usage(answer.get('usage'), answer.get('protocol'))])
+            normalized = normalize_usage(answer.get('usage'), answer.get('protocol'))
+            from transport import _WorkbenchSessionServices
+            paid = _WorkbenchSessionServices().sanitize_usage(answer.get('usage')).get('confirmed_cost')
+            owned.update(usage_raw=normalized['raw'], protocol=normalized['protocol'], confirmed_cost=paid)
+            usage = summarize_usages([normalized])
             usage_state = 'reported' if usage['usage_reported_requests'] else 'unknown'
             diagnostics = safe_diagnostics(answer.get('diagnostics'))
             with self.app.lock:

@@ -180,6 +180,19 @@ class DelegationEvaluationTests(unittest.TestCase):
             self.assertEqual(report['usage_by_role']['single']['requests'],2)
             self.assertEqual(report['owned_processes_remaining'],0)
 
+    def test_worker_outcome_keeps_only_safe_terminal_codes(self):
+        class Process:
+            pid = 88
+            def poll(self):
+                return 1
+        failure = dict(type='error', code='input_boundary_unreadable', stage='execution', text='secret')
+        run = dict(process=Process(), status='error', parent_run_id='any', events=[failure])
+        self.assertEqual(evaluation.worker_outcome(run), dict(role='child', pid=88, exit_code=1,
+                         error_stage='execution', error_code='input_boundary_unreadable'))
+        run['events'].append(dict(type='error', code='secret', stage='secret', text='secret'))
+        self.assertNotIn('secret', json.dumps(evaluation.worker_outcome(run)))
+        self.assertEqual(evaluation.worker_outcome(run)['error_code'], 'other')
+
     def test_hard_variant_dry_runs_two_children_and_single_baseline(self):
         try:
             evaluation.configure_scenario(True)

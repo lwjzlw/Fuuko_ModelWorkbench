@@ -579,6 +579,7 @@ body.resizing .sidebar,body.resizing .main-shell{transition:none!important}
 .work-batch>.tool-details>summary .tool-failures { color:color-mix(in srgb,#d9594b 78%,var(--fg)) }
 .work-batch .tool-entry>summary strong { color:var(--text-2) }
 .work-batch .tool-log { border:0 }
+.agent-archive .aux-draft { display:block;width:100%;max-width:100%;min-width:0;font:inherit;font-size:13px;margin-bottom:10px;color:var(--fg);background:var(--bg);border:1px solid var(--agent-line);border-radius:8px;min-height:35px;padding:0 9px;cursor:pointer;text-overflow:ellipsis }
 .agent-archive .delegation-message-label { color:var(--text-2);font-size:13px }
 .agent-archive.single-aux-reply .delegation-message.reply>.delegation-message-label { display:none }
 .agent-archive .delegation-open { display:inline-flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;padding:6px 10px;border-radius:8px;border:1px solid var(--agent-line) }

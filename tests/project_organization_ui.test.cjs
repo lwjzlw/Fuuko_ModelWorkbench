@@ -5,6 +5,97 @@ const root=path.resolve(__dirname,'..'),data=fs.mkdtempSync(path.join(os.tmpdir(
 const output=env.outputDir('project-organization'),delay=ms=>new Promise(r=>setTimeout(r,ms));
 let server,browser,session,base;const errors=[];
 async function api(route,body){const r=await fetch(base+route,{method:body?'POST':'GET',headers:{'X-Workbench-Token':session.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const v=await r.json();assert.equal(r.status,200,JSON.stringify(v));return v;}
+async function checkAuxiliaryIndex(page,main,aux,chat){
+  const dialog=page.locator('.auxiliary-dialog'),list=dialog.locator('.aux-index-list');
+  const open=async()=>{await page.locator('#auxiliaryAll').click();await dialog.waitFor();};
+  const lookup='**/api/auxiliary-index*';
+  // Exercise the old-host fallback as well as the unified metadata API.
+  await page.route(lookup,r=>r.fulfill({status:404,json:{error:'旧服务'}}));
+  await open();
+  await list.getByText(chat.title).waitFor();
+  assert((await dialog.innerText()).includes('当前后台仅能'));
+  await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});
+  await page.unroute(lookup);
+  const base={project_id:aux.id,project_name:aux.name,owner_project_id:main.id,owner_project_name:main.name,
+    kind:'auxiliary',parents:[],archived:false,status:'complete',model:'fixture-model',updated_at:'2026-12-03T10:00:00Z'};
+  const rows=Array.from({length:203},(_,i)=>({...base,id:'c'+i,title:'评审草稿 '+i,archived:i>=94}));
+  rows[0]={...base,id:'delegated',kind:'delegation',title:'验证第三版',status:'running',parents:[
+    {id:chat.id,title:chat.title,project_id:aux.id,count:3},{id:'prior',title:'上次专题',project_id:main.id,count:1}]};
+  rows[1]={...base,id:'team',kind:'team',title:'托管成员',parents:[{id:'owner',title:'周报',project_id:main.id}]};
+  rows[2]={...base,id:'other',kind:'worker',title:'等待澄清',status:'waiting',project_id:'another',project_name:'另一个辅助项目'};
+  rows[4].title='第 4 轮·'+'这是超长子会话标题'.repeat(28);
+  rows[1].parents[0].title='周报 '+'超长主对话标题'.repeat(30);
+  rows[3]={...base,id:'unowned',title:'归属未知',project_id:'unowned',project_name:'独立的辅助项目',owner_project_id:null,owner_project_name:''};
+  rows[202].project_archived=true;
+  await page.route(lookup,r=>{
+    const id=new URL(r.request().url()).searchParams.get('project_id');
+    return r.fulfill({json:{rows:id?rows.filter(c=>c.owner_project_id===id):rows}});
+  });
+  await open();await list.getByText('验证第三版',{exact:false}).waitFor();
+  const mode=name=>dialog.getByRole('button',{name,exact:true});
+  const search=dialog.getByLabel('查找辅助会话');
+  assert.equal(await dialog.locator('.aux-total').innerText(),'203 条');
+  assert.equal(await list.locator('.aux-archive').count(),1);
+  assert.equal(await list.locator('[data-aux-chat=delegated]').count(),1);
+  await list.getByText('还关联 1 个主对话').click();
+  await list.getByText('上次专题').waitFor();
+  await page.screenshot({path:path.join(output,'index.png'),animations:'disabled'});
+  await list.locator('.aux-more>summary').click();
+  await list.locator('[data-aux-chat=c93]').waitFor();
+  await mode('本对话').click();
+  assert.equal(await list.locator('.agent-item').count(),1);
+  await mode('运行中').click();
+  assert.equal(await list.locator('.agent-item').count(),2);
+  await mode('已归档').click();
+  assert.equal(await dialog.locator('.aux-total').innerText(),'109 条');
+  await search.fill('评审草稿 202');
+  assert(await list.locator('[data-aux-chat=c202] button').isDisabled());
+  await search.fill('');await mode('未关联').click();
+  assert.equal(await list.locator('.aux-location').count(),3);
+  await mode('全部').click();
+  await search.fill('上次专题');
+  assert.equal(await list.locator('.agent-item').count(),1,'search includes alternate confirmed parents');
+  await search.fill('评审草稿 192');
+  assert.equal(await list.locator('.agent-item').count(),1,'search includes folded archived records');
+  await search.fill('');
+  await dialog.getByLabel('会话来源').selectOption('team');
+  assert.equal(await list.locator('.agent-item').count(),1);
+  await dialog.getByLabel('会话来源').selectOption('');
+  await dialog.getByLabel('所属主项目').selectOption('unassigned');
+  await dialog.getByText('1 条',{exact:true}).waitFor();
+  await list.getByText('归属未知').waitFor();
+  await dialog.getByLabel('所属主项目').selectOption(main.id);
+  await dialog.getByText('202 条').waitFor();
+  await page.setViewportSize({width:390,height:810});
+  assert(await dialog.locator('.aux-filters select').evaluateAll(fields=>fields.every(el=>{
+    const css=getComputedStyle(el);
+    const line=css.lineHeight==='normal'?1.4*parseFloat(css.fontSize):parseFloat(css.lineHeight);
+    return el.clientHeight-parseFloat(css.paddingTop)-parseFloat(css.paddingBottom)>=line;
+  })),'selector must retain the full text line');
+  await page.screenshot({path:path.join(output,'index-narrow.png'),animations:'disabled'});
+  assert(await dialog.evaluate(d=>[d,d.querySelector('.aux-index-list')].every(e=>e.scrollWidth<=e.clientWidth+1)));
+  await page.setViewportSize({width:1440,height:960});
+  await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});
+  await page.unroute(lookup);
+  // The real endpoint must preserve the single recipient even after another revision.
+  const parent=(await api('/api/chats',{project_id:main.id,provider:'fixture',model:'fixture-model',title:'真实接口主会话'})).chat;
+  cp.execFileSync(env.pythonExe(),['-B','-X','utf8','-c',
+    "import sys,mw_paths;from store import Store;s=Store(sys.argv[1]);p=sys.argv[2];cid=sys.argv[3];"+
+    "s.add_message(p,'user','检查');mid=s.add_message(p,'assistant','',status='pending')['id'];"+
+    "s.add_message(cid,'assistant','初稿',auxiliary_parent=(p,mid));"+
+    "s.add_message(cid,'assistant','改稿',auxiliary_parent=(p,mid));"+
+    "s.update_message(mid,content='已复核',status='complete')",data,parent.id,chat.id],{cwd:root,windowsHide:true});
+  await open();
+  await list.getByText(parent.title).waitFor();
+  await dialog.getByLabel('会话来源').selectOption('worker');
+  await list.getByText(/2 次派工/).waitFor();
+  assert.equal(await list.locator('[data-aux-chat="'+chat.id+'"]').count(),1);
+  await list.getByText(parent.title).click();
+  await page.waitForFunction(id=>state.chat?.id===id,parent.id);
+  assert(!(await page.locator('#projectOrganizerDialog').isVisible()));
+  await page.evaluate(id=>loadChat(id),chat.id);
+  await env.menuClick(page,'#organizeProjects');
+}
 async function main(){
   fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'fixture',label:'Fixture',protocol:'chat_completions',base_url:'https://synthetic.invalid',model:'fixture-model',auth:{mode:'none'},models:['fixture-model']}]}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false}));
@@ -26,10 +117,11 @@ async function main(){
   await page.locator('#historySearch').fill('保留的评审对话');await delay(700);
   assert.equal(await page.locator('#chatList .chat-name',{hasText:'保留的评审对话'}).count(),0,'nor their chats');
   await page.locator('#historySearch').fill('');
-  // The way in: the owner's ⋯ menu lists its 辅助工作 and opens their chats.
+  // A single merged entry replaces the previous independent project and agent lists.
   const ownerBranch=page.locator('.project-branch').filter({has:page.locator(':scope > .project-tree-heading .project-tree-select',{hasText:'主项目'})});
   await ownerBranch.locator(':scope > .project-tree-heading .project-more').click();
-  await page.locator('.chat-menu-popover').getByRole('button',{name:'辅助工作（1）'}).click();
+  assert.equal(await page.locator('.chat-menu-popover button').filter({hasText:/辅助工作|子代理会话|辅助会话与子代理/}).count(),1);
+  await page.locator('.chat-menu-popover').getByRole('button',{name:'辅助会话与子代理'}).click();
   await page.locator('.auxiliary-dialog .auxiliary-chat').first().waitFor();
   assert((await page.locator('.auxiliary-dialog').innerText()).includes('review-20261103'),'the list says where it lives');
   await page.screenshot({path:path.join(output,'projects-auxiliary.png')});
@@ -40,7 +132,38 @@ async function main(){
   await page.reload();await page.waitForFunction(id=>state.chat?.id===id,chat.id);
   assert.equal(await page.locator('.auxiliary-project').count(),0);
   await env.menuClick(page,'#organizeProjects');
-  const owner=page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:'主项目'})});
+  await checkAuxiliaryIndex(page,main,aux,chat);
+  // A grouped display must not change the underlying project list or the selected chat.
+  // Persist fixtures in this temporary server so background refreshes exercise the same data.
+  const demoDir=path.join(data,'demo');
+  fs.mkdirSync(demoDir);
+  const demo=(await api('/api/projects',{name:'演示主项目',path:demoDir})).project;
+  for(let i=0;i<36;i++){
+    const dir=path.join(demoDir,'work','aux','batch-'+i);
+    fs.mkdirSync(dir,{recursive:true});
+    await api('/api/projects',{name:'对比批次 '+i,path:dir,kind:'auxiliary',parent_project_id:demo.id});
+  }
+  await page.evaluate(async()=>{await bootstrap();renderProjectOrganizer();});
+  const family=page.locator('#projectOrganizerList .project-family').filter({hasText:'对比批次 35'});
+  assert.equal(await family.evaluate(e=>e.open),false);
+  const findProject=page.locator('#projectOrganizerFind');
+  await findProject.fill('batch-35');
+  assert.equal(await page.locator('#projectOrganizerList .project-organizer-row').count(),2);
+  assert.equal(await family.evaluate(e=>e.open),true);
+  assert((await page.locator('#projectOrganizerList').innerText()).includes('演示主项目'));
+  await page.screenshot({path:path.join(output,'organizer-search.png')});
+  await findProject.fill('');
+  assert.equal(await page.evaluate(()=>state.chat?.id),chat.id);
+  const absent='**/api/chat?id=archived-fixture';
+  await page.route(absent,r=>r.fulfill({json:{chat:{id:'archived-fixture',project_id:'inactive-owner'}}}));
+  assert(await page.evaluate(async()=>{
+    const before=[state.project,state.chat];
+    try{await loadChat('archived-fixture');return false;}catch(e){
+      return /归档/.test(e.message)&&state.project===before[0]&&state.chat===before[1];
+    }
+  }));
+  await page.unroute(absent);
+  const owner=page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:/^主项目$/})});
   await owner.getByRole('button',{name:'归档',exact:true}).click();await owner.getByRole('button',{name:'恢复',exact:true}).waitFor();
   assert.equal(await page.locator('.project-organizer-row').filter({has:page.locator('strong',{hasText:'claude'})}).count(),1,'the organizer still lists it when its owner is archived');
   await owner.getByRole('button',{name:'恢复',exact:true}).click();await owner.getByRole('button',{name:'归档',exact:true}).waitFor();

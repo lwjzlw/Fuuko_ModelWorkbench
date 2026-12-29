@@ -14,7 +14,7 @@ import sqlite3
 import statistics
 
 RATING_TAGS = ('一次到位', '理解准确', '返工较多', '偏慢', '偏贵', '越界修改', '沟通好')
-RUBRIC_VERSION = 1
+RUBRIC_VERSION = 2
 SUGGESTION_MIN_SAMPLES = 5
 SUGGESTION_MARGIN = 0.15
 
@@ -79,14 +79,31 @@ def insert_evaluation(db, value):
                (*[value[key] for key in names], payload, value['created_at']))
 
 
-def _route_summary(role, identity, events, ratings):
-    eligible = [e for e in events if e['failure_kind'] != 'infra']
-    # Multiple verdicts and a later bound reviewer report describe one attempt.
+def _task(event):
+    return event['team_id'], event['task_id']
+
+
+def _attempts(events):
+    # Later reviews replace the verdict, not the chronological position of a run.
     latest = {}
-    for event in eligible:
-        latest[event['attempt_id']] = event
-    samples = list(latest.values())
+    for event in events:
+        latest[_task(event), event['attempt_id']] = event
+    return [e for e in latest.values() if e['failure_kind'] != 'infra']
+
+
+def _route_summary(role, identity, events, ratings, paths=None):
+    attempts = _attempts(events)
+    tasks = defaultdict(list)
+    for event in attempts:
+        tasks[_task(event)].append(event)
+    samples = [rows[-1] for rows in tasks.values()]
     count = len(samples)
+    paths = paths or {}
+    # A successor's acceptance cannot be credited to a previous route. A
+    # successor also does not inherit the earlier route's rework count.
+    def path(key):
+        return paths.get(key, [identity])
+    delivered = sum(e['verdict'] == 'accepted' and path(_task(e))[-1] == identity for e in samples)
     quality, weight = 1.5, 3.0  # Three prior samples at 0.5.
     for event in samples:
         event_weight = 1.0 if event['independent'] else 0.5
@@ -96,18 +113,28 @@ def _route_summary(role, identity, events, ratings):
             event_weight *= 0.5
         value = {'accepted': 1.0 if event['first_pass'] else 0.8,
                  'needs_revision': 0.25, 'rejected': 0, 'failed': 0, 'cancelled': 0}[event['verdict']]
+        if event['verdict'] == 'accepted' and path(_task(event))[-1] != identity:
+            value = 0.25
         quality += event_weight * value
         weight += event_weight
     for rating in ratings:
         quality += 2.0 * (rating['stars'] - 1) / 4
         weight += 2.0
-    durations = [e['duration_ms'] for e in samples if e.get('duration_ms') is not None]
+    durations = [sum(e['duration_ms'] for e in rows) for rows in tasks.values()
+                 if all(e.get('duration_ms') is not None for e in rows)]
     label = next((e.get('route_label') for e in reversed(events) if e.get('route_label')), identity)
     return {
-        'route_id': identity, 'label': label, 'samples': count,
-        'first_pass_rate': sum(bool(e['first_pass']) for e in samples) / count if count else 0.0,
-        'accept_rate': sum(e['verdict'] == 'accepted' for e in samples) / count if count else 0.0,
-        'avg_revisions': statistics.mean(e['revision_index'] for e in samples) if count else 0.0,
+        # Legacy samples and accept_rate remain attempt-based for API clients.
+        'route_id': identity, 'label': label, 'samples': len(attempts), 'attempt_samples': len(attempts),
+        'accept_rate': sum(e['verdict'] == 'accepted' for e in attempts) / len(attempts) if attempts else 0.0,
+        'task_samples': count, 'delivered_tasks': delivered,
+        'delivery_rate': delivered / count if count else None,
+        'first_pass_rate': sum(bool(e['first_pass']) and len(path(_task(e))) == 1
+                               for e in samples) / count if count else 0.0,
+        'avg_revisions': (len(attempts) - count) / count if count else 0.0,
+        'relay_tasks': sum(len(set(path(key))) > 1 for key in tasks),
+        'relay_in': sum(any(a != identity and b == identity for a,b in zip(path(k), path(k)[1:])) for k in tasks),
+        'relay_out': sum(any(a == identity and b != identity for a,b in zip(path(k), path(k)[1:])) for k in tasks),
         'median_duration_ms': statistics.median(durations) if durations else None,
         'user_stars': statistics.mean(r['stars'] for r in ratings) if ratings else None,
         'user_samples': len(ratings),
@@ -133,17 +160,22 @@ def summarize(db, project_id=None, *, settings=None, labels=None):
                 grouped_ratings[rating.get('role'), rating['route_id']].append(rating)
         else:
             config_ratings[rating['config_fingerprint']].append(rating)
+    paths = defaultdict(list)
+    for event in _attempts(events):
+        paths[_task(event)].append(event['route_id'])
     roles = defaultdict(list)
     for role, identity in sorted(set(grouped_events) | set(grouped_ratings), key=lambda pair: (pair[0] or '', pair[1])):
-        row = _route_summary(role, identity, grouped_events[role, identity], grouped_ratings[role, identity])
+        row = _route_summary(role, identity, grouped_events[role, identity], grouped_ratings[role, identity], paths)
         row['label'] = (labels or {}).get(identity, row['label'])
         roles[role].append(row)
     configs = []
     for fingerprint in sorted(set(config_events) | set(config_ratings)):
         samples = config_events[fingerprint]
+        attempts = _attempts(samples)
         votes = config_ratings[fingerprint]
         row = {'config_fingerprint': fingerprint,
-               'samples': len({event['attempt_id'] for event in samples if event['failure_kind'] != 'infra'}),
+               'samples': len(attempts),
+               'task_samples': len({_task(event) for event in attempts}),
                'user_stars': statistics.mean(r['stars'] for r in votes) if votes else None,
                'user_samples': len(votes)}
         name = next((e.get('preset_name') for e in reversed([*samples, *votes]) if e.get('preset_name')), None)
@@ -159,13 +191,13 @@ def summarize(db, project_id=None, *, settings=None, labels=None):
         baseline = current['score'] if current and not current['low_sample'] else 0.5
         candidates = [r for r in roles[role] if r['route_id'] != binding['route_id']
                       and r['route_id'] in settings.get('allowed_routes', [])
-                      and r['samples'] >= SUGGESTION_MIN_SAMPLES
+                      and r['task_samples'] >= SUGGESTION_MIN_SAMPLES
                       and r['score'] >= baseline + SUGGESTION_MARGIN]
         if candidates:
             candidate = max(candidates, key=lambda r: r['score'])
             suggestions.append({'role': role, 'current_route_id': binding['route_id'],
                 'suggested_route_id': candidate['route_id'],
-                'reason': f"提示：候选已有 {candidate['samples']} 次尝试，收缩评分高出 {candidate['score'] - baseline:.2f}，可结合任务与独立样本核对。"})
+                'reason': f"提示：候选已有 {candidate['task_samples']} 个独立任务，收缩评分高出 {candidate['score'] - baseline:.2f}，可结合任务与独立样本核对。"})
     return {'rubric_version': RUBRIC_VERSION,
             'roles': [{'role': role, 'routes': rows} for role, rows in roles.items() if rows],
             'configs': configs, 'suggestions': suggestions}

@@ -90,6 +90,17 @@ class HandoffWorkerTests(unittest.TestCase):
         self.assertIsNone(result['usage_summary']['input_tokens'])
         self.assertIsNone(result['usage_summary']['output_tokens'])
 
+    def test_explicit_amount_survives_invalid_summary_without_extra_fields(self):
+        for protocol in ('anthropic', 'responses', 'chat_completions'):
+            self.configure(protocol)
+            kind, payload = reply(protocol, 'not a summary')
+            payload['usage']['confirmed_cost'] = {'amount': .42, 'currency': 'CNY', 'opaque': 'PRIVATE_CANARY'}
+            with self.subTest(protocol=protocol), patch.object(transport, '_request', return_value=(kind, payload)):
+                result = worker.run(self.request())
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['usage']['confirmed_cost'], {'amount': .42, 'currency': 'CNY'})
+                self.assertNotIn('PRIVATE_CANARY', json.dumps(result))
+
     def test_output_cap_32768_respects_smaller_source_and_effective_model_override(self):
         for configured, expected in ((8192, 8192), (24000, 24000), (32768, 32768), (65536, 32768), (0, 32000)):
             with self.subTest(configured=configured):

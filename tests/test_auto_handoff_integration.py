@@ -34,7 +34,9 @@ mode=(root/'summary-mode').read_text() if (root/'summary-mode').exists() else ''
 if mode=='hold': time.sleep(30)
 source=json.loads(r['model_input'])['sources'][0]
 summary={'schema_version':1,'items':[{'section':s,'text':'Synthetic summary '+s,'verification':'reported','sources':[{'source_id':source['source_id'],'quote':source['text'][:40]}]} for s in ('objective','unfinished','next_action')]}
-print(json.dumps({'ok':mode!='fail','derived_summary':summary,'usage':{'prompt_tokens':100,'completion_tokens':50},'protocol':'chat_completions'}),flush=True)
+usage={'prompt_tokens':100,'completion_tokens':50}
+if mode=='paid': usage['confirmed_cost']={'currency':'CNY','amount':.3,'private':'private-extra'}
+print(json.dumps({'ok':mode!='fail','derived_summary':summary,'usage':usage,'protocol':'chat_completions'}),flush=True)
 '''
 
 
@@ -134,6 +136,13 @@ class AutomaticHostTests(unittest.TestCase):
         applied = [e for e in run['events'] if e.get('auto_handoff', {}).get('state') == 'installed']
         self.assertEqual(len(applied), 1)
         self.assertEqual(applied[0]['auto_handoff']['segments'], len(jobs))
+        account = self.app.economy.snapshot(self.chat['project_id'])['runs'][0]
+        self.assertEqual(account['handoff']['preflight_segments'], len(jobs))
+        self.assertEqual(account['handoff']['runtime_attempts'], 1)
+        self.assertEqual(account['handoff']['timed_attempts'],len(jobs))
+        self.assertEqual(account['handoff']['usage']['input_tokens'], 100 * len(jobs) + 20)
+        self.assertEqual(account['usage']['input_tokens'], 100 * len(jobs) + 60)
+        self.assertEqual(account['usage']['requests'],len(jobs) + 3)
         self.assertIn('OLD_47', json.dumps(sent['messages']))
 
     def test_small_chat_does_not_count_maximum_possible_workspace_rules_as_used(self):
@@ -166,6 +175,86 @@ class AutomaticHostTests(unittest.TestCase):
         self.assertEqual(len(self.app.handoffs.list(self.binding)), 1)
         self.assertNotIn('derived_history_handoff', json.dumps(sent['messages']))
         self.assertTrue(sent['messages'][-1]['content'].startswith('LATEST:'))
+
+    def test_paid_preflight_cannot_settle_unreported_business_attempt(self):
+        self.app.economy.update(self.chat['project_id'], dict(action='profile', provider='fixture', model='exact',
+            source='synthetic', unit='CNY', kind='metered', per_request=2, reserve=5))
+        (self.data / 'summary-mode').write_text('paid')
+        self.app.worker.write_text('''import json,sys
+json.load(sys.stdin)
+event=dict(seq=1,step=1,request_seq=1,attempt=1,stage='start',timestamp='2026-01-01T00:00:00Z',elapsed_ms=0)
+print(json.dumps(dict(type='request',event=event)))
+print(json.dumps(dict(type='request',event=dict(event,seq=2,stage='error',error_code='timeout'))))
+print(json.dumps(dict(type='error',text='synthetic timeout',stage='model')))
+''',encoding='utf-8')
+        run = self.send(); self.finished(run)
+        self.assertEqual(run['status'], 'error')
+        account = self.app.economy.snapshot(self.chat['project_id'])['runs'][0]
+        self.assertIsNone(account['actual'])
+        self.assertIsNone(account['estimated'])
+        self.assertEqual(account['reserved'], 5)
+        self.assertEqual(account['usage']['requests'], 2)
+        self.assertIsNone(account['usage']['input_tokens'])
+        self.assertEqual(account['usage']['known_totals']['input_tokens'], 100)
+        self.assertEqual(account['handoff']['usage']['input_tokens'], 100)
+        with self.app.economy.db() as db:
+            paid = db.execute("SELECT amount,unit FROM events WHERE run_id=? AND id LIKE 'compaction_usage:%'",
+                              (run['id'],)).fetchone()
+        self.assertEqual(tuple(paid), (300000000, 'CNY'))
+
+    def test_failed_after_metered_business_response_does_not_add_gap(self):
+        (self.data / 'summary-mode').write_text('paid')
+        self.app.worker.write_text('''import json,sys
+json.load(sys.stdin)
+event=dict(seq=1,step=1,request_seq=1,attempt=1,stage='start',timestamp='2026-01-01T00:00:00Z',elapsed_ms=0)
+print(json.dumps(dict(type='request',event=event)))
+print(json.dumps(dict(type='usage',step=1,raw={},confirmed_cost=dict(currency='CNY',amount=.2))))
+print(json.dumps(dict(type='request',event=dict(event,seq=2,stage='error',error_code='tool_call'))))
+print(json.dumps(dict(type='error',text='synthetic malformed response',stage='model')))
+''',encoding='utf-8')
+        run = self.send(); self.finished(run)
+        self.assertEqual(run['status'], 'error')
+        account = self.app.economy.snapshot(self.chat['project_id'])['runs'][0]
+        self.assertEqual(account['usage']['requests'], 2)
+        self.assertEqual(account['actual'], .5)
+
+    def test_failure_before_business_transport_does_not_create_request(self):
+        (self.data / 'summary-mode').write_text('paid')
+        self.app.worker.write_text('''import json,sys
+json.load(sys.stdin)
+print(json.dumps(dict(type='error',text='synthetic local failure',stage='input')))
+''',encoding='utf-8')
+        run = self.send(); self.finished(run)
+        account = self.app.economy.snapshot(self.chat['project_id'])['runs'][0]
+        self.assertEqual(account['usage']['requests'], 1)
+        self.assertEqual(account['actual'], .3)
+
+    def test_runtime_worker_emits_safe_paid_amount_separately_from_tokens(self):
+        import worker
+        chat = self.chat['id']
+        user = self.app.store.add_message(chat, 'user', 'goal', 'fixture', 'exact')
+        assistant = self.app.store.add_message(chat, 'assistant', '', 'fixture', 'exact', status='pending')
+        request = worker.checked_request({**self.binding, 'workspace':str(self.project), 'mode':'chat',
+            'project_id':self.chat['project_id'], 'data_dir':str(self.data), 'run_id':'a'*32,
+            'source_message_id':user['id'], 'assistant_message_id':assistant['id'],
+            'messages':[{'role':'user','content':'goal'}], 'auto_handoff_enabled':True})
+        events = []
+        class Session:
+            def __init__(self, *, runtime_compactor, **kwargs):
+                runtime_compactor.last_elapsed_ms = 17
+                runtime_compactor.usage_listener({'input_tokens': 3, 'confirmed_cost':
+                    {'currency':'CNY','amount':.1,'opaque':'PRIVATE_CANARY'}}, 'responses', 1)
+                runtime_compactor.usage_listener({}, None, 2)
+            def step(self, **kwargs):
+                return dict(status='complete',text='done',calls=[])
+        with patch.object(worker, 'emit', side_effect=lambda kind, **data:events.append((kind,data))):
+            self.assertEqual(worker.run(request, session_factory=Session), 0)
+        paid, missing = [item for name,item in events if name=='compaction_usage']
+        self.assertEqual(paid['raw'], {'input_tokens': 3})
+        self.assertEqual(paid['confirmed_cost'], {'currency':'CNY','amount':.1})
+        self.assertEqual(paid['elapsed_ms'], 17)
+        self.assertTrue(missing['usage_missing'])
+        self.assertNotIn('PRIVATE_CANARY', json.dumps(events))
 
     def test_source_change_while_summarizing_never_dispatches_business_request(self):
         (self.data / 'summary-mode').write_text('hold')

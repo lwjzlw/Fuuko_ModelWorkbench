@@ -131,6 +131,22 @@ class TeamBudgetTests(unittest.TestCase):
         self.budget.observe('t', 'missing', event())
         self.assertFalse(self.budget.check('t', settings)['dispatch_paused'])
 
+    def test_missing_business_attempt_keeps_confirmed_preflight_and_pauses_dispatch(self):
+        self.budget.start('t', 'r', {**route(), 'price': {'currency': 'USD', 'per_request': 2}})
+        paid = dict(type='compaction_usage', stage='preflight', event_id='preflight:job', raw={},
+                    confirmed_cost={'amount': .25, 'currency': 'USD'})
+        gap = dict(type='usage', event_id='unreported:1:1', raw={}, usage_missing=True)
+        for receipt in [paid, gap] * 2:
+            self.budget.observe('t', 'r', receipt)
+        self.budget.observe('t', 'r', status='error')
+        snapshot = self.budget.snapshot('t', {'pause_on_unknown_cost': True})
+        self.assertTrue(snapshot['dispatch_paused'])
+        self.assertEqual(snapshot['metered_unknown_requests'], 1)
+        self.assertEqual(snapshot['cash'][0]['known_total'], .25)
+        self.assertIsNone(snapshot['cash'][0]['amount'])
+        self.assertIsNone(self.budget.evaluation_metrics('t','r')['cash_amount'])
+        self.assertEqual(snapshot['runs'][0]['usage']['requests'], 2)
+
     def test_subscription_is_separate_and_cli_steps_unknown(self):
         self.budget.start('t', 'r', route(subscription=True))
         self.budget.observe('t', 'r', event(), status='completed')

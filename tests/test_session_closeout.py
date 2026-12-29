@@ -1,5 +1,6 @@
 """Synthetic Store/native only: never connect to production storage."""
 import copy
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -67,6 +68,195 @@ class CloseoutTests(unittest.TestCase):
         self.assertEqual(entry['verification'],'receipt_linked')
         self.assertEqual(entry['message_id'],check['message_id'])
         self.assertEqual(entry['call_id'],check['call_id'])
+
+    def test_version_is_bound_to_reported_input_and_project_not_current_bytes(self):
+        root = Path(self.project['path'])
+        target = root / 'artifact.txt'
+        target.write_bytes(b'one')
+        digest = hashlib.sha256(b'one').hexdigest()
+        check = dict(self.receipt({'exit_code': 0}), path=target.name, sha256=digest.upper(), test_dir='.')
+        result = self.record(work_path='复测', checks=[check, dict(status='passed', summary='声明', path=target.name)])
+        node = result['work_node']['id']
+        def history():
+            return self.store.work_graph.history(node, 'contributions', project_id=self.project['id'])['items'][0]['checks']
+        first, second = history()
+        self.assertEqual((first['version_status'], first['sha256'], first['verification']), ('matched', digest, 'receipt_linked'))
+        self.assertEqual((second['version_status'], second['verification']), ('unverified', 'declared_unverified'))
+        self.assertNotIn('sha256', second)
+        with self.store._connection() as db:
+            before = db.execute('SELECT payload FROM task_closeouts').fetchone()[0]
+        target.write_bytes(b'two')
+        self.assertEqual(history()[0]['version_status'], 'stale')
+        check = closeout.call(self.native, {'action':'list'})['recent'][0]['checks'][0]
+        self.assertEqual((check['version_status'], check['sha256']), ('stale', digest))
+        self.assertNotIn(hashlib.sha256(b'two').hexdigest(), str(check))
+        target.unlink()
+        self.assertEqual(history()[0]['version_status'], 'unverified')
+        with self.store._connection() as db:
+            self.assertEqual(db.execute('SELECT payload FROM task_closeouts').fetchone()[0], before)
+
+    def test_command_requires_declared_target_matching_workspace_directory_and_terminal(self):
+        root = Path(self.project['path'])
+        (root/'tests').mkdir()
+        target = root/'artifact.txt'
+        target.write_bytes(b'one')
+        digest = hashlib.sha256(b'one').hexdigest()
+        launch = dict(workspace=str(root),cwd=str(root/'tests'),development_copy_id='',semantics='launch_only')
+        check = dict(status='passed',summary='合成检查',path=target.name,test_dir='tests',
+                     message_id=self.native.assistant_message_id,call_id='check-1')
+        def grade(name='run_command',context=launch,paths=None,**fields):
+            result=dict(exit_code=0,launch_context=context,verification_files={target.name:digest})
+            receipt=dict(name=name,arguments={'verify_paths':paths if paths is not None else [target.name]},
+                         call_id='check-1',status='complete',result={'ok':True,'result':result})
+            self.store.save_tools(self.native.assistant_message_id,[receipt])
+            return self.record(checks=[dict(check,**fields)])['recent'][0]['checks'][0]
+        for reason, arguments in [
+            ('source_only',{'name':'read_file'}),
+            ('launch_unverified',{'context':None}),
+            ('workspace_mismatch',{'context':dict(launch,development_copy_id='old')}),
+            ('workspace_mismatch',{'context':dict(launch,workspace=str(root.parent/'other'))}),
+            ('directory_mismatch',{'context':dict(launch,cwd=str(root))}),
+            ('coverage_unverified',{'paths':[]}),
+            ('target_mismatch',{'paths':['other.txt']}),
+        ]:
+            with self.subTest(reason=reason):
+                row=grade(**arguments)
+                self.assertEqual(row['command_evidence'],reason)
+                self.assertNotIn('command_sha256',row)
+                self.assertEqual(row['version_status'],'unverified')
+        correct = grade(paths=[str(target)])
+        self.assertEqual(correct['command_evidence'],'revision_recorded')
+        self.assertEqual(correct['version_status'],'matched')
+        self.assertNotIn('sha256',correct)
+        target.write_bytes(b'two')
+        stale = grade(sha256=hashlib.sha256(b'two').hexdigest())
+        self.assertEqual(stale['command_evidence'],'digest_mismatch')
+        self.assertEqual(stale['version_status'],'stale')
+        self.assertEqual(stale['command_sha256'],digest)
+
+    def test_copy_is_distinct_from_registered_workspace_and_other_copies(self):
+        root = Path(self.project['path'])
+        copy_root = root.parent/'other'
+        target = copy_root/'same.txt'
+        target.write_bytes(b'copy')
+        (root/target.name).write_bytes(b'original')
+        native = self.native
+        native.workspace = copy_root
+        native.dev_copy = dict(id='copy1',origins=[str(root)])
+        for identity,expected in [('copy1','revision_recorded'),('copy2','workspace_mismatch')]:
+            launch=dict(cwd=str(copy_root),workspace=str(copy_root),development_copy_id=identity,semantics='launch_only')
+            result=dict(exit_code=0,launch_context=launch,verification_files={target.name:hashlib.sha256(b'copy').hexdigest()})
+            self.store.save_tools(native.assistant_message_id,[dict(name='run_command',arguments=dict(verify_paths=[target.name]),
+                call_id='copy',status='complete',result=dict(ok=True,result=result))])
+            entry=dict(status='passed',summary='copy check',message_id=native.assistant_message_id,call_id='copy',
+                       path=target.name,test_dir='.')
+            row=self.record(checks=[entry])['recent'][0]['checks'][0]
+            self.assertEqual(row['command_evidence'],expected)
+            self.assertEqual((row['scope'],row['version_status']),('development_copy','unverified'))
+
+    def test_real_host_hashes_are_bounded_and_skip_untrusted_or_changed_targets(self):
+        from unittest.mock import patch
+        tools = self.real_tools()
+        root = tools.workspace
+        target = root/'artifact.txt'
+        target.write_bytes(b'one')
+        (root/'credentials.json').write_bytes(b'synthetic')
+        (root/'alias.txt').hardlink_to(root/'credentials.json')
+        with (root/'large.bin').open('wb') as stream:
+            stream.truncate(8*1024*1024+1)
+        attempted = [target.name,'../other/missing','alias.txt','credentials.json','large.bin',
+                     str(root.parent/'other'/'anything'),'//host/share/file','NUL','ignored.txt']
+        (root/'ignored.txt').write_bytes(b'ignored')
+        args = dict(script='fixture',verify_paths=attempted)
+        def run(**kwargs):
+            with patch('native_tools.shutil.which',return_value='fake'),patch('native_tools.run_process',**kwargs):
+                return tools.call_bound('run_command',args,'command-1')
+        outcome = run(return_value={'exit_code':0})
+        self.assertEqual(outcome['verification_files'],{target.name:hashlib.sha256(b'one').hexdigest()})
+        tools.record_tool_receipt('run_command',args,dict(ok=True,result=outcome),'command-1')
+        org = self.store.organization
+        item = org.create({'project_id':self.project['id'],'title':'测试'})
+        org.chat({'id':item['id'],'revision':item['revision'],'chat_id':self.native.chat_id,'primary':True})
+        check=dict(path=target.name,status='passed',summary='fixture',message_id=tools.assistant_message_id,call_id='command-1')
+        row=self.record(checks=[check],work_path='核对版次')
+        node=row['work_node']['id']
+        def change(*args,**kwargs):
+            target.write_bytes(b'two')
+            return dict(exit_code=0)
+        outcome=run(side_effect=change)
+        self.assertEqual(outcome['verification_files'],{target.name:None})
+        with patch.object(closeout.VersionCheck,'digest') as default_read:
+            self.store.work_tree.goal(item['id'])
+            default_read.assert_not_called()
+        goal=self.store.work_tree.goal(item['id'],versions=True)['goal']
+        history=self.store.work_graph.history(node,'contributions')['items'][0]
+        for record in (history,goal['closeouts'][0]):
+            entry=record['checks'][0]
+            self.assertEqual((entry['command_evidence'],entry['version_status']),('revision_recorded','stale'))
+        with patch.object(closeout.VersionCheck,'digest',side_effect=OSError('unavailable')):
+            self.assertNotIn('verification_files',run(return_value=dict(exit_code=0)))
+        with patch.object(closeout.VersionCheck,'digest') as digest:
+            args.pop('verify_paths')
+            self.assertEqual(run(return_value=dict(exit_code=0))['exit_code'],0)
+            digest.assert_not_called()
+
+    def test_project_paths_and_version_metadata_guard(self):
+        root = Path(self.project['path'])
+        other = root.parent / 'other' / 'secret.txt'
+        other.write_bytes(b'outside')
+        (root / 'alias.txt').hardlink_to(other)
+        (root / 'normal.txt').write_bytes(b'data')
+        (root / 'credentials.json').write_bytes(b'private')
+        bad = [{'path': p} for p in ['../other/secret.txt', str(other), 'alias.txt', 'normal.txt:stream',
+                                     'credentials.json', '.env', '.', '//host/share/file', 'NUL', 'C:file']]
+        bad.extend([{'sha256':'a'*64}, {'path':'normal.txt','sha256':'x'*64}, {'test_dir':'normal.txt'},
+                    {'test_dir':'..'}, {'test_dir': str(root)}, {'path':'normal.txt','test_dir':'../other'}])
+        for fields in bad:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.record(checks=[dict(status='passed', summary='合成', **fields)])
+        self.assertEqual(self.stored_count(), 0)
+        self.record(checks=[dict(status='passed', summary='合成', path='normal.txt', sha256='0'*64)])
+        (root/'normal.txt').unlink()
+        (root/'normal.txt').hardlink_to(other)
+        row = closeout.call(self.native, {'action':'list'})['recent'][0]
+        self.assertEqual(row['checks'][0]['version_status'], 'unverified')
+
+    def test_distinct_waits_limits_and_checks_without_reclassifying_history(self):
+        graph = self.store.work_graph
+        def current():
+            return graph.for_chat(self.native.chat_id)['node']
+        self.record(work_path='复核', limitations=['单机'], next_action='后续建议')
+        node = current()
+        self.assertEqual((node['state'], node['attention'], node['waiting_on']), ('active', None, ''))
+        self.assertEqual(node['latest']['limitations'], ['单机'])
+        self.record(checks=[dict(status='not_run', summary='未运行')])
+        self.assertEqual((current()['attention'], current()['wait_origin']), ('verify', None))
+        self.record(pending=['旧待办'])
+        self.assertEqual(current()['wait_origin'], 'legacy')
+        for actor in ('user', 'external'):
+            self.record(pending=['确认输入'], waiting_for=actor)
+            node = current()
+            self.assertEqual((node['attention'], node['wait_origin']), (actor, actor))
+            self.assertEqual(graph.graph(self.project['id'])['inbox'][0]['wait_origin'], actor)
+        graph.update({'id': node['id'], 'revision': node['revision'], 'waiting_on':'手工等待'})
+        self.record(limitations=['只检查合成样本'], checks=[dict(status='not_run',summary='未跑'),dict(status='failed',summary='失败')])
+        node = current()
+        self.assertEqual((node['wait_origin'], node['waiting_on']), ('manual', '手工等待'))
+        self.assertEqual(node['check_counts'], {'failed':1, 'not_run':1})
+        self.assertEqual(node['attention'], 'failed')
+        for args in ({'waiting_for':'user'}, {'waiting_for':'nobody','pending':['a']}, {'limitations':'a'}):
+            with self.assertRaises(ValueError):
+                self.record(**args)
+
+    def test_old_goal_manual_block_survives_typed_closeout(self):
+        org = self.store.organization
+        item = org.create({'project_id':self.project['id'],'title':'人工','state':'blocked','waiting_on':'保留'})
+        org.chat({'id':item['id'],'revision':item['revision'],'chat_id':self.native.chat_id,'primary':True})
+        self.record(waiting_for='user',pending=['确认'])
+        goal = self.store.work_tree.goal(item['id'])['goal']
+        self.assertEqual((goal['state'],goal['waiting_on'],goal['wait_origin']), ('blocked','保留','manual'))
+        org.update({'id':item['id'],'revision':goal['revision'],'state':'active','waiting_on':''})
+        self.assertIsNone(self.store.work_tree.goal(item['id'])['goal']['attention'])
 
     def test_explicit_failures_cannot_be_passed(self):
         for result in ({'ok':False},{'ok':True,'result':{'exit_code':1}}, {'result':{'stdout':'FAILED (errors=1)','exit_code':0}}, {'result':{'status':'error'}}):

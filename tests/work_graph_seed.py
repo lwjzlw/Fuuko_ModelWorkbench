@@ -2,6 +2,7 @@
 
 Usage: work_graph_seed.py DATA_DIR [--backlog] [--history]. Prints ids as JSON. Synthetic data only.
 """
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -20,6 +21,8 @@ out = {'projects': {}, 'chats': {}}
 
 def project(name):
     folder = data / ('p' + str(len(out['projects']) + 1))
+    if '--versions' in sys.argv:
+        folder = data / 'projects' / folder.name
     folder.mkdir(parents=True, exist_ok=True)
     row = store.add_project(name, str(folder))
     out['projects'][name] = row['id']
@@ -42,6 +45,12 @@ def native(proj, chat_row):
 
 def closeout(proj, chat_row, **payload):
     ctx, message_id = native(proj, chat_row)
+    if '--versions' in sys.argv and payload.get('limitations'):
+        store.save_tools(message_id,[{'name':'run_command','arguments':{'verify_paths':['other.txt']},
+            'call_id':'mismatch','status':'complete','result':{'ok':True,'result':{'exit_code':0,
+            'launch_context':dict(workspace=proj['path'],cwd=proj['path'],development_copy_id='',semantics='launch_only')}}}])
+        payload['checks'].append(dict(status='passed',summary='没有对应的目标',message_id=message_id,
+                                      call_id='mismatch',path='artifact.txt',test_dir='.'))
     result = session_closeout.call(ctx, {'category': 'code', **payload})
     store.update_message(message_id, '已收尾。', 'complete')
     return result
@@ -53,7 +62,14 @@ ctx, message_id = native(a, map_chat)
 plugin_session.organize(ctx, {'work_path': '工作台/界面/工作地图', 'plan': [
     {'title': '数据模型', 'status': 'done'}, {'title': '画布', 'status': 'done'}, {'title': '验收', 'status': 'active'}]})
 store.update_message(message_id, '已写计划。', 'complete')
-closeout(a, map_chat, summary='工作地图改为按内容生长', changes=['work_graph.py'], pending=['重开工作台后验收'], next_action='重开后看地图')
+version = {}
+if '--versions' in sys.argv:
+    file = Path(a['path']) / 'artifact.txt'
+    file.write_bytes(b'first edition')
+    version = dict(waiting_for='external', limitations=['只覆盖合成样本'],
+                   checks=[dict(status='passed', summary='检查首版', path=file.name,
+                                sha256=hashlib.sha256(file.read_bytes()).hexdigest(), test_dir='.')])
+closeout(a, map_chat, summary='工作地图改为按内容生长', changes=['work_graph.py'], pending=['重开工作台后验收'], next_action='重开后看地图', **version)
 # The same work continued in the wrong project: still the same node.
 wrong = chat(b, '误开在项目乙')
 closeout(b, wrong, summary='补了合并功能', changes=['work_graph.py'], pending=['重开工作台后验收'], work_path='工作台/界面/工作地图')
@@ -107,6 +123,15 @@ if '--history' in sys.argv:
         changes = ({'state': 'blocked', 'next_action': '补齐缺失资料'} if blocked else
                    {'state': 'waiting', 'waiting_on': '确认目录版本'})
         store.work_graph.update({'id': identity, 'revision': revision, **changes})
+    # Keep a dozen real root paths visible in a narrow overview. One helper
+    # has both a legacy wait and a higher-priority verification issue.
+    for category in ('笔记', '导出', '绘图', '检查'):
+        store.work_graph.create({'path': category + '/仅手工登记'})
+        categories.append(category)
+    aux = store.auxiliary_project(a['id'], '独立审阅')
+    closeout(aux, chat(aux, '辅助校稿'), work_path='校稿/复核版次', summary='待复验的旧稿',
+             pending=['确认受测版次'], checks=[{'status':'not_run','summary':'未在另一工作区运行'}])
+    categories.append('校稿')
     graph = store.work_graph.graph()
     history['categories'] = categories
     history['node_count'] = len(graph['nodes'])

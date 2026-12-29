@@ -152,6 +152,54 @@ class WorkHistoryTests(unittest.TestCase):
         with self.store.organization.connection() as db:
             self.assertEqual(work_graph._closeouts_exist(db), had_closeouts)
 
+    def test_work_sources_share_a_node_without_leaking_links_or_counting_grouping_paths(self):
+        aux = self.store.auxiliary_project(self.a['id'], '复核')
+        main, helper = self.f.chat(self.a), self.f.chat(aux)
+        worker = self.store.create_chat(self.a['id'], 'fixture', 'model', subagent=True)
+        self.f.closeout(self.a, main, work_node=self.node['id'])
+        latest = self.f.closeout(aux, helper, work_node=self.node['id'], pending=['旧版本留待复查'],
+                                 checks=[{'status': 'failed', 'summary': '缺测试材料'}])
+        self.graph.link_chat({'chat_id': worker['id'], 'node_id': self.node['id']})
+        self.f.closeout(self.a, self.f.chat(self.a), work_path='交付', pending=['主管查看'])
+        self.f.closeout(self.b, self.f.chat(self.b), pending=['主工作'])
+        self.f.closeout(aux, self.f.chat(aux), pending=['辅助工作'])
+        manual = self.graph.create({'path': '手工目录/只在地图创建'})['node']
+        with self.store.organization.connection(True) as db:
+            db.execute("UPDATE task_closeouts SET created_at='2024-01-01' WHERE project_id=?", (self.a['id'],))
+        original = self.graph.graph()
+        def select(source):
+            return work_graph.http_get(self.app, '/api/work-graph', 'source=' + source)
+        primary, secondary, loose = (select(k) for k in ('main', 'auxiliary', 'unlinked'))
+        for view, expected in ((primary, [main['id']]), (secondary, [helper['id'], worker['id']])):
+            shared = next(n for n in view['nodes'] if n['id'] == self.node['id'])
+            self.assertCountEqual([c['id'] for c in shared['chats']], expected)
+            self.assertEqual(shared['contributions'], 1)
+            self.assertEqual((shared['latest']['id'], shared['attention']), (latest['id'], 'failed'))
+            self.assertEqual(shared.get('latest_outside_filter', False), view is primary)
+            shared_row = next(row for row in view['inbox'] if row['id'] == shared['id'])
+            self.assertIn(shared_row['chat_id'], expected)
+            self.assertEqual(shared_row['latest_outside_filter'], view is primary)
+        self.assertEqual([r['pending'] for r in primary['unfiled']], [['主工作']])
+        self.assertEqual([r['pending'] for r in secondary['unfiled']], [['辅助工作']])
+        cursor = secondary['unfiled'][0]['id']
+        self.assertEqual(self.graph.unfiled_page(None, cursor, source='auxiliary')['unfiled'], [])
+        with self.assertRaises(OrganizationError) as error:
+            self.graph.unfiled_page(None, cursor, source='main')
+        self.assertEqual(error.exception.status, 409)
+        self.assertTrue(next(n for n in secondary['nodes'] if n['title'] == '交付')['path_only'])
+        self.assertNotIn('交付', [r['title'] for r in secondary['inbox']])
+        self.assertEqual([n['id'] for n in loose['nodes'] if not n.get('path_only')], [manual['id']])
+        self.assertEqual(loose['unfiled_total'], 0)
+        self.assertCountEqual([row['id'] for row in self.collect('chats', 2, source='auxiliary')],
+                              [worker['id'], helper['id']])
+        self.assertEqual(self.collect('contributions', 1, source='main')[0]['chat_id'], main['id'])
+        with self.assertRaises(OrganizationError):
+            self.page('contributions', source='main', before=latest['id'])
+        for query in ('source=unknown', 'source=main&project_id=' + self.a['id']):
+            with self.assertRaises(OrganizationError):
+                work_graph.http_get(self.app, '/api/work-graph', query)
+        self.assertEqual(original, self.graph.graph())
+
     def test_invalid_or_out_of_scope_cursor_is_never_used_to_fetch_foreign_data(self):
         chat = self.f.chat(self.a)
         record = self.f.closeout(self.a, chat, work_node=self.node['id'])

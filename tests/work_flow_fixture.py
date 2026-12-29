@@ -30,6 +30,11 @@ def seed(f):
     aux = store.auxiliary_project(f.project['id'], '复核')
     child_id = store.create_chat(aux['id'], 'team_b', 'fixture-model', '图表校对',
                                  auxiliary_parent=(cid, mid))['id']
+    store.add_message(child_id, 'user', '先看初稿。')
+    store.add_message(child_id, 'assistant', '初稿还缺两个月。', 'team_b', '图表助手',
+                      auxiliary_parent=(cid, mid))
+    store.add_message(child_id, 'user', '后续轮次的无关任务。')
+    store.add_message(child_id, 'assistant', '后续轮次的无关回复。')
     store.add_message(child_id, 'user', '逐月核实增量和总量。')
     child = store.add_message(child_id, 'assistant', '', 'team_b', '图表助手', 'pending',
                               auxiliary_parent=(cid, mid))['id']

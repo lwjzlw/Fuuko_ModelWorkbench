@@ -103,6 +103,18 @@ class RuntimeCompactionTests(unittest.TestCase):
         runner.assert_not_called()
         self.assertNotIn('derived_semantic_summary', json.loads(text_of(result[1])))
 
+    def test_summary_worker_timeout_has_duration_and_unknown_usage_without_retry(self):
+        usage = []
+        runner = Mock(side_effect=TimeoutError())
+        value = compact.RuntimeCompactor(self.request, runner=runner, usage_listener=lambda *args: usage.append(args))
+        with patch.object(compact, 'time') as clock:
+            clock.monotonic.side_effect = [1, 3.25]
+            self.run_compactor(value)
+            self.run_compactor(value, budget=9000)
+        self.assertEqual(value.last_elapsed_ms,2250)
+        self.assertEqual(usage,[({},None,1)])
+        self.assertEqual(runner.call_count,1)
+
     def test_summary_failure_reports_usage_once_and_falls_back_without_retry(self):
         usage, notices = [], []
         runner = Mock(return_value={'ok': False, 'protocol': 'responses', 'usage': {'input_tokens': 17}})

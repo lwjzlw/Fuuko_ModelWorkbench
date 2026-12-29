@@ -72,6 +72,10 @@ def link(db, parent, child_chat_id, child_message_id, now):
         WHERE excluded.child_message_id IS NOT NULL
     """, (child_message_id, now, child_chat_id, message_id, chat_id))
     if changed.rowcount:
+        if child_message_id:
+            # History is display-only. director_assignment still uses the current pointer.
+            db.execute("INSERT OR IGNORE INTO auxiliary_turns VALUES (?,?,?)",
+                       (message_id, child_chat_id, child_message_id))
         db.execute("UPDATE chats SET subagent='worker' WHERE id=? AND subagent='external'", (child_chat_id,))
 
 
@@ -165,6 +169,19 @@ def list_for_chat(store, chat_id):
                 children.setdefault(row['child_chat_id'], row)
                 links[row['parent_message_id'], row['child_chat_id']] = (
                     row['child_message_id'], row['created_at'], None)
+        attempts = {}
+        if links and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auxiliary_turns'").fetchone():
+            for row in db.execute("""
+                SELECT a.parent_message_id,a.child_chat_id,m.id,m.model,m.provider,m.status,m.created_at,m.updated_at
+                FROM messages owner JOIN auxiliary_turns a ON a.parent_message_id=owner.id
+                JOIN messages m ON m.id=a.child_message_id AND m.chat_id=a.child_chat_id
+                WHERE owner.chat_id=? AND m.role='assistant' ORDER BY m.sequence
+            """, (chat_id,)):
+                key = row['parent_message_id'], row['child_chat_id']
+                if key in links:
+                    attempts.setdefault(key, []).append(dict(child_message_id=row['id'], model=row['model'],
+                        provider=row['provider'], created_at=row['created_at'], updated_at=row['updated_at'],
+                        status='running' if row['status'] in ('pending', 'streaming') else row['status']))
         for parent_id, child_id, cutoff in legacy:
             links.setdefault((parent_id, child_id), (None, children[child_id]['created_at'], cutoff))
         rows = []
@@ -191,5 +208,99 @@ def list_for_chat(store, chat_id):
                              model=info['model'], provider=info['provider'], archived=bool(child['archived']),
                              status='running' if status in ('pending', 'streaming') else status,
                              created_at=created, updated_at=message['updated_at'] if message else created,
+                             attempts=attempts.get((parent_id, child_id), []) if message and not cutoff else [],
                              source='receipt' if cutoff else 'worker'))
         return sorted(rows, key=lambda row: (row['created_at'], row['child_chat_id']))
+
+
+def _managed_links(app):
+    """Read only host-owned bindings. No task text, transcript, tools or model handles."""
+    with app.delegations.store.connection() as db:
+        for row in db.execute("""SELECT child_chat_id,parent_chat_id,parent_message_id,created_at
+                                 FROM delegations WHERE child_chat_id<>''"""):
+            yield 'delegation', *row
+    with app.teams._db() as db:
+        for row in db.execute("""SELECT json_extract(a.handle,'$.chat_id'), t.chat_id, NULL, a.created_at
+                FROM team_attempts a JOIN teams t ON t.id=a.team_id
+                WHERE CASE WHEN json_valid(a.handle) THEN json_type(a.handle,'$.chat_id')='text' ELSE 0 END"""):
+            yield 'team', *row
+
+
+def index(app, project_id=None):
+    """One display row per actual chat. Never reparent, file or create a chat on read."""
+    store = app.store
+    with app.lock:
+        live = {r['chat_id']: 'waiting' if r.get('waiting') and not r.get('replaying') else 'running'
+                for r in app.runs.values() if r.get('status') == 'running'}
+    rows, parents = {}, {}
+    with store._connection() as db:
+        if project_id is not None:
+            store._project(db, project_id)
+        projects = {p['id']: p for p in db.execute("SELECT id,name,path,archived,kind,parent_project_id FROM projects")}
+        chats = {c['id']: c for c in db.execute("""SELECT id,title,project_id,origin,archived FROM chats""")}
+        candidates = {}
+        for c in db.execute("""SELECT c.id,c.project_id,c.model,c.provider,c.subagent,c.created_at,c.updated_at,
+                (SELECT status FROM messages WHERE chat_id=c.id AND role='assistant'
+                    ORDER BY sequence DESC LIMIT 1) AS status
+                FROM chats c JOIN projects p ON p.id=c.project_id
+                WHERE (p.kind='auxiliary' OR c.subagent<>'' OR c.origin='delegation')
+                AND (? IS NULL OR p.id=? OR p.parent_project_id=?)
+                ORDER BY c.updated_at DESC,c.id""", (project_id,project_id,project_id)):
+            child, p = chats[c['id']], projects[c['project_id']]
+            owner_id = p['parent_project_id'] if p['kind']=='auxiliary' else p['id']
+            owner = projects.get(owner_id)
+            managed = child['origin'] == 'delegation'
+            if not managed and p['kind']=='auxiliary' and owner_id:
+                candidates.setdefault(owner_id,{})[c['id']] = c
+            rows[c['id']] = dict(c, title=child['title'], archived=bool(child['archived']),
+                origin=child['origin'], kind='delegation' if managed else c['subagent'] or 'auxiliary',
+                project_name=p['name'], project_path=p['path'], project_archived=bool(p['archived']),
+                owner_project_id=owner_id, owner_project_name=owner['name'] if owner else '',
+                status=live.get(c['id'], c['status'] or 'created'), parents=[])
+        if not rows:
+            return []
+
+        def bind(child_id, owner_id, message_id, timestamp, count, source):
+            child, parent = rows.get(child_id), chats.get(owner_id)
+            if not child or not parent or child_id==owner_id:
+                return
+            managed = source in ('delegation','team')
+            if managed != (child['origin']=='delegation') or (not managed and parent['origin']!='human'):
+                return
+            if managed:
+                child['kind'] = source
+            p = projects[parent['project_id']]
+            key = (child_id,owner_id)
+            if key not in parents:
+                parents[key] = dict(id=owner_id, title=parent['title'], archived=bool(parent['archived']),
+                    project_id=p['id'], project_archived=bool(p['archived']), message_id=message_id,
+                    count=0, source=source, updated_at=timestamp)
+                child['parents'].append(parents[key])
+            link = parents[key]
+            link['count'] += count
+            if timestamp >= link['updated_at']:
+                link.update(updated_at=timestamp, message_id=message_id, source=source)
+
+        for binding in db.execute("""SELECT a.child_chat_id,m.chat_id,m.id,m.created_at,
+                (SELECT count(*) FROM auxiliary_turns t WHERE t.parent_message_id=m.id
+                 AND t.child_chat_id=a.child_chat_id) AS dispatches
+                FROM auxiliary_invocations a JOIN messages m ON m.id=a.parent_message_id
+                WHERE m.role='assistant' ORDER BY m.sequence"""):
+            bind(*binding, 'worker')
+        # Older creation receipts count as provenance, never as proof of a dispatch.
+        # Consider only the same project family and time range as list_for_chat.
+        for family, children in candidates.items():
+            times = [c['created_at'] for c in children.values()]
+            for owner in db.execute("""SELECT DISTINCT c.id FROM chats c JOIN projects p ON p.id=c.project_id
+                    JOIN messages m ON m.chat_id=c.id JOIN message_tools t ON t.message_id=m.id
+                    WHERE coalesce(p.parent_project_id,p.id)=? AND c.origin='human' AND m.role='assistant'
+                    AND m.created_at<=? AND m.updated_at>=?""",(family,max(times),min(times))):
+                for mid, child_id, stamp in _legacy_candidates(store,db,owner['id'],children):
+                    if (child_id,owner['id']) not in parents:
+                        bind(child_id,owner['id'],mid,stamp,0,'receipt')
+    if any(r['origin']=='delegation' for r in rows.values()):
+        for source, child, parent, mid, stamp in _managed_links(app):
+            bind(child, parent, mid, stamp, 1, source)
+    for row in rows.values():
+        row['parents'].sort(key=lambda p:p['updated_at'], reverse=True)
+    return list(rows.values())

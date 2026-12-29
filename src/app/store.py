@@ -20,6 +20,12 @@ from usage_stats import normalize_usage, summarize_usages
 
 MAX_CONTENT_CHARS = 1_000_000
 MAX_MEMORY_CHARS = 100_000
+# Retrieval cues only. Never interpret an excerpt as an authorization or override.
+_REVISION_CUE = re.compile(
+    r'撤回|撤销|改为|改成|取消|纠正|更正|去掉|删掉|移除|其实是|我是说|只(?:要|用|留|保留|需要|给|核对)|'
+    r'不用|不要|别再|不再|不需要|无须|停止|恢复|以.{0,24}为准|'
+    r"\b(?:retract|withdraw|cancel|instead|correction|restore|revert|stop|only|don['’]t|do not|no longer)\b",
+    re.I)
 MAX_TOOLS_CHARS = 16 * 1024 * 1024  # UTF-8 payload bytes; name kept for compatibility.
 MAX_TOOL_ARGUMENT_CHARS = 50_000
 MAX_TOOL_RESULT_CHARS = 300_000
@@ -28,6 +34,26 @@ MAX_NATIVE_MESSAGES = float('inf')
 IMAGE_CONTEXT_COST = 4000
 MAX_RECOVERY_CONTEXT_CHARS = 24000
 MESSAGE_STATUSES = {"complete", "pending", "streaming", "error", "cancelled"}
+
+
+def revision_excerpt(text, size, marker='…', gap='…'):
+    """Clip redacted human text. Preserve both ends and favor the newest cue in the gap."""
+    if len(text) <= size:
+        return text
+    room = size - len(marker)
+    if room < 2:
+        return '…'[:max(0, size)]
+    middle = min(480, room // 2) - len(gap)
+    if middle >= 12:
+        head = (room - middle - len(gap)) // 2
+        tail = room - middle - len(gap) - head
+        last = None
+        for cue in _REVISION_CUE.finditer(text, head, len(text) - tail):
+            last = cue
+        if last:
+            start = max(head, min(last.start() - min(120, middle // 4), len(text) - tail - middle))
+            return text[:head] + marker + text[start:start+middle] + gap + text[-tail:]
+    return text[:room//2] + marker + text[-(room-room//2):]
 
 
 def _host_result_context(rows, total, budget):
@@ -520,6 +546,19 @@ class Store:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(parent_message_id, child_chat_id)
                 );
+                CREATE TABLE IF NOT EXISTS auxiliary_turns (
+                    parent_message_id TEXT NOT NULL,
+                    child_chat_id TEXT NOT NULL,
+                    child_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    PRIMARY KEY(parent_message_id, child_chat_id, child_message_id),
+                    FOREIGN KEY(parent_message_id, child_chat_id)
+                        REFERENCES auxiliary_invocations(parent_message_id, child_chat_id) ON DELETE CASCADE
+                );
+                -- Older installations only persisted the last confirmed binding.
+                INSERT OR IGNORE INTO auxiliary_turns
+                    SELECT a.parent_message_id,a.child_chat_id,m.id
+                    FROM auxiliary_invocations a JOIN messages m ON m.id=a.child_message_id
+                    WHERE m.chat_id=a.child_chat_id AND m.role='assistant';
                 CREATE TABLE IF NOT EXISTS message_tools (
                     message_id TEXT PRIMARY KEY REFERENCES messages(id),
                     payload TEXT NOT NULL
@@ -1305,54 +1344,86 @@ class Store:
                     AND {human} ORDER BY sequence LIMIT 1""",
                     params).fetchone()
                 items = deque(maxlen=8)
+                revisions = deque(maxlen=3)
                 seen_latest_user = False
-                recent = db.execute(f"""SELECT id,role,CASE WHEN role='user' THEN content END AS content
+                extra_tool_bytes = 16 * 1024 * 1024
+                extra_text_chars = 2_000_000
+                recent = db.execute(f"""SELECT sequence,id,role,CASE WHEN role='user' THEN content END AS content
                     FROM messages WHERE {where} AND
                     (({human}) OR
                      (role='assistant' AND origin='assistant' AND status IN ('complete','error','cancelled')))
-                    ORDER BY sequence DESC LIMIT 16""", params)
+                    ORDER BY sequence DESC LIMIT 128""", params)
+                # Scan backwards. Reserve room for the latest user request even
+                # when many delivered notes occupy the end of the conversation.
                 for row in recent:
-                    if len(items) == items.maxlen:
-                        if seen_latest_user:
-                            break
-                        if row['role'] != 'user':
-                            continue
-                        # A long burst of supplements must not displace the request they amend.
-                        if not first or row['id'] != first['id']:
-                            items.popleft()
+                    if len(revisions) == revisions.maxlen and seen_latest_user:
+                        break
                     if row['role'] == 'user':
+                        if first and row['id'] == first['id']:
+                            break
+                        item = (row['sequence'], 0, row['id'], '', row['content'])
+                        if not seen_latest_user or len(items) < items.maxlen:
+                            if len(items) == items.maxlen:
+                                evicted = items.popleft()
+                                if _REVISION_CUE.search(evicted[-1]):
+                                    revisions.append(evicted)
+                            items.appendleft(item)
+                        elif extra_text_chars > 0:
+                            extra_text_chars -= len(item[-1])
+                            if _REVISION_CUE.search(item[-1]):
+                                revisions.appendleft(item)
                         seen_latest_user = True
-                        if not first or row['id'] != first['id']:
-                            items.appendleft((row['id'], '', row['content']))
                         continue
-                    # Never expose tool output, attachment data or a pending/returned supplement.
-                    notes = db.execute("""SELECT j.value FROM message_tools t, json_each(
+                    # Bound the extra work on large tool logs. No tool results,
+                    # attachments, pending or returned supplements enter the note.
+                    older = len(items) == items.maxlen
+                    if older:
+                        if extra_tool_bytes <= 0:
+                            continue
+                        size = db.execute("""SELECT length(CAST(payload AS BLOB)) FROM message_tools
+                            WHERE message_id=?""", (row['id'],)).fetchone()
+                        if not size or size[0] > extra_tool_bytes:
+                            continue
+                        extra_tool_bytes -= size[0]
+                    notes = db.execute("""SELECT j.value,j.key FROM message_tools t, json_each(
                         CASE WHEN instr(t.payload, '"user_followup"') AND json_valid(t.payload)
                         THEN t.payload ELSE '[]' END) j
                         WHERE t.message_id=? AND j.type='object'
                           AND json_extract(j.value,'$.name')='user_followup' ORDER BY j.key DESC""", (row['id'],))
+                    seen_calls = set()
                     for note in notes:
                         event = json.loads(note[0])
                         receipt = event.get('result')
                         args = event.get('arguments')
                         call = event.get('call_id')
                         if (event.get('parent_call_id') or event.get('agent_id')
-                                or event.get('status') != 'complete' or not isinstance(call, str)
-                                or not re.fullmatch(r'note-[a-f0-9]{32}', call)
-                                or not isinstance(receipt, dict) or receipt.get('ok') is not True
-                                or not isinstance(args, dict) or not isinstance(args.get('text'), str)):
+                                or not isinstance(call, str) or not re.fullmatch(r'note-[a-f0-9]{32}', call)
+                                or call in seen_calls):
+                            continue
+                        # Descending order: a later return or failure supersedes an earlier acknowledgement.
+                        seen_calls.add(call)
+                        if (event.get('status') != 'complete' or not isinstance(receipt, dict)
+                                or receipt.get('ok') is not True or not isinstance(args, dict)
+                                or not isinstance(args.get('text'), str) or not args['text'].strip()):
                             continue
                         result = receipt.get('result')
                         if not isinstance(result, dict) or result.get('returned') or result.get('delivered') is False:
                             continue
                         step = result.get('delivered_before_step')
                         if result.get('delivered') is True or (type(step) is int and step > 0):
-                            items.appendleft((row['id'], call, args['text']))
-                            if len(items) == items.maxlen:
-                                break
+                            item = (row['sequence'], note[1], row['id'], call, args['text'])
+                            if len(items) < items.maxlen:
+                                items.appendleft(item)
+                            elif _REVISION_CUE.search(item[-1]):
+                                revisions.appendleft(item)
+                                if len(revisions) == revisions.maxlen:
+                                    break
                 opening = [(first['id'], '', first['content'])] if first else []
                 if opening or items:
-                    groups.append((source, opening + list(items)))
+                    # A burst of supplements can precede the lookup of the request it amended.
+                    # The retrieval priority is independent of the original chronology.
+                    ordered = sorted([*revisions, *items], key=lambda item: item[:2])
+                    groups.append((source, opening + [item[2:] for item in ordered]))
             return groups
 
     def linked_chats_digest(self, target_chat_id):

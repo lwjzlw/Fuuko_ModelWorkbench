@@ -138,6 +138,27 @@ class AuxiliaryChatTests(unittest.TestCase):
         self.store.move_chat(child['id'], self.main['id'])
         self.assertEqual(self.rows(), [])
 
+    def test_revisions_are_turn_scoped_and_do_not_extend_director_authority(self):
+        run, _ = self.parent()
+        run['director_assist'] = True
+        parent = run['chat_id'], run['message_id']
+        child = self.store.create_chat(self.child_project['id'], **self.selection)['id']
+        first = self.store.add_message(child, 'assistant', 'A', status='error', auxiliary_parent=parent)
+        self.store.add_message(child, 'assistant', 'unrelated')
+        second = self.store.add_message(child, 'assistant', 'B', auxiliary_parent=parent)
+        row, = self.rows()
+        self.assertEqual(row['child_message_id'], second['id'])
+        self.assertEqual([(i['child_message_id'], i['status']) for i in row['attempts']],
+                         [(first['id'], 'error'), (second['id'], 'complete')])
+        self.assertFalse(aux.director_assignment(self.store, run, child, first['id']))
+        self.assertTrue(aux.director_assignment(self.store, run, child, second['id']))
+        self.assertEqual(aux.list_for_chat(Store(self.data), self.owner['id']), [row])
+        with self.store._connection() as db:
+            db.execute('DROP TABLE auxiliary_turns')
+        self.assertEqual(self.rows()[0]['attempts'], [])
+        old, = aux.list_for_chat(Store(self.data), self.owner['id'])
+        self.assertEqual([i['child_message_id'] for i in old['attempts']], [second['id']])
+
     def test_normal_foreign_forged_and_expired_calls_do_not_create_links(self):
         parent, env = self.parent()
         foreign = self.root / 'other'
@@ -178,6 +199,57 @@ class AuxiliaryChatTests(unittest.TestCase):
         next_parent['cancel'] = True
         self.assertIsNone(aux.active_parent(replacement, next_env[aux.ENV]))
 
+    def test_index_filters_families_merges_reused_invocations_and_never_returns_contents(self):
+        run, _ = self.parent()
+        second, _ = self.parent(self.sibling)
+        child = self.store.create_chat(self.child_project['id'], **self.selection)
+        external = self.store.create_chat(self.main['id'], subagent=True, **self.selection)
+        for source in (run, run, second):
+            self.store.add_message(child['id'], 'assistant', 'NON_PUBLIC_REPLY',
+                                   auxiliary_parent=(source['chat_id'], source['message_id']))
+        self.app.runs['test-live'] = dict(chat_id=child['id'], status='running', waiting=True)
+        more = self.root / 'other'
+        more.mkdir()
+        other = self.store.add_project('other', more)
+        other_chat = self.store.create_chat(other['id'], subagent=True, **self.selection)
+        self.store.update_project(other['id'], archived=True)
+        data = self.cli.get('/api/auxiliary-index', {'project_id': self.main['id']})['rows']
+        self.assertEqual({row['id'] for row in data}, {child['id'], external['id']})
+        self.assertNotIn('NON_PUBLIC_REPLY', json.dumps(data))
+        entry, = [r for r in data if r['id'] == child['id']]
+        self.assertEqual(entry['status'], 'waiting')
+        self.assertEqual(entry['owner_project_id'], self.main['id'])
+        self.assertEqual({p['id']: p['count'] for p in entry['parents']},
+                         {self.owner['id']: 2, self.sibling['id']: 1})
+        self.assertEqual(len(aux.index(self.app,self.child_project['id'])), 1)
+        self.assertTrue(next(r for r in aux.index(self.app) if r['id']==other_chat['id'])['project_archived'])
+        with self.assertRaises(ValueError):
+            aux.index(self.app, 'a'*32)
+        self.app.runs.pop('test-live')
+
+    def test_managed_and_team_index_only_read_stable_bindings(self):
+        child, member = [self.store.create_chat(self.main['id'], origin='delegation', **self.selection)
+                         for _ in range(2)]
+        with self.app.delegations.store.connection() as db:
+            db.execute("""INSERT INTO delegations(id,parent_run_id,parent_chat_id,parent_message_id,
+              parent_tool_call_id,project_id,provider,model,endpoint_fingerprint,generation,child_run_id,
+              child_chat_id,request_hash,request_json,allocated_steps,status,created_at,updated_at)
+              VALUES('d','r',?,'m','c',?,'p','a','x','y','rr',?,'h','{}',1,'complete','t','t')""",
+                       (self.owner['id'],self.main['id'],child['id']))
+        with self.app.teams._db(True) as db:
+            db.execute("""INSERT INTO teams(id,chat_id,project_id,goal,status,revision,settings,coordinator,
+                          created_at,updated_at) VALUES ('t',?,?,'PRIVATE_GOAL','active',1,'{}','{}','a','b')""",
+                       (self.owner['id'],self.main['id']))
+            for i in (1,2):
+                db.execute("""INSERT INTO team_attempts(id,team_id,task_id,number,status,route,handle,result,
+                       created_at,updated_at) VALUES (?,'t','task',?,'done','{}',?,'{}','a','b')""",
+                       (str(i),i,json.dumps(dict(chat_id=member['id'],run_id='PRIVATE_RUN'))))
+        rows = self.cli.get('/api/auxiliary-index', {})['rows']
+        self.assertNotIn('PRIVATE_', json.dumps(rows))
+        self.assertEqual({r['kind']:r['parents'][0]['count'] for r in rows}, {'team':2,'delegation':1})
+        self.assertEqual({r['parents'][0]['id'] for r in rows}, {self.owner['id']})
+        self.assertNotIn(member['id'], [r['id'] for r in self.store.recent_chats()['chats']])
+
     def test_history_needs_a_successful_explicit_creation_receipt_with_matching_time(self):
         parent, _ = self.parent()
         false, _ = self.parent(self.sibling)
@@ -203,6 +275,9 @@ class AuxiliaryChatTests(unittest.TestCase):
         self.assertEqual((evidence['source'], evidence['child_chat_id']), ('receipt', chat['id']))
         self.assertEqual((evidence['child_message_id'], evidence['status']), (answer['id'], 'complete'))
         self.assertEqual(self.rows(), [evidence])
+        old, = aux.index(self.app)
+        self.assertEqual(old['parents'][0]['source'], 'receipt')
+        self.assertEqual(old['parents'][0]['count'], 0)
         self.assertGreater(aux._historical_links.cache_info().hits, before.hits)
         with self.store._connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM auxiliary_invocations').fetchone()[0], 0)

@@ -693,7 +693,7 @@ class ProjectTeam:
         if independent and team['settings'].get('review_policy') == 'upstream':
             left, right = upstream_key(route), upstream_key(json.loads(report['attempt']['route']))
             independent = bool(left and right and left != right and publication.get('execution_attempt_id') == attempt_id)
-        negatives = db.execute("SELECT COUNT(DISTINCT idempotency_key) FROM team_evaluations WHERE task_id=? AND verdict IN ('needs_revision','rejected')", (task['id'],)).fetchone()[0]
+        negatives = db.execute("SELECT COUNT(DISTINCT idempotency_key) FROM team_evaluations WHERE team_id=? AND task_id=? AND verdict IN ('needs_revision','rejected')", (team['id'], task['id'])).fetchone()[0]
         revision_index = max(attempt['number'] - 1, negatives)
         try:
             elapsed = int((datetime.fromisoformat(attempt['updated_at']) - datetime.fromisoformat(attempt['created_at'])).total_seconds() * 1000)

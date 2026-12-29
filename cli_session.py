@@ -167,7 +167,9 @@ def instructions():
             'organize 查 work_node 的已有步骤、进度与待办。按新要求接续，沿用同一节点。新主题参考 work_paths 并指定 work_path（如“工作台/界面/工作地图”）。'
             '多步任务写 plan（[{title,status}]），阶段完成时更新，已有计划传 work_revision=work_node.revision。长计划按 next_plan_offset 传 plan_offset 继续读。closeout 默认沿用当前节点。'
             f'收尾用 `python "{script}" closeout --input <文件>`，action=record，category=code/config/mixed/analysis/artifact，summary及必要changes/checks/backups/activation/pending。'
-            'checks无原始回执关联时只作为声明；不能把登记等同验收。两个命令不需要或接受数据库路径、会话ID、口令。'
+            '只把阻塞项写入 pending 数组并给 waiting_for=user/external，局限写 limitations 数组，建议写 next_action。仅整项过期即失效时用 valid_through 指定最后有效日 YYYY-MM-DD。'
+            'checks 填 status=passed/failed/not_run、summary，可附项目相对 path、测试当时的 sha256 和相对 test_dir。'
+            'checks 无原始回执关联时只作为声明，不能把登记等同验收。两个命令不需要或接受数据库路径、会话ID、口令。'
             '仅本轮有效；不能枚举环境或打印桥凭据。若调用失败如实记录，不伪称已改标题或已登记。')
 
 

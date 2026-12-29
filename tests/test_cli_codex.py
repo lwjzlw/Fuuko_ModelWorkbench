@@ -52,6 +52,7 @@ for line in sys.stdin:
  if method=='initialized': continue
  if method in ('thread/start','thread/resume'): result={'thread':{'id':value['params'].get('threadId',os.environ.get('MW_TEST_THREAD','thread-one'))}}
  if method=='model/list': result={'data':[{'id':'declared-model','model':'declared-model','displayName':'Declared model','isDefault':True,'supportedReasoningEfforts':[{'reasoningEffort':'high'},{'reasoningEffort':'ultra'}],'defaultReasoningEffort':'high'}],'nextCursor':None}
+ if method=='thread/read': result={'thread':{'id':value['params']['threadId'],'name':'Manual' if scenario=='named' else None}}
  if method=='skills/list':
   skill={'name':'fixture','enabled':True,'scope':'repo','path':'/fixture/SKILL.md'}
   skills=[skill,skill] if scenario=='ambiguous' else [skill,dict(skill,name='disabled',enabled=False)]
@@ -145,6 +146,29 @@ class CodexTests(unittest.TestCase):
         if kwargs.get('inbox') is not None:
             kwargs['inbox'].events = self.events
         return cli.run(self.request,self.emit,self.item,**kwargs)
+
+    def test_name_new_host_wrapped_thread_without_turn_notes_or_resume_rename(self):
+        from turn_notes import TURN_NOTE_OPEN as begin, TURN_NOTE_CLOSE as end
+        original = (begin+'PRIVATE NOTES'+end)*2+'请核对表格单位。\n其他内容'
+        self.request['messages'][0]['content'] = original
+        for _ in range(2):
+            self.assertEqual(self.run_cli(),0,self.events)
+        named = [r['params'] for r in self.records() if r.get('method')=='thread/name/set']
+        self.assertEqual(named,[{'threadId':'thread-one','name':'MW · 核对表格单位'}])
+        self.assertEqual([r['params']['input'][0]['text'] for r in self.records()
+                          if r.get('method')=='turn/start'], [original, original])
+
+    def test_manual_thread_name_and_unsupported_metadata_are_preserved(self):
+        from turn_notes import TURN_NOTE_OPEN as begin, TURN_NOTE_CLOSE as end
+        from unittest.mock import Mock
+        blocks=[{'type':'text','text':begin+'private'+end+'token=secret'}]
+        rpc=Mock()
+        rpc.call.return_value={'thread':{'id':'session1','name':'Manual'}}
+        cli._name_new_mw_thread(rpc,'session1',blocks,{})
+        self.assertEqual(rpc.call.call_count,1)
+        rpc.call.side_effect=[{'thread':{'id':'session1'}},cli.RPCError('thread/name/set',{'code':-32601})]
+        cli._name_new_mw_thread(rpc,'session1',blocks,{})
+        self.assertEqual(rpc.call.call_args.args[1]['name'],'MW · 会话 · session1')
 
     def test_settings_roundtrip_unknown_rejected(self):
         self.assertEqual(cli.load_options(self.root)['effort'],'high')
@@ -266,7 +290,9 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(cli.load_conversation(self.request['data_dir'],self.chat,item=dict(self.item,id='two')),'id-two')
         self.assertEqual(cli.load_conversation(self.request['data_dir'],self.chat,item=dict(self.item,id='unknown')),None)
         self.assertEqual([r['method'] for r in self.records() if r.get('method','').startswith('thread/')],
-                         ['thread/start','thread/start','thread/resume','thread/resume'])
+                         ['thread/start','thread/start','thread/read','thread/name/set','thread/resume','thread/resume'])
+        self.assertEqual([r['params'] for r in self.records() if r.get('method')=='thread/name/set'],
+                         [{'threadId':'id-two','name':'MW · second'}])
 
     def test_legacy_split_chat_recovers_missing_prefix_once(self):
         self.setup_history()
@@ -307,6 +333,20 @@ class CodexTests(unittest.TestCase):
         self.assertNotIn('line-0-',past)
         self.assertNotIn('synthetic-hidden-example',past)
         self.assertEqual(past.count('[本轮参考结束]'),1)
+
+    def test_source_switch_warns_about_missing_corrections_without_sharing_them(self):
+        self.setup_history()
+        self.history_turn('one','terra','goal','id-one')
+        self.store.save_tools(self.request['assistant_message_id'], [
+            dict(name='user_followup',call_id='note-'+'a'*32,status='complete',
+                 arguments={'text':'WITHDRAWAL_CANARY','attachments':[{'name':'PRIVATE_FILE'}]},
+                 result={'ok':True,'result':{'delivered':True}})])
+        past=self.history_turn('two','sol','next','id-two')
+        self.assertIn('更正或撤回',past)
+        self.assertIn('问答卡',past)
+        self.assertNotIn('WITHDRAWAL_CANARY',past)
+        self.assertNotIn('PRIVATE_FILE',past)
+        self.assertTrue(any(e['type']=='status' and '更正或撤回' in e.get('text','') for e in self.events))
 
     def test_reset_and_resume_disabled_do_not_reintroduce_old_history(self):
         self.setup_history()

@@ -12,7 +12,7 @@
 约定：状态卡是唯一以“## 当前状态”开头的二级标题，放在标题和日期条目之间，就地替换；
 条目标题写成“## YYYY-MM-DD 主题”，新的在上；条目里可写一行“工作项：MW-WI-xxx”。
 按月归档仍用 status_archive.py（本工具的 normalize 会先解除它遇到多张卡时的停顿）。
-正文逐字保留：除批次标记行（<!-- name:start/end -->）和折叠时补的日期标题外不改写内容，
+归档时按目录调整相对链接。状态卡正文逐字保留：除批次标记行（<!-- name:start/end -->）和折叠时补的日期标题外不改写内容，
 写入前核对“非空行多重集合”不丢不增。
 """
 from __future__ import annotations
@@ -185,7 +185,7 @@ def archive_log(path, keep=8):
     moved, kept = {}, []
     for i, section in enumerate(sections):
         if sa.month_of(section) and i not in keep_ids:
-            moved.setdefault(sa.month_of(section), []).append(section)
+            moved.setdefault(sa.month_of(section), []).append(sa.archive_links(section))
         else:
             kept.append(section)
     archives = {}
@@ -195,13 +195,14 @@ def archive_log(path, keep=8):
         merged = old + [s for s in items if s not in old]
         merged.sort(key=lambda s: sa.DATE.search(sa.heading(s)).group(0))
         archives[target] = f'# {path.stem} 归档 {month}\n\n' + ''.join(merged)
-    note = (f'> 较早条目按月原文归档在 archive/{path.stem}-YYYY-MM.md（status_tool.py archive-log 生成）。\n\n'
+    note = (f'> 较早条目按月归档在 archive/{path.stem}-YYYY-MM.md（status_tool.py archive-log 生成）。\n\n'
             if archives else '')
-    if note and note.strip() not in preamble:
+    if note and f'archive/{path.stem}-YYYY-MM.md（status_tool.py archive-log 生成）' not in preamble:
         preamble = preamble.rstrip('\n') + '\n\n' + note
     new = join(preamble, kept)
     pool = [new] + list(archives.values())
-    lost = [sa.heading(s) for s in sections if sum(t.count(s) for t in pool) != 1]
+    expected = kept + [s for batch in moved.values() for s in batch]
+    lost = [sa.heading(s) for s in expected if sum(t.count(s) for t in pool) != 1]
     return {'path': path, 'new': new, 'archives': archives, 'lost': lost,
             'summary': {'chars_before': len(original), 'chars_after': len(new),
                         'kept': [sa.heading(s) for s in kept],
@@ -220,7 +221,12 @@ def _entries(project):
             files += [(log.stem, p) for p in sorted((records / 'archive').glob(log.stem + '-????-??.md'))]
     for source, path in files:
         if not path.exists(): continue
-        for section in sa.split_sections(read(path))[1]:
+        content = ''.join(line for line, prose in sa.markdown_lines(read(path)) if prose)
+        if source != 'status':
+            # Some append-only logs used dated H3 entries. Index them without
+            # promoting every subheading or changing the archival boundary.
+            content = re.sub(r'(?m)^### (?=\d{4}-\d{2}-\d{2}(?:\s|$))', '## ', content)
+        for section in sa.split_sections(content)[1]:
             tags = WORK_ITEM_LINE.search(section)
             yield source, path, sa.heading(section), WORK_ITEM_ID.findall(tags.group(1)) if tags else []
 

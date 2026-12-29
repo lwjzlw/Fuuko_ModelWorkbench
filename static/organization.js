@@ -1,7 +1,7 @@
 ﻿"use strict";
 // Organization metadata only: never mutate messages, chat_links or model context.
 (() => {
-const names={all:'全部',active:'进行中',waiting:'等待外部',blocked:'阻塞',triage:'待分诊',done:'已完成',archived:'归档',unclassified:'未分类'},states=Object.entries(names).filter(([k])=>!['all','archived','unclassified'].includes(k));
+const names={all:'全部',active:'进行中',waiting:'待跟进',blocked:'阻塞',triage:'待分诊',done:'已完成',archived:'归档',unclassified:'未分类'},states=Object.entries(names).filter(([k])=>!['all','archived','unclassified'].includes(k));
 const v={mode:'all',project:'',q:'',rows:[],next:null,serial:0,item:null,data:null,dirty:false,busy:false,pending:null};
 const dialog=el('dialog','organization-dialog'),head=el('div','org-header'),title=el('h2','','工作总览'),nav=el('nav','org-nav'),body=el('div','org-body');dialog.id='organizationDialog';title.id='organizationTitle';dialog.setAttribute('aria-labelledby',title.id);nav.setAttribute('aria-label','整理视图');head.append(title,button('关闭','close',()=>leave(()=>dialog.close()),'secondary-button'));dialog.append(head,nav,body);document.body.append(dialog);
 const trigger=button('工作总览','folder',()=>run(overview),'organization-trigger');trigger.id='openOrganization';$('newChat').after(trigger);
@@ -39,9 +39,48 @@ async function saving(form,fn){if(v.busy)return;v.busy=true;const buttons=[...di
 async function compare(id){if(!id)return;const d=await api('/api/work-item?'+new URLSearchParams({id})),box=el('details','org-audit');box.open=true;box.append(el('summary','','服务器当前记录（只读对照，本地输入未替换）'),el('pre','',JSON.stringify(d.item,null,2)));body.prepend(box);}
 async function create(projectId,chat=null){mount(chat?'为会话新建工作项':'新建工作项');tabs();const form=el('form','org-editor'),project=field(form,'所属项目','project_id','','select');projectOptions(project,false,projectId||state.project?.id||state.allProjects[0]?.id||'');if(chat)project.disabled=true;itemFields(form,{title:chat?.title||'',kind:'task',state:'triage'});dirty(form);const submit=el('button','primary-button','创建工作项');submit.type='submit';form.append(submit);body.append(form);form.addEventListener('submit',e=>{e.preventDefault();saving(form,async()=>{const {item}=await api('/api/work-items',{project_id:project.value,...values(form)});v.dirty=false;if(chat){try{await api('/api/work-item/chat',{id:item.id,revision:item.revision,chat_id:chat.id});}catch(e){await detail(item.id);error(new Error('工作项已创建，但会话关联未成功：'+e.message));return;}}await detail(item.id);});});}
 async function detail(id){if(v.dirty)return leave(()=>detail(id));mount('工作项');tabs();body.append(note('正在读取工作项…','org-loading'));const serial=v.serial;try{const data=await api('/api/work-item?'+new URLSearchParams({id}));if(serial!==v.serial||!dialog.open)return;v.item=data.item;v.data=data;renderDetail(data);}catch(e){if(serial===v.serial)body.replaceChildren(errorBox(e,()=>detail(id)));}}
+function closeoutCheck(check,field){
+  const status=({passed:'声明通过',failed:'失败',not_run:'未运行'})[check.status]||check.status;
+  field([status,check.verification_label||'声明/未核验'].join(' / '),check.summary);
+  if(check.path){
+    const source=check.command_sha256?'命令前后':'所报';
+    const version=({matched:'文件与'+source+'哈希一致',stale:'版次已过期'})[check.version_status]||'当前版次未核实';
+    field((check.scope==='development_copy'?'开发副本文件':'声明目标')+' · '+version,check.path);
+    field('命令前后 SHA-256',check.command_sha256);
+    if(check.sha256!==check.command_sha256)field('所报 SHA-256',check.sha256);
+  }
+  field('声明测试目录',check.test_dir);
+  if(check.message_id&&check.call_id)field('回执',check.message_id+' / '+check.call_id);
+}
+function closeoutHistory(item){
+  const box=el('details','org-closeouts'),records=el('div');
+  box.append(el('summary','','近期收尾与版次'),records);
+  let generation=0;
+  box.addEventListener('toggle',async()=>{
+    const current=++generation;
+    if(!box.open)return;
+    records.replaceChildren(note('正在核对最近 12 条记录…'));
+    try{
+      const {goal}=await api('/api/work-goal?'+new URLSearchParams({id:item.id,versions:'1'}));
+      if(current!==generation||!box.isConnected)return;
+      records.replaceChildren();
+      if(!goal.closeouts.length)records.append(note('尚无收尾记录。'));
+      else records.append(note('回执和版次无法证明实际测试覆盖或用户验收。'));
+      for(const row of goal.closeouts){
+        const block=el('article','org-item');
+        block.append(el('strong','',row.summary),note(row.created_at));
+        const field=(label,value)=>{if(value)block.append(note(label+' · '+value));};
+        for(const check of row.checks)closeoutCheck(check,field);
+        field('限制',row.limitations?.join('\n'));
+        records.append(block);
+      }
+    }catch(error){if(current===generation)records.replaceChildren(errorBox(error));}
+  });
+  return box;
+}
 function renderDetail(data){body.replaceChildren();const {item}=data;title.textContent=item.title;body.append(note(item.project_name+' · 修订 '+item.revision+' · '+(item.archived?'已归档':'未归档')));const form=el('form','org-editor');form.id='organizationItemForm';itemFields(form,item);dirty(form);const submit=el('button','primary-button','保存工作项');submit.type='submit';form.append(submit);body.append(form);form.addEventListener('submit',e=>{e.preventDefault();saving(form,async()=>{await api('/api/work-item/update',{id:item.id,revision:item.revision,...values(form)});v.dirty=false;await detail(item.id);});});const a=el('div','org-actions');a.append(action(item.archived?'恢复工作项':'归档工作项',()=>mutate('/api/work-item/update',{archived:!item.archived})),action('刷新工作项',()=>leave(()=>detail(item.id))),action('为此工作项新建会话',()=>startNew(item)),action('关联会话',()=>leave(()=>chatPicker(item))));body.append(a,note(item.evidence_label||'未登记证据'));
 const chats=section('关联会话（不改变接续 / branch 关系）');if(!data.chats.length)chats.append(note('尚未关联会话。'));for(const chat of data.chats){const row=el('div','org-reference');row.append(el('strong','',(chat.primary?'主会话：':'')+(chat.title||chat.id)),action('打开会话',()=>openChat(chat.id)));if(!chat.primary)row.append(action('设为主会话',()=>mutate('/api/work-item/chat',{chat_id:chat.id,primary:true})));row.append(action('移除关联',()=>mutate('/api/work-item/chat',{chat_id:chat.id,remove:true})));chats.append(row);}body.append(chats);
-const refs=section('证据 / 产物 / 运行引用');const evidence=data.evidence.filter(e=>!e.deleted);if(!evidence.length)refs.append(note('未登记证据。'));for(const ref of evidence)refs.append(evidenceRow(ref,item,true));refs.append(action('登记引用',()=>leave(()=>reference(item,null,data.chats))));body.append(refs,delegations(data.delegations));const history=section('审计记录（最新在前）');for(const [i,event] of data.history.entries()){const n=el('details','org-audit');n.append(el('summary','',event.operation+' · 修订 '+event.revision+' · '+event.created_at),el('h4','','变更前 before'),el('pre','',JSON.stringify(event.before,null,2)),el('h4','','变更后 after'),el('pre','',JSON.stringify(event.after,null,2)));if(i===0&&event.can_undo)n.append(action('撤销最新事件',()=>mutate('/api/work-item/undo',{event_id:event.id})));history.append(n);}body.append(history);}
+const refs=section('证据 / 产物 / 运行引用');const evidence=data.evidence.filter(e=>!e.deleted);if(!evidence.length)refs.append(note('未登记证据。'));for(const ref of evidence)refs.append(evidenceRow(ref,item,true));refs.append(action('登记引用',()=>leave(()=>reference(item,null,data.chats))));body.append(refs,delegations(data.delegations),closeoutHistory(item));const history=section('审计记录（最新在前）');for(const [i,event] of data.history.entries()){const n=el('details','org-audit');n.append(el('summary','',event.operation+' · 修订 '+event.revision+' · '+event.created_at),el('h4','','变更前 before'),el('pre','',JSON.stringify(event.before,null,2)),el('h4','','变更后 after'),el('pre','',JSON.stringify(event.after,null,2)));if(i===0&&event.can_undo)n.append(action('撤销最新事件',()=>mutate('/api/work-item/undo',{event_id:event.id})));history.append(n);}body.append(history);}
 async function mutate(route,changes){if(v.dirty){toast('请先保存编辑或刷新放弃编辑，再操作关联、归档或撤销。');return;}const item=v.item;if(!item)return;await saving(body,async()=>{await api(route,{id:item.id,revision:item.revision,...changes});await detail(item.id);});}
 function evidenceRow(ref,item,editable=false){const row=el('div','org-reference');row.dataset.evidenceId=ref.id;row.append(el('strong','',ref.title),el('code','org-path',ref.path),note(({evidence:'证据',artifact:'产物',run:'运行'}[ref.kind]||ref.kind)+' · '+({unverified:'未核验',verified:'用户标记核验通过（登记不等于验证）',failed:'核验失败'}[ref.verification]||ref.verification)));if(ref.note)row.append(note(ref.note));if(ref.run_id)row.append(note('运行引用：'+ref.run_id+'（未核实真实性）'));if(ref.chat_id||ref.message_id)row.append(note('会话 / 消息引用：'+[ref.chat_id,ref.message_id].filter(Boolean).join(' / ')));row.append(action('复制路径',()=>copyText(ref.path)),action('打开路径',()=>api('/api/open',{project_id:item.project_id,path:ref.path,action:'open'})));if(editable)row.append(action('编辑引用',()=>leave(()=>reference(item,ref,v.data.chats))),action('移除引用',()=>mutate('/api/work-item/evidence',{evidence_id:ref.id,remove:true})));return row;}
 function reference(item,ref,chats){mount(ref?'编辑引用':'登记引用');v.item=item;nav.append(action('返回工作项',()=>leave(()=>detail(item.id))));const form=el('form','org-editor');field(form,'引用标题','title',ref?.title||'','input',null,200).required=true;field(form,'项目相对路径（不能绝对路径或 ../）','path',ref?.path||'','input',null,2000).required=true;field(form,'类型','kind',ref?.kind||'evidence','select',[['evidence','证据'],['artifact','产物'],['run','运行']]);field(form,'核验标记（默认未核验；登记不等于真实核验）','verification',ref?.verification||'unverified','select',[['unverified','未核验'],['verified','用户标记核验通过'],['failed','核验失败']]);field(form,'说明 / 核验依据','note',ref?.note||'','textarea',null,4000);field(form,'已关联会话（可选）','chat_id',ref?.chat_id||'','select',[['','不引用会话'],...chats.map(c=>[c.id,c.title||c.id])]);field(form,'消息 ID（须属于所选已关联会话，可选）','message_id',ref?.message_id||'');field(form,'运行 ID（32位十六进制，只登记不查真实性）','run_id',ref?.run_id||'');dirty(form);const submit=el('button','primary-button','保存引用');submit.type='submit';form.append(submit);body.append(form);form.addEventListener('submit',e=>{e.preventDefault();saving(form,async()=>{await api('/api/work-item/evidence',{id:item.id,revision:item.revision,...(ref?{evidence_id:ref.id}:{}),...Object.fromEntries(new FormData(form))});v.dirty=false;await detail(item.id);});});}
@@ -69,5 +108,5 @@ function navigation(){if(!state.chat){toast('请先打开会话。');return;}mou
 // Run completion can arrive after the final render or during a same-chat reload.
 // Replace the pending lookup immediately so a stale response cannot leave it stuck.
 function invalidateChat(id){if(state.chat?.id===id)return refreshCurrent(true);if(lookup.key===id){lookup.key=null;lookup.serial++;lookup.promise=null;}}
-window.MWOrganization={openOverview:overview,openItem:detail,openProjects:projects,openNavigation:navigation,contextChanged,chatCreated,explicitHeadings,invalidateChat};contextChanged();
+window.MWOrganization={closeoutCheck,openOverview:overview,openItem:detail,openProjects:projects,openNavigation:navigation,contextChanged,chatCreated,explicitHeadings,invalidateChat};contextChanged();
 })();

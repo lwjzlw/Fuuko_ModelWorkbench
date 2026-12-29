@@ -31,6 +31,21 @@ class StatusArchiveTests(unittest.TestCase):
         status_archive.apply(result, self.backup)
         return result
 
+    def test_relative_links_follow_the_month_file_exactly_once(self):
+        source = '# P\n\n## 2026-11-04 更新\n\n## 2026-11-02 旧\n\n'
+        literal = '`[例](work/a)` [本页](#part) [网址](https://host/) [本机](D:/f) [根](/path)\n~~~\n[例](work/a)\n~~~\n'
+        (self.project / 'STATUS.md').write_text(source + '[报告](work/a.md#end) ![图](../p.png)\n' + literal, encoding='utf8')
+        for _ in range(2):
+            result = self.run_once(keep=1)
+            self.assertIn('[报告](../work/a.md#end) ![图](../../p.png)\n' + literal, result['archives']['2026-11'])
+
+    def test_rebase_keeps_code_and_understands_links_with_parentheses(self):
+        text = '[报告](work/a(b).md) [图](<work/图 (2).png>) [web](<https://host/>)\n'
+        code = '~~~\n## 2026-10-01 样例\n[a](./a)\n~~~\n'
+        self.assertEqual(status_archive.archive_links(text + code),
+                         '[报告](../work/a(b).md) [图](<../work/图 (2).png>) [web](<https://host/>)\n' + code)
+        self.assertEqual(status_archive.split_sections(text + code), (text + code, []))
+
     def test_dry_run_writes_nothing(self):
         status_archive.plan(self.project, 2)
         self.assertEqual((self.project / 'STATUS.md').read_text(encoding='utf-8'), SAMPLE)

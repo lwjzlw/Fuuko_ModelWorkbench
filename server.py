@@ -124,7 +124,7 @@ class RunOutcome:
     """What one worker reported, filled in while its journal is read and used when the run is settled."""
     __slots__ = ('final', 'error', 'termination_code', 'native_state', 'usage_records',
                  'auxiliary_usage_records', 'usage_steps', 'compaction_usage_steps',
-                 'request_events', 'error_stage', 'error_code', 'error_http_status')
+                 'request_events', 'pending_meter', 'error_stage', 'error_code', 'error_http_status')
 
     def __init__(self):
         self.final = None
@@ -138,6 +138,7 @@ class RunOutcome:
         # Source health (2026-12-06): terminal request outcomes and the worker's
         # own error classification; content-free, used once when the run settles.
         self.request_events = []
+        self.pending_meter = None
         self.error_stage = ''
         self.error_code = ''
         self.error_http_status = None
@@ -1388,6 +1389,11 @@ class Workbench(TeamRuntimeMixin):
         if not isinstance(event, dict):
             return False
         kind = event.get('type')
+        if kind == 'status' and isinstance(event.get('context_checkpoint'), dict):
+            try:
+                self.economy.checkpoint(run['id'], event['context_checkpoint'].get('count'))
+            except (ValueError, sqlite3.Error, OverflowError):
+                run['economy_missing'] = True
         if kind in ('usage', 'compaction_usage', 'result'):
             self.team_usage_event(run, request, event)
             try:
@@ -1426,7 +1432,7 @@ class Workbench(TeamRuntimeMixin):
             auxiliary = kind == 'compaction_usage'
             step = event.get('sequence') if auxiliary else event.get('step')
             seen = outcome.compaction_usage_steps if auxiliary else outcome.usage_steps
-            if type(step) is not int or not 1 <= step <= 1024 or step in seen:
+            if type(step) is not int or not 1 <= step <= 2**53 - 1 or step in seen:
                 return True
             seen.add(step)
             record = normalize_usage(event.get('raw'), event.get('protocol'))
@@ -1435,6 +1441,7 @@ class Workbench(TeamRuntimeMixin):
                 outcome.auxiliary_usage_records.append(record)
             else:
                 outcome.usage_records.append(record)
+                outcome.pending_meter = None
             # Keep ordinary usage_seq offsets stable in saved records.
             combined_usage = outcome.usage_records + outcome.auxiliary_usage_records
             summary = summarize_usages(combined_usage)
@@ -1468,6 +1475,10 @@ class Workbench(TeamRuntimeMixin):
                 event = clean_event(event.get('event'))
             except (ValueError, TypeError):
                 return True
+            if event['stage'] == 'start':
+                # Only a native transport attempt can open a gap. Summary
+                # receipts never close it, and pre-launch errors never open it.
+                outcome.pending_meter = (event['request_seq'], event['attempt'])
             if event['stage'] in ('complete', 'error'):
                 outcome.request_events.append(event)
                 del outcome.request_events[:-20]
@@ -1767,6 +1778,17 @@ class Workbench(TeamRuntimeMixin):
                 if request.get('team_context'):
                     run.update(error_code=outcome.error_code, error_stage=outcome.error_stage,
                                error_http_status=outcome.error_http_status)
+                if status != 'complete' and outcome.pending_meter is not None:
+                    # An interrupted request can have been billed even if
+                    # earlier summaries are the only receipts we retained.
+                    seq, attempt = outcome.pending_meter
+                    gap = dict(type='usage', event_id=f'unreported:{seq}:{attempt}',
+                               raw={}, usage_missing=True)
+                    self.team_usage_event(run, request, gap)
+                    try:
+                        self.economy.observe(run['id'], gap)
+                    except (ValueError, sqlite3.Error, OverflowError):
+                        run['economy_missing'] = True
                 try:
                     self.economy.finish(run['id'],status,incomplete=run.get('economy_missing',False))
                 except (ValueError, sqlite3.Error, OverflowError):
@@ -3158,6 +3180,8 @@ class Handler(BaseHTTPRequestHandler):
                                   if c.get('origin','human') != 'delegation' and bool(c.get('subagent')) == agents]}
             elif route.path == '/api/delegations':
                 data = {'delegations': self.app.delegations.list_for_chat(q.get('chat_id'))}
+            elif route.path == '/api/auxiliary-index':
+                data = {'rows': auxiliary_chats.index(self.app, q.get('project_id'))}
             elif route.path == '/api/auxiliary-chats':
                 data = {'rows': auxiliary_chats.list_for_chat(self.app.store, q.get('chat_id'))}
             elif route.path == '/api/team/economy':
@@ -3669,6 +3693,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class WorkbenchHTTPServer(ThreadingHTTPServer):
+    # Concurrent WebViews can fill the stdlib's five pending slots before accept
+    # runs again. Buffer short loopback bursts without retrying mutations.
+    request_queue_size = max(64, ThreadingHTTPServer.request_queue_size)
+
     # Windows SO_REUSEADDR can bind over another local listener, routing authenticated
     # requests unpredictably. The old listener must be gone before a hot restart.
     if os.name == 'nt':

@@ -2,8 +2,8 @@
 
 A goal is an existing organization item; a workstream groups goals by the item's
 ``workstream`` title. Assistant closeouts update the goal (next step, pending,
-state); only the user marks a goal accepted (done). Metadata only: no project
-files are read except the optional status/work_items.json import.
+state); only the user marks a goal accepted (done). Project files are read
+only for explicit version checks or the optional status/work_items.json import.
 """
 from __future__ import annotations
 
@@ -12,7 +12,10 @@ import json
 from pathlib import Path
 import uuid
 
+import work_review
+
 from organization_store import OrganizationError, identity, keys, now, text
+from session_closeout import CHECK_DETAILS, VersionCheck, followup_preview, pending_lines, wait_type
 
 STEP_STATES = ('pending', 'active', 'done', 'blocked')
 FLAT_GOAL_LIMIT = 8      # More substantive goals than this (or any workstream) → workstream board.
@@ -33,7 +36,7 @@ def ensure_schema(db):
     db.execute('CREATE INDEX IF NOT EXISTS organization_steps_item ON organization_steps(item_id, position)')
 
 
-def _closeout_rows(db, item_ids, per_item=1):
+def _closeout_rows(db, item_ids, per_item=1, *, versions=None):
     if not item_ids or db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_closeouts'").fetchone() is None:
         return {}
     result = {}
@@ -49,9 +52,16 @@ def _closeout_rows(db, item_ids, per_item=1):
         bucket.append({'id': row['id'], 'chat_id': row['chat_id'], 'category': row['category'], 'created_at': row['created_at'],
                        'provider': row['provider'], 'model': row['model'],
                        'summary': payload.get('summary', ''), 'pending': payload.get('pending', []),
+                       'waiting_for': payload.get('waiting_for'), 'valid_through': payload.get('valid_through'), 'limitations': payload.get('limitations', []),
                        'next_action': payload.get('next_action', ''), 'changes': len(payload.get('changes', [])),
                        'checks': [{'status': c.get('status'), 'summary': c.get('summary', '')} for c in payload.get('checks', []) if isinstance(c, dict)],
                        'activation': payload.get('activation', '')})
+        if versions is not None:
+            record = bucket[-1]
+            record['project_id'] = row['project_id']
+            record['checks'] = [{k:c[k] for k in CHECK_DETAILS if k in c}
+                                for c in payload.get('checks', []) if isinstance(c, dict)]
+            versions.annotate(record)
     return result
 
 
@@ -80,13 +90,16 @@ def _chats(db, item_ids, limit=MAX_CHATS_IN_TREE):
 
 
 def _attention(goal):
-    """'you' when something waits on the user, 'review' when finished work awaits acceptance."""
+    """Only a current, explicit request can identify who is expected to act."""
     if goal['state'] == 'done' or goal['archived']:
         return None
     latest = goal.get('latest')
-    if goal['state'] in ('waiting', 'blocked') or goal['waiting_on'] or (latest and latest['pending']):
-        return 'you'
-    if latest and (latest['changes'] or latest['checks']):
+    if goal['state'] in ('waiting', 'blocked') or goal['waiting_on']:
+        return wait_type(goal)
+    states = {c['status'] for c in (latest or {}).get('checks', [])}
+    if 'failed' in states or 'not_run' in states:
+        return 'failed' if 'failed' in states else 'verify'
+    if latest and not latest['pending'] and (latest['changes'] or 'passed' in states):
         return 'review'
     return None
 
@@ -103,12 +116,14 @@ def _goal(row, closeouts, steps, chats):
                               ([goal['latest']['created_at']] if goal['latest'] else []))
     goal['substantive'] = bool(goal['workstream'] or goal['state'] != 'triage' or goal['next_action'] or goal['waiting_on']
                                or goal['steps'] or goal['latest'] or len(goal['chats']) > 1)
+    goal.update(followup_preview(goal))
     goal['attention'] = _attention(goal)
+    work_review.apply_time(goal)
     return goal
 
 
 def _sort_goals(goals):
-    rank = {'you': 0, 'review': 1, None: 2}
+    rank = {'you': 0, 'user': 0, 'external': 0, 'failed': 0, 'verify': 0, 'review': 1, None: 2}
     newest = sorted(goals, key=lambda g: g['activity_at'], reverse=True)
     return sorted(newest, key=lambda g: (g['state'] == 'done', rank[g['attention']]))
 
@@ -162,6 +177,7 @@ class WorkTree:
             open_goals = [g for g in stream['goals'] if g['state'] != 'done']
             stream['counts'] = {'goals': len(stream['goals']), 'open': len(open_goals), 'done': len(stream['goals']) - len(open_goals),
                                 'you': sum(g['attention'] == 'you' for g in stream['goals']),
+                                **{k: sum(g['attention'] == k for g in stream['goals']) for k in ('user','external','failed','verify')},
                                 'review': sum(g['attention'] == 'review' for g in stream['goals'])}
             stream['activity_at'] = max([g['activity_at'] for g in stream['goals']] or [stream.get('updated_at', '')])
         mode = 'workstreams' if workstreams or len(substantive) > FLAT_GOAL_LIMIT else 'flat'
@@ -178,16 +194,17 @@ class WorkTree:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=ATTENTION_DAYS)).isoformat()
         rows = []
         for goal in goals:
-            if not goal['attention'] or not goal['substantive'] or (goal['attention'] != 'you' and goal['activity_at'] < cutoff):
+            if not goal['attention'] or not goal['substantive'] or (goal['attention'] == 'review' and goal['activity_at'] < cutoff):
                 continue
             rows.append({'id': goal['id'], 'project_id': goal['project_id'],
                          'project_name': project_name or (names or {}).get(goal['project_id'], ''),
                          'title': goal['title'], 'revision': goal['revision'], 'attention': goal['attention'],
                          'state': goal['state'], 'workstream': goal['workstream'], 'next_action': goal['next_action'],
+                         'wait_origin': goal['wait_origin'], 'check_counts': goal['check_counts'],
                          'waiting_on': goal['waiting_on'], 'latest': goal['latest'], 'progress': goal['progress'],
                          'chat_id': goal['chats'][0]['id'] if goal['chats'] else None, 'activity_at': goal['activity_at']})
         rows.sort(key=lambda r: r['activity_at'], reverse=True)
-        rows.sort(key=lambda r: r['attention'] != 'you')
+        rows.sort(key=lambda r: r['attention'] == 'review')
         return rows
 
     def inbox(self, project_id=None, limit=40):
@@ -199,11 +216,12 @@ class WorkTree:
         rows = self._inbox_from(goals, names=names)
         return {'items': rows[:limit], 'total': len(rows)}
 
-    def goal(self, item_id, closeout_limit=12):
+    def goal(self, item_id, closeout_limit=12, *, versions=False):
         item_id = identity(item_id)
         with self.org.connection() as db:
             row = self.org.row(db, item_id)
-            closeouts = _closeout_rows(db, [item_id], closeout_limit)
+            closeouts = _closeout_rows(db, [item_id], closeout_limit,
+                                       versions=VersionCheck(self.store,db) if versions else None)
             goal = _goal(row, closeouts, _steps(db, [item_id]), _chats(db, [item_id], limit=0))
             goal['closeouts'] = closeouts.get(item_id, [])
             goal['project_name'] = db.execute('SELECT name FROM projects WHERE id=?', (row['project_id'],)).fetchone()[0]
@@ -371,17 +389,21 @@ class WorkTree:
     def apply_closeout(self, item_id, payload, *, db=None):
         """Assistant closeout → goal next step / pending / state. Never marks a goal done."""
         def apply(db, row):
-            pending = [p for p in payload.get('pending', []) if isinstance(p, str) and p.strip()]
-            values = {'waiting_on': '；'.join(pending)[:2000]}
+            previous = db.execute('SELECT payload FROM task_closeouts WHERE item_id=? ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 1', (item_id,)).fetchone()
+            prior = json.loads(previous['payload']) if previous else {}
+            carried = '；'.join(pending_lines(prior))[:2000]
+            manual = (row['state'] == 'blocked' or (row['waiting_on'] and row['waiting_on'] != carried)
+                      or (row['state'] == 'waiting' and not carried))
+            values = {}
+            if not manual:
+                pending = pending_lines(payload)
+                values.update(waiting_on='；'.join(pending)[:2000], state='waiting' if pending else 'active')
             if payload.get('next_action', '').strip():
                 values['next_action'] = payload['next_action'].strip()[:4000]
-            elif row['next_action']:
-                previous = db.execute('SELECT payload FROM task_closeouts WHERE item_id=? ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 1', (item_id,)).fetchone()
-                if previous and row['next_action'] == json.loads(previous['payload']).get('next_action'):
-                    values['next_action'] = ''
-            if row['state'] in ('triage', 'active', 'waiting', 'done'):
-                values['state'] = 'waiting' if pending else 'active'
-            db.execute('UPDATE organization_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE id=?', (*values.values(), row['id']))
+            elif row['next_action'] and row['next_action'] == prior.get('next_action', '')[:4000]:
+                values['next_action'] = ''
+            if values:
+                db.execute('UPDATE organization_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE id=?', (*values.values(), row['id']))
         return self._audited(item_id, None, 'closeout', apply, actor='assistant', db=db)
 
 
@@ -400,8 +422,8 @@ def http_get(app, path, raw_query):
     if path == '/api/work-inbox':
         keys(q, {'project_id'})
         return tree.inbox(q.get('project_id') or None)
-    keys(q, {'id'}, {'id'})
-    return tree.goal(q['id'])
+    keys(q, {'id','versions'}, {'id'})
+    return tree.goal(q['id'], versions=q.get('versions')=='1')
 
 
 def http_post(app, path, body):

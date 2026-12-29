@@ -436,6 +436,21 @@ def broker_main(config):
         httpd.shutdown(); httpd.server_close(); thread.join(timeout=5); persist()
 
 
+def worker_outcome(run):
+    # The temporary database and event journal are removed after each run.
+    # Keep a closed set of host diagnostics, never raw error text or provider codes.
+    process = run['process']
+    result = {'role':'child' if run.get('parent_run_id') else 'parent',
+              'pid':process.pid, 'exit_code':process.poll()}
+    if run.get('status') == 'error':
+        event = next((e for e in reversed(run.get('events', [])) if e.get('type') == 'error'), {})
+        stage, code = event.get('stage'), event.get('code')
+        result['error_stage'] = stage if stage in ('execution','model','local_worker','input','worker_unsettled') else 'other'
+        result['error_code'] = code if code in ('input_boundary_unreadable','local_failure','validation','task_timeout',
+                                                'step_limit','tree_budget','connection_reset','connection_closed') else 'other'
+    return result
+
+
 def parse_answer(text):
     try:
         text = text.strip()
@@ -645,9 +660,8 @@ def evaluate(out, *, dry_run=False, provider=None, model=None, data_dir=None, ma
                 if broker.stdout:broker.stdout.close()
             report['owned_processes_remaining']=sum(bool(run.get('process') and run['process'].poll() is None)
                 for run in app.runs.values()) if app is not None else 0
-            report['worker_processes']=[{'role':'child' if run.get('parent_run_id') else 'parent',
-                'pid':run['process'].pid,'exit_code':run['process'].poll()}
-                for run in app.runs.values() if run.get('process')] if app is not None else []
+            report['worker_processes']=[worker_outcome(run) for run in app.runs.values()
+                if run.get('process')] if app is not None else []
             if (out/'broker.json').exists():
                 broker_report=json.loads((out/'broker.json').read_text(encoding='utf-8'))
                 report['model_requests']=len(broker_report['calls'])

@@ -386,6 +386,56 @@ class InputBoundaryTests(unittest.TestCase):
         self.assertEqual([n['text'] for n in notes], ['final correction'])
         self.assertFalse(self.run['inputs'][0]['consumed'])
 
+    def test_boundary_sharing_conflict_reads_same_decision_and_preserves_correction(self):
+        request = dict(interactive=True, run_id=self.run_id, data_dir=str(self.app.data_dir), native_input_boundary=True)
+        self.app.run_input({'run_id': self.run_id, 'text': 'final correction'})
+        pauses, reads = [], []
+        inbox = worker.Inbox(request, sleep=pauses.append)
+        read = Path.read_text
+
+        def busy(path, *args, **kwargs):
+            if path.parent.name == 'input-boundary':
+                reads.append(path)
+                if len(reads) <= 2:
+                    raise PermissionError(13, 'synthetic sharing violation')
+            return read(path, *args, **kwargs)
+
+        with patch.object(worker, 'emit', side_effect=self.event) as emit, patch.object(Path, 'read_text', busy):
+            notes = inbox.final_notes(True)
+        emit.assert_called_once()
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(len(set(reads)), 1)
+        self.assertEqual(len(pauses), 2)
+        self.assertEqual([n['text'] for n in notes], ['final correction'])
+        self.assertFalse(self.run['inputs'][0]['consumed'])
+
+    def test_boundary_persistent_denial_never_means_empty(self):
+        request = dict(interactive=True, run_id=self.run_id, data_dir=str(self.app.data_dir), native_input_boundary=True)
+        pauses = []
+        inbox = worker.Inbox(request, sleep=pauses.append)
+        with patch.object(worker, 'emit', side_effect=self.event) as emit, \
+                patch.object(Path, 'read_text', side_effect=PermissionError(13, 'secret path')), \
+                self.assertRaises(ToolError) as error:
+            inbox.final_notes(True)
+        emit.assert_called_once()
+        self.assertEqual(error.exception.code, 'input_boundary_unreadable')
+        self.assertNotIn('secret path', error.exception.message)
+        self.assertGreater(len(pauses), 0)
+        self.assertLessEqual(sum(pauses), 0.5)
+
+    def test_boundary_cancel_during_read_backoff_and_corrupt_data(self):
+        request = dict(interactive=True, run_id=self.run_id, data_dir=str(self.app.data_dir), native_input_boundary=True)
+        inbox = worker.Inbox(request, sleep=lambda _: (inbox.path / 'cancel').touch())
+        with patch.object(worker, 'emit', side_effect=self.event), \
+                patch.object(Path, 'read_text', return_value='{'), self.assertRaises(json.JSONDecodeError):
+            inbox.final_notes(True)
+        with patch.object(worker, 'emit', side_effect=self.event) as emit, \
+                patch.object(Path, 'read_text', side_effect=PermissionError(13, 'busy')), \
+                self.assertRaises(ToolError) as error:
+            inbox.final_notes(True)
+        emit.assert_called_once()
+        self.assertEqual(error.exception.code, 'cancelled')
+
     def test_journal_restores_delivery_and_ack_separately(self):
         note = self.app.run_input({'run_id': self.run_id, 'text': 'keep me'})
         journal = Path(self.temp.name) / 'events.jsonl'

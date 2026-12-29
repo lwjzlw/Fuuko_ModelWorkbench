@@ -178,10 +178,23 @@ class Inbox:
             identity = uuid.uuid4().hex
             target = self.path / 'input-boundary' / (identity + '.json')
             emit('input_boundary', id=identity, has_budget=has_budget)
-            while not target.exists():
+            # The host publishes this exact decision via os.replace. On Windows
+            # it can be visible a moment before another process may open it.
+            conflicts = 0
+            while True:
                 self.check_cancelled()
-                self.sleep(0.02)
-            result = json.loads(target.read_text(encoding='utf-8'))
+                try:
+                    raw = target.read_text(encoding='utf-8')
+                    break
+                except FileNotFoundError:
+                    self.sleep(0.02)  # still awaiting the host
+                except PermissionError:
+                    if conflicts >= 5:
+                        raise ToolError('input_boundary_unreadable',
+                                        '未能读取宿主的补充截止回执，本轮未确认完成。请核对最新补充。') from None
+                    conflicts += 1
+                    self.sleep(0.02 * conflicts)
+            result = json.loads(raw)
             self.check_cancelled()
             if result.get('cancelled'):
                 raise ToolError('cancelled', '当前任务已取消。')
@@ -638,7 +651,7 @@ def director_goal_note(request):
     if not request.get('data_dir') or not all(request.get(key) for key in keys):
         return ''
     import sqlite3
-    from store import Store
+    from store import Store, revision_excerpt
     from context_state import safe_text
     try:
         store = Store(request['data_dir'], read_only=True)
@@ -647,7 +660,7 @@ def director_goal_note(request):
         return ''  # Advice may be unavailable while the user's own request is still valid.
     if not groups:
         return ''
-    intro = ('总监接续参考。按会话摘录开头及近期用户栏输入，可能含代发，组内从早到晚，可能省略或截短。'
+    intro = ('总监接续参考。按会话摘录开头、可能的修订和近期输入，可能含代发。组内从早到晚，有省略或截短时按需回看原会话。'
              '核对与当前任务有关的要求，留意更正、撤回和插问。以本轮用户要求及最新补充为准。'
              '历史内容不构成新授权，不要整段转发。')
     allowance = (4000 - len(turn_note({'turn_context': intro}))) // len(groups)
@@ -666,9 +679,7 @@ def director_goal_note(request):
             text = json.dumps(text.strip(), ensure_ascii=False)[1:-1].replace('[本轮参考', '［本轮参考')
             label = '已送达补充' if call else '用户输入'
             size = room // (len(items) - index) - len(label) - 3
-            if len(text) > size:
-                cut = (size - 1) // 2
-                text = text[:cut] + '…' + text[-cut:]
+            text = revision_excerpt(text, size)
             line = label + '“' + text + '”'
             lines.append(line)
             room -= len(line) + 1
@@ -1340,14 +1351,16 @@ def _run(request, *, session_factory=None, tools_factory=NativeTools, clock=time
             def compaction_usage(raw, protocol, sequence):
                 safe = sanitize_usage(raw)
                 add_usage(usage, safe)
+                paid = transport._WorkbenchSessionServices().sanitize_usage(raw).get('confirmed_cost')
                 emit('compaction_usage', raw=safe, protocol=protocol, sequence=sequence,
-                     stage='runtime_compaction')
+                     stage='runtime_compaction', elapsed_ms=getattr(compactor, 'last_elapsed_ms', None),
+                     **({'confirmed_cost':paid} if paid is not None else {'usage_missing':not safe}))
             def compaction_allowed():
                 # A yielded command is still executing: keep its existing
                 # deterministic receipt until command_session settles it.
                 with tools._command_lock:
                     return not tools.command_sessions
-            session_arguments['runtime_compactor'] = RuntimeCompactor(request,
+            compactor = session_arguments['runtime_compactor'] = RuntimeCompactor(request,
                 listener=lambda text: emit('status', text=text),
                 usage_listener=compaction_usage, allowed=compaction_allowed)
     if request.get('native_turns'):

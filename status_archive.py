@@ -5,7 +5,7 @@ Usage (dry run by default; prints the plan as JSON):
     python status_archive.py <project_dir> --keep 5 --apply --backup-dir <backup_directory>
 
 Rules:
-- A section is a level-2 heading ("## ...") up to the next one. Text is moved verbatim.
+- A section is a level-2 heading ("## ...") up to the next one. Preserve text, rebasing relative Markdown links one level.
 - The first --keep dated sections (file order; the convention is newest on top) stay.
 - Sections without a YYYY-MM-DD date in the heading never move; they are reported as undated.
   An undated heading after the kept range stops archiving: it and everything below stay
@@ -29,10 +29,13 @@ DATE = re.compile(r'(\d{4})-(\d{2})-(\d{2})')
 
 def split_sections(text):
     """Return (preamble, [section_text, ...]); each section keeps its trailing newlines."""
-    parts = re.split(r'(?m)^(?=## )', text)
-    preamble = parts[0] if not parts[0].startswith('## ') else ''
-    sections = parts[1:] if preamble or not parts[0].startswith('## ') else parts
-    return preamble, [part if part.endswith('\n') else part + '\n' for part in sections]
+    parts = [[]]
+    for line, prose in markdown_lines(text):
+        if prose and line.startswith('## '):
+            parts.append([])
+        parts[-1].append(line)
+    sections = (''.join(lines) for lines in parts[1:])
+    return ''.join(parts[0]), [part if part.endswith('\n') else part + '\n' for part in sections]
 
 
 def heading(section):
@@ -46,6 +49,36 @@ def month_of(section):
 
 def read(path):
     return path.read_text(encoding='utf-8-sig').replace('\r\n', '\n')
+
+
+# Rebase only conventional inline link destinations. Leave literal examples,
+# URL schemes, drive paths, root paths, queries and same-document anchors alone.
+_INLINE = re.compile(
+    r'(?P<code>(?P<ticks>`+).*?(?P=ticks))|'
+    r'(?<!\\)(?P<prefix>\[[^\]\n]*\]\(\s*(?P<angle><)?)'
+    r'(?P<target>(?![a-zA-Z][\w+.-]*:|[/\\#?])'
+    r'(?(angle)[^<>\n]+(?=>)|(?:[^()\s<>]|\([^()\s]*\))+(?=[\s)])))')
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+
+
+def markdown_lines(text):
+    """Yield original lines with a flag excluding fences and indented code."""
+    fence = ''
+    for line in text.splitlines(keepends=True):
+        marker = _FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ''
+        elif marker:
+            fence = marker[1]
+        yield line, not (fence or marker or line.startswith(('    ', '\t')))
+
+
+def archive_links(text):
+    """Move Markdown one directory deeper without reading any link target."""
+    def rebase(m):
+        return m[0] if m['code'] else m['prefix'] + '../' + m['target']
+    return ''.join(_INLINE.sub(rebase, line) if prose else line for line, prose in markdown_lines(text))
 
 
 def plan(project, keep=5):
@@ -68,7 +101,7 @@ def plan(project, keep=5):
         elif dated_seen < keep:
             kept.append(section); dated_seen += 1
         else:
-            moved.setdefault(month, []).append(section)
+            moved.setdefault(month, []).append(archive_links(section))
     archives = {}
     folder = project / 'status'
     months = set(moved) | ({p.stem for p in folder.glob('????-??.md')} if folder.is_dir() else set())
@@ -80,7 +113,7 @@ def plan(project, keep=5):
         merged.sort(key=lambda s: (DATE.search(heading(s)) or DATE.search('0000-00-00')).group(0), reverse=True)
         archives[month] = merged
     title = (preamble.strip().splitlines() or ['# 项目'])[0].lstrip('# ').strip() or '项目'
-    index = [INDEX_HEADING, '', '旧条目按月原文归档，需要时按月份打开；本节由 status_archive.py 生成。', '']
+    index = [INDEX_HEADING, '', '旧条目按月归档，正文保留，相对链接按目录调整。本节由 status_archive.py 生成。', '']
     for month, items in archives.items():
         names = '；'.join(heading(s)[11:].strip()[:40] or heading(s)[:40] for s in items[:12])
         more = f'；另 {len(items) - 12} 条' if len(items) > 12 else ''
@@ -92,7 +125,8 @@ def plan(project, keep=5):
     rendered = {month: f'# {title} 归档 {month}\n\n' + ''.join(items) for month, items in archives.items()}
     # Verify: every original section appears exactly once across outputs.
     pool = [new_status] + list(rendered.values())
-    lost = [heading(s) for s in sections if sum(text.count(s) for text in pool) != 1]
+    expected = kept + [s for batch in moved.values() for s in batch]
+    lost = [heading(s) for s in expected if sum(text.count(s) for text in pool) != 1]
     return {'status': status, 'new_status': new_status, 'archives': rendered, 'lost': lost,
             'summary': {'status_chars_before': len(original), 'status_chars_after': len(new_status),
                         'kept': [heading(s) for s in kept], 'undated_kept': undated,

@@ -823,6 +823,9 @@ class TeamRoutes:
         if task.get('preferred_route'):
             preferred = [task['preferred_route'], *preferred]
         requested = task.get('required_capabilities') or []
+        def reviewed_tasks(economy):
+            return economy.get('reviewed_tasks', economy.get('reviewed')) or 0
+
         results = []
         for original in routes:
             if not original.get('allowed') or not original.get('available'):
@@ -860,11 +863,14 @@ class TeamRoutes:
             role = normalize_role(task.get('role', ''))
             history = route.get('role_scores', {}).get(str(role if role in ROLES else None))
             if history and history['samples']:
-                reasons.append(f"{ROLES.get(role, '未分配角色')}历史：{history['samples']} 次，首次通过 {history['first_pass_rate']:.0%}")
+                counts = f"{history['samples']} 次尝试"
+                if history.get('task_samples') is not None:
+                    counts += f"，{history['task_samples']} 个独立任务，交付 {history['delivery_rate']:.0%}"
+                reasons.append(f"{ROLES.get(role, '未分配角色')}历史：{counts}，首次通过 {history['first_pass_rate']:.0%}")
                 if not route.get('use_role_scores', True):
                     reasons.append('已关闭岗位历史加权')
                 elif history['low_sample']:
-                    reasons.append('有效样本不足 3 次，未加权')
+                    reasons.append('独立任务不足 3 个，未加权')
                 else:
                     adjustment = (14 if strategy=='quality' else 10) * (history['score'] - 0.5)
                     score += adjustment
@@ -893,10 +899,14 @@ class TeamRoutes:
             count = economy.get('reviewed') or 0
             if count:
                 reasons.append(f"同类评审 {count} 次，通过率 {economy['success_rate']:.0%}")
+            if economy.get('review_coverage') is not None:
+                reasons.append(f"同类评价覆盖 {economy['review_coverage']:.0%}，"
+                               f"{reviewed_tasks(economy)} 个独立任务，未评失败或中断 {economy['unreviewed_failures']} 次，"
+                               f"费用不全 {economy['unpriced']} 次")
             scores=economy.get('quality_samples') or 0
             if scores:
                 reasons.append(f'同类质量评分 {scores} 次' + ('，不足 3 次，未加权' if scores<3 else ''))
-            if count >= 3:
+            if reviewed_tasks(economy) >= 3:
                 score += 6 * (economy['success_rate'] - .5)
                 if scores>=3 and economy.get('quality') is not None:
                     score += (6 if strategy=='quality' else 3)*(economy['quality']/100-.5)
@@ -907,7 +917,7 @@ class TeamRoutes:
                                       (r.get('economy') or {}).get('cash_unit')==economy['cash_unit'] and
                                       r['economy'].get('expected_cash') is not None and
                                       r['economy']['expected_cash']!=economy['expected_cash'] and
-                                      (r['economy'].get('reviewed') or 0)>=3 and not r['economy'].get('blocked')
+                                      reviewed_tasks(r['economy'])>=3 and not r['economy'].get('blocked')
                                       for r in routes))
                 field='expected_cash' if cash_choice else 'expected'
                 denomination='cash_unit' if cash_choice else 'unit'
@@ -915,11 +925,11 @@ class TeamRoutes:
                 comparable = [r['economy'][field] for r in routes if r.get('allowed') and r.get('available')
                               and (r.get('economy') or {}).get(denomination)==economy.get(denomination)
                               and (r.get('economy') or {}).get(field) is not None
-                              and (r['economy'].get('reviewed') or 0)>=3 and not r['economy'].get('blocked')]
+                              and reviewed_tasks(r['economy'])>=3 and not r['economy'].get('blocked')]
                 if cost is not None and comparable and max(comparable)>min(comparable):
                     relative = (max(comparable)-cost)/(max(comparable)-min(comparable))
                     score += (5 if strategy=='cash' else 2 if strategy=='balanced' else .5)*relative
-                    reasons.append(("折合现金" if cash_choice else "同单位")+f"预计完成成本 {cost:.6g} {economy[denomination]}，含已记录的返工")
+                    reasons.append(("折合现金" if cash_choice else "同单位")+f"预计完成成本 {cost:.6g} {economy[denomination]}，按已评运行及已知返工估算")
             if not reasons:
                 reasons.append('已允许且配置可用；能力未知保持可用')
             if route.get('cost_state') == 'unknown':

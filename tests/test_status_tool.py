@@ -104,6 +104,31 @@ class StatusToolTests(unittest.TestCase):
         self.run_tool('archive-log', str(log), '--keep', '2', '--apply', '--backup-dir', str(self.backup))
         self.assertEqual((records / 'archive' / '工作日志_X-2026-10.md').read_text(encoding='utf-8').count('## 2026-10-01 一'), 1)
 
+    def test_dated_h3_logs_are_indexed_but_not_rewritten(self):
+        records = self.project / 'agent_records'
+        records.mkdir()
+        log = records / '工作日志_X.md'
+        content = '# 日志\n## 2026-11-01 初稿\n[证据](../docs/report.md)\n### 小节\n### 2026-11-02 修改\n'
+        log.write_text(content, encoding='utf8')
+        index, _ = status_tool.build_index(self.project)
+        self.assertIn('2026-11-02 修改 · [agent_records/', index)
+        self.assertNotIn('小节 ·', index)
+        result = status_tool.archive_log(log, 0)
+        self.assertEqual(result['lost'], [])
+        self.assertIn('[证据](../../docs/report.md)', next(iter(result['archives'].values())))
+        self.assertEqual(log.read_text(encoding='utf8'), content)
+
+    def test_legacy_note_and_fenced_dated_examples(self):
+        records = self.project / 'agent_records'
+        records.mkdir()
+        log = records / '工作日志_X.md'
+        log.write_text('> 较早条目按月原文归档在 archive/工作日志_X-YYYY-MM.md（status_tool.py archive-log 生成）。\n\n'
+                       '## 2026-11-01 初稿\n~~~\n### 2026-11-02 示例\n工作项：MW-WI-999\n~~~\n', encoding='utf8')
+        index, _ = status_tool.build_index(self.project)
+        self.assertNotIn('示例 ·', index)
+        self.assertNotIn('MW-WI-999', index)
+        self.assertEqual(status_tool.archive_log(log, 0)['new'].count('archive/工作日志_X-YYYY-MM.md'), 1)
+
     def test_index_uses_classification_and_tags(self):
         self.run_tool('normalize', str(self.project), '--apply', '--backup-dir', str(self.backup))
         entry = self.root / 'entry.md'; entry.write_text('## 2026-11-02 带标签\n\n工作项：MW-WI-002\n', encoding='utf-8')

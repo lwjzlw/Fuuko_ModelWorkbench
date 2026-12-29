@@ -56,9 +56,12 @@ async function main(){
   await row('.recent-group',one).locator('.unread-dot').waitFor();
   await page.locator('#sidebarViewProjects').click();
   await branch(a).locator('.project-more').click();
-  await page.getByRole('button',{name:/子代理会话/}).click();
+  await page.getByRole('button',{name:'辅助会话与子代理'}).click();
   await page.locator('.agent-item').getByText(aux.title).waitFor();
   await delay(220);await page.screenshot({path:path.join(output,'agents.png')});
+  await page.locator('.agent-item').getByRole('button',{name:'移回主列表'}).click();
+  await page.locator('.auxiliary-dialog .aux-none').waitFor();
+  assert.equal((await api('/api/chat?id='+aux.id)).chat.subagent,'');
   await page.keyboard.press('Escape');
   // A brief detour does not dismiss a reply. A focused view of the final message does.
   await ready(one).locator('.chat-select').click();

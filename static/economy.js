@@ -227,6 +227,17 @@ function overview(){
     detail.append(summary,el('span','','运行编号 '+r.run_id),el('span','','开始 '+stamp(r.started??r.at)),
       el('span','','请求次数 '+fmt(usage.requests)),el('span','','输入 token '+fmt(usage.input_tokens)),
       el('span','','输出 token '+fmt(usage.output_tokens)),el('span','','单价依据 '+(r.source||'未知')));
+    if(r.handoff){
+      const h=r.handoff,u=h.usage;
+      if(h.checkpoints!=null)detail.append(el('span','','运行中累计检查点 '+fmt(h.checkpoints)+' 个'));
+      if(u){
+        const measured=h.elapsed_ms==null?(h.known_ms==null?'未知':'已记录 '+fmt(h.known_ms/1000)+' 秒，未报齐'):fmt(h.elapsed_ms/1000)+' 秒';
+        const tokens=key=>num(u[key])?fmt(u[key]):num(u.known_totals?.[key])?'已报 '+fmt(u.known_totals[key]):'未知';
+        detail.append(el('span','','历史整理 '+fmt(h.preflight_attempts)+' 次，已安装 '+fmt(h.preflight_segments)+' 段 · 运行中摘要 '+fmt(h.runtime_attempts)+' 次'),
+          el('span','','摘要耗时 '+measured+' · 用量已报 '+fmt(u.usage_reported_requests)+' / '+fmt(u.requests)+' 次'),
+          el('span','','其中摘要输入 '+tokens('input_tokens')+' · 输出 '+tokens('output_tokens')+' token，已计入总用量'));
+      }
+    }
     if(num(r.coupon_estimate))detail.append(el('span','','预计抵扣 '+amount(average(r.coupon_estimate),r.cash_unit)));
     if(num(r.cli_reference_usd))detail.append(el('span','','Claude Code 参考价 '+amount(r.cli_reference_usd,'USD')+'，消耗以账单为准'));
     if(r.managed_review)detail.append(el('span','','结果来自托管验收'));
@@ -374,11 +385,12 @@ function priceQuality(r){
   const box=el('div','ec-pair'),b=r.synthetic;
   if(r.catalog_notice)box.append(el('small','ec-warning',r.catalog_notice));
   const stats=(data.stats||[]).filter(s=>s.provider===r.provider&&s.model===r.model&&
-    (s.effort||'')===(r.effort||'')&&s.unit===r.unit&&s.reviewed);
+    (s.effort||'')===(r.effort||'')&&s.unit===r.unit&&(s.samples||s.reviewed));
   for(const s of stats){
     const n=s.quality_samples||0;
     box.append(el('span','',(taskNames[s.task]||s.task)+' · '+s.reviewed+' 次验收 · 通过 '+
       (num(s.success_rate)?Math.round(s.success_rate*100)+'%':'未知')));
+    if(num(s.review_coverage))box.append(el('small','','评价覆盖 '+Math.round(s.review_coverage*100)+'% · 未评失败或中断 '+fmt(s.unreviewed_failures)+' 次 · 费用不全 '+fmt(s.unpriced)+' 次'));
     if(n)box.append(el('small','','质量 '+fmt(average(s.quality))+'/100 · '+n+' 次评分'+(n<3?'，样本少':'')));
   }
   if(!stats.length)box.append(el('span','','暂无同档项目验收'));
@@ -685,14 +697,18 @@ function performanceView(){
   options(filter,[['','全部类型'],...Object.entries(taskNames)],task);
   const list=el('div');
   body.append(heading('任务表现与完成成本',filter),
-    note('每组最多取最近 60 次已结束运行，成功率仅按已评价的次数计算。预期完成成本为已评价运行的平均账单消耗（含估算）加上已知平均额外返工成本，再除以成功率。请在相同单位下比较。'),list);
+    note('项目最近 2000 次运行中，每组取最近 60 次已结束的运行。成功率只看已评价的尝试。已评成本按每次通过分摊已评消耗及已知平均额外返工费。另列加上未评失败、中断的成本，未评价的其他运行仅列入小计。金额含估算，缺价或用量不全时不推算全部成本。'),list);
   const draw=()=>{
     const rows=(data.stats||[]).filter(r=>!filter.value||r.task===filter.value);
-    list.replaceChildren(table(['模型与来源','任务','运行 / 已评价','成功率','质量 / 100','平均耗时','平均返工成本','预期完成成本'],
-      rows.map(r=>[identity(r),taskNames[r.task]||r.task,fmt(r.samples)+' / '+fmt(r.reviewed),num(r.success_rate)?(100*r.success_rate).toLocaleString('zh-CN',{maximumFractionDigits:2})+'%':'未知',
+    list.replaceChildren(table(['模型与来源','任务','运行 / 已评价','已评成功率','全部已知消耗','未评失败或中断','质量 / 100','平均耗时','平均返工成本','已评完成成本','含未评失败或中断'],
+      rows.map(r=>[identity(r),taskNames[r.task]||r.task,pair(fmt(r.samples)+' / '+fmt(r.reviewed),
+        num(r.review_coverage)?'覆盖 '+Math.round(r.review_coverage*100)+'% · '+fmt(r.reviewed_tasks)+' 个任务':'覆盖未知'),num(r.success_rate)?(100*r.success_rate).toLocaleString('zh-CN',{maximumFractionDigits:2})+'%':'未知',
+        pair(amount(average(r.known_cost),r.unit),'费用不全 '+fmt(r.unpriced)+' 次 · 未评小计 '+(r.unreviewed===0?'无':amount(average(r.unreviewed_cost),r.unit))),
+        pair(r.unreviewed_failures===0?'无':amount(average(r.unreviewed_failure_cost),r.unit),fmt(r.unreviewed_failures)+' 次，其中费用不全 '+fmt(r.unpriced_failures)+' 次'),
         pair(fmt(average(r.quality)),fmt(r.quality_samples)+' 次评分'),num(r.seconds)?average(r.seconds)+' 秒':'未知',
         pair(amount(average(r.rework),r.unit),'已记录 '+fmt(r.rework_samples)+' 次'),
-        pair(amount(average(r.expected),r.unit),r.rework_samples?'含已知返工':'未记录返工，暂不计入')]),
+        pair(amount(average(r.expected),r.unit),r.rework_samples?'含已知返工':'未记录返工，暂不计入'),
+        amount(average(r.expected_with_failures),r.unit)]),
       '此类任务还没有记录。可在项目预算的运行明细中补充评价。'));
   };
   filter.onchange=()=>{task=filter.value;draw();};draw();

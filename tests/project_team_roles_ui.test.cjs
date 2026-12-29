@@ -17,7 +17,7 @@ const defaults = {revision: 3, project_id: projectId, overrides: [], inherited: 
   route_profiles: {}, review_policy: 'independent', workspace_policy: 'shared', max_cash: null, cash_currency: 'CNY', max_runtime: null, max_steps: null};
 let saved = structuredClone(defaults);
 const scores = {rubric_version: 1, roles: [
-  {role: 'backend', routes: [{route_id: 'p_codex::astra', label: 'Astra', samples: 2, first_pass_rate: 0.5, accept_rate: 1, avg_revisions: 0.5, median_duration_ms: 600000, user_stars: null, user_samples: 0, independent_samples: 2, score: 0.6, low_sample: true},
+  {role: 'backend', routes: [{route_id: 'p_codex::astra', label: 'Astra', samples: 2, task_samples: 1, delivery_rate: 1, relay_tasks: 1, relay_in: 1, relay_out: 0, first_pass_rate: 0.5, accept_rate: 1, avg_revisions: 0.5, median_duration_ms: 600000, user_stars: null, user_samples: 0, independent_samples: 2, score: 0.6, low_sample: true},
                              {route_id: 'p_claude::opus', label: 'Opus', samples: 6, first_pass_rate: 0.83, accept_rate: 1, avg_revisions: 0.17, median_duration_ms: 420000, user_stars: 4.5, user_samples: 2, independent_samples: 6, score: 0.86, low_sample: false}]},
   {role: null, routes: [{route_id: 'p_main::model-x', label: 'X', samples: 1, first_pass_rate: 1, accept_rate: 1, avg_revisions: 0, median_duration_ms: null, user_stars: null, user_samples: 0, independent_samples: 0, score: 0.6, low_sample: true}]}],
   configs: [], suggestions: [{role: 'backend', current_route_id: 'p_codex::astra', suggested_route_id: 'p_claude::opus', reason: '提示：候选已有 6 次尝试，收缩评分高出 0.26'}]};
@@ -234,6 +234,7 @@ async function check(name, fn) {try {await fn(); evidence.checks.push(name);} ca
       assert.equal(await rating.locator('textarea').inputValue(), '总体满意');
       assert.equal(await rating.locator('.team-star.on').count(), 5);
       const table = await page.locator('.team-score-table').first().innerText();
+      assert.match(table, /任务交付/); assert.match(table, /1 \/ 2/); assert.match(table, /1 \/ 0/);
       assert.match(table, /Opus · Claude Code/); assert.match(table, /83%/); assert.match(table, /4\.5★（2）/);
       assert.match(await page.locator('.team-history').innerText(), /未指定岗位/);
       await rating.getByRole('button', {name: '保存评价'}).click();

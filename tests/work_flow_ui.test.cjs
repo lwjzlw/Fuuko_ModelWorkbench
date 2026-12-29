@@ -41,7 +41,16 @@ async function main(){
     await rows.filter({hasText:'图表校对'}).click();
     await dock.getByText(/建议将/).waitFor();
     assert.equal(reads,1);
-    assert.doesNotMatch(await dock.innerText(),/后续轮次/);
+    assert.doesNotMatch(await dock.textContent(),/后续轮次|初稿还缺/);
+    const versions=dock.getByLabel('查看本轮稿次');
+    assert.equal(await versions.locator('option').count(),2);
+    await versions.selectOption({index:0});
+    assert.match(await dock.innerText(),/初稿还缺/);
+    assert.doesNotMatch(await dock.textContent(),/后续轮次|建议将|逐月核实/);
+    await capture('draft');
+    await versions.selectOption({index:1});
+    assert.equal(reads,1);
+    assert.match(await dock.innerText(),/建议将/);
     assert.equal(await dock.locator('.work-batch + .process-segment').count(),1);
     assert.equal(await dock.locator('.delegation-open').innerText(),'在新窗口打开');
     assert.equal(await dock.locator('.tool-details').evaluate(n=>n.open),false);

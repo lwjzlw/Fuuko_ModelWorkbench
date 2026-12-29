@@ -1324,7 +1324,7 @@ function renderSettings(){
   const showUpstream=()=>{upstreamHint.hidden=review.value!=='upstream';};
   review.addEventListener('change',showUpstream);showUpstream();roles.append(upstreamHint);
   field(policy,'工作目录','teamWorkspacePolicy',data.workspace_policy||'shared',{choices:[['shared','共享目录，按冲突协调'],['serial','共享目录，串行写入']]});
-  field(policy,'岗位历史评分','teamRoleScores',data.use_role_scores===false?'no':'yes',{choices:[['yes','满 3 个有效样本后参与排序'],['no','只展示，不参与排序']]});
+  field(policy,'岗位历史评分','teamRoleScores',data.use_role_scores===false?'no':'yes',{choices:[['yes','满 3 个独立任务后参与排序'],['no','只展示，不参与排序']]});
   renderRoles(roles);
   roles.addEventListener('toggle',()=>{
     if(roles.open&&roles.isConnected&&!config.scores&&config.scoresRequest!==config.serial)loadScores(config.serial);
@@ -1799,7 +1799,15 @@ const cost=team.cost||team.costs||{},money=value=>typeof value==='number'?value.
 const runtime=Number.isFinite(cost.wall_seconds)?Math.round(cost.wall_seconds):null;panelBody.append(record('累计项目时间',runtime==null?'未知':Math.floor(runtime/3600)+' 小时 '+Math.floor(runtime%3600/60)+' 分 '+runtime%60+' 秒（包含暂停和接续间隔）'),record('可观测模型步骤',cost.steps??(cost.known_steps!=null?'已记录 '+cost.known_steps+' · 完整总数未知':'未知')),record('未回报用量的运行',cost.runs_without_usage??cost.unknown_usage_attempts??'未知'));if(cost.runs_with_unknown_steps)panelBody.append(record('步骤未知的运行',cost.runs_with_unknown_steps));if(cost.active_runs!=null)panelBody.append(record('正在执行',cost.active_runs));
 const cash=node('section','team-cost-cash');cash.append(node('h3','','现金费用'));if(Array.isArray(cost.cash)&&cost.cash.length){for(const item of cost.cash){const box=node('section','team-record');box.append(node('h4','',item.currency||'币种未说明'),record('已确认',money(item.confirmed)),record('估算',money(item.estimated)),record(item.complete?'合计':'已知部分小计',money(item.complete?item.amount:item.known_total)));if(!item.complete)box.append(note('完整费用未知'+(item.unknown_requests?' · '+item.unknown_requests+' 次请求尚不能定价':'')));cash.append(box);}}else cash.append(note('尚无可确认或估算的现金金额。未知费用不会显示为 0。'));if(cost.unknown_requests)cash.append(record('费用未知的请求',cost.unknown_requests));cash.append(note('不同币种分开统计；设置的现金停止阈值包含估算，在途费用可能尚未回报。'));panelBody.append(cash);
 const subscriptions=node('section','team-cost-subscriptions');subscriptions.append(node('h3','','订阅消耗'));if(Array.isArray(cost.subscriptions)&&cost.subscriptions.length){for(const item of cost.subscriptions){const box=node('section','team-record');box.append(node('h4','',item.account_pool||'账户池未说明'),record('关联运行',(item.run_ids||[]).length),record('剩余额度',item.remaining??'未知'));appendUsage(box,item.usage);box.append(note(item.note||'订阅用量单列；不能推算剩余额度或按项目折现。'));subscriptions.append(box);}}else subscriptions.append(note('尚无订阅用量回执。'));panelBody.append(subscriptions,record('人工投入','尚未自动计量'));
-if(cost.runs?.length){const detail=node('details','team-record');detail.append(node('summary','','按运行查看用量（'+cost.runs.length+'）'));for(const run of cost.runs){const box=node('section','team-record');box.append(node('h4','',run.route_id||run.run_id),record('职责 / 状态',[run.role,status(run.status)].filter(Boolean).join(' · ')),record('模型步骤',run.steps??'未知'));appendUsage(box,run.usage);detail.append(box);}panelBody.append(detail);}else if(cost.usage_records?.length){const detail=node('details','team-record');detail.append(node('summary','','实际用量回执（'+cost.usage_records.length+'）'));for(const usage of cost.usage_records)detail.append(node('pre','team-evidence',textOf(usage)));panelBody.append(detail);}}
+if(cost.runs?.length){const detail=node('details','team-record');detail.append(node('summary','','按运行查看用量（'+cost.runs.length+'）'));for(const run of cost.runs){const box=node('section','team-record');box.append(node('h4','',run.route_id||run.run_id),record('职责 / 状态',[run.role,status(run.status)].filter(Boolean).join(' · ')),record('模型步骤',run.steps??'未知'));appendUsage(box,run.usage);
+if(run.handoff){
+  const h=run.handoff;
+  box.append(record('其中自动接续','历史整理 '+h.preflight_segments+' 段 · 运行中摘要 '+h.runtime_attempts+' 次'),
+    record('摘要耗时',h.elapsed_ms==null?'未知':money(h.elapsed_ms/1000)+' 秒'));
+  const summaries=node('details','team-record');
+  summaries.append(node('summary','','摘要用量（已计入本次运行）'));appendUsage(summaries,h.usage);box.append(summaries);
+}
+detail.append(box);}panelBody.append(detail);}else if(cost.usage_records?.length){const detail=node('details','team-record');detail.append(node('summary','','实际用量回执（'+cost.usage_records.length+'）'));for(const usage of cost.usage_records)detail.append(node('pre','team-evidence',textOf(usage)));panelBody.append(detail);}}
 function appendUsage(container,usage){if(!usage)return;for(const [key,label]of[['requests','请求记录'],['input_tokens','输入 Token'],['output_tokens','输出 Token'],['cache_read_tokens','缓存读取 Token']]){const known=usage.known_totals?.[key];container.append(record(label,usage[key]??(known!=null?'已记录 '+known+' · 完整总数未知':'未知')));}}
 /* ---- 岗位分工、历史评分与评价（2026-12-11） ---- */
 const ROLE_INFO=[['secretary','秘书','按需整理需求、跟进变更和交接'],['frontend','前端','实现界面与交互，验证使用流程'],
@@ -1812,7 +1820,7 @@ function routeLabel(id){const route=(config.routes.length?config.routes:catalogu
 function roleBindings(){return structuredClone(config.roles);}
 function boundRoutes(){return Object.values(config.roles).map(item=>item?.route_id).filter(Boolean);}
 function percent(value){return typeof value==='number'&&Number.isFinite(value)?Math.round(value*100)+'%':'未知';}
-function historyText(stat){if(!stat)return '';const parts=[stat.samples+' 次'];if(stat.first_pass_rate!=null)parts.push('首次通过 '+percent(stat.first_pass_rate));if(stat.accept_rate!=null)parts.push('最终通过 '+percent(stat.accept_rate));if(Number.isFinite(stat.avg_revisions))parts.push('平均返工 '+stat.avg_revisions.toFixed(1)+' 次');if(stat.user_samples)parts.push('用户 '+Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）');if(stat.low_sample)parts.push('样本不足');return parts.join(' · ');}
+function historyText(stat){if(!stat)return '';const parts=[stat.samples+' 次尝试'];if(stat.task_samples!=null)parts.push(stat.task_samples+' 个任务');if(stat.first_pass_rate!=null)parts.push('首次通过 '+percent(stat.first_pass_rate));if(stat.accept_rate!=null)parts.push('尝试通过 '+percent(stat.accept_rate));if(stat.delivery_rate!=null)parts.push('任务交付 '+percent(stat.delivery_rate));if(Number.isFinite(stat.avg_revisions))parts.push('平均返工 '+stat.avg_revisions.toFixed(1)+' 次');if(stat.user_samples)parts.push('用户 '+Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）');if(stat.low_sample)parts.push('样本不足');return parts.join(' · ');}
 function roleStats(role){const group=(config.scores?.roles||[]).find(item=>item.role===role);return group?.routes||[];}
 function roleCard(section,id){
   const card=node('section','team-role-card');card.dataset.role=id;
@@ -1856,7 +1864,23 @@ async function loadTeamScores(){
   view.scores=scores;view.scoresLoading=false;
   if(panel.open&&view.tab==='review')renderTeam();
 }
-function renderReview(team){panelBody.append(ratingWidget(team.rating,null));const history=node('section','team-history');history.append(node('h3','','岗位历史表现'),note('按“岗位 × 模型与来源”汇总负责人验收、返工与用户评价。同一尝试只计一次，排除基础设施故障。启用加权后满 3 次才影响排序。换人建议要求候选至少 5 次且评分领先至少 0.15，不自动改绑定。'));panelBody.append(history);if(!view.scores){history.append(note('正在读取历史记录…'));if(!view.scoresLoading)loadTeamScores();return;}if(view.scores.error){history.append(note('历史评分暂不可用：'+view.scores.error));return;}const groups=view.scores.roles||[];if(!groups.length){history.append(note('还没有历史记录。项目组任务经负责人验收后会自动记录。'));return;}for(const group of groups){const box=node('section','team-score-group');box.append(node('h4','',group.role?roleName(group.role):'未指定岗位'));const table=node('table','team-score-table'),head=node('tr');for(const label of ['模型与来源','样本','首次通过','最终通过','平均返工','耗时中位数','用户评价'])head.append(node('th','',label));const thead=node('thead');thead.append(head);const body=node('tbody');for(const stat of group.routes||[]){const row=node('tr');row.append(node('td','',routeLabel(stat.route_id)||stat.label||stat.route_id),node('td','',String(stat.samples??0)+(stat.low_sample?' · 不足':'')+(stat.independent_samples!=null?'（独立审核 '+stat.independent_samples+'）':'')),node('td','',percent(stat.first_pass_rate)),node('td','',percent(stat.accept_rate)),node('td','',typeof stat.avg_revisions==='number'?stat.avg_revisions.toFixed(1):'未知'),node('td','',typeof stat.median_duration_ms==='number'?Math.round(stat.median_duration_ms/60000)+' 分钟':'未知'),node('td','',stat.user_samples?Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）':'无'));body.append(row);}table.append(thead,body);const wrap=node('div','team-score-wrap');wrap.append(table);box.append(wrap);history.append(box);}for(const tip of view.scores.suggestions||[])history.append(note('提示 · '+roleName(tip.role)+'：'+routeLabel(tip.suggested_route_id)+(tip.reason?'（'+tip.reason+'）':'')+'。可在“设置 → 项目组 → 分工与审核”中改用。'));}
+function renderReview(team){panelBody.append(ratingWidget(team.rating,null));const history=node('section','team-history');history.append(node('h3','','岗位历史表现'),note('每个岗位按模型与来源分别统计。每项任务只加权一次，排除基础设施故障。接力时只把交付计给最后通过的路线，返工只算本路线的额外尝试。启用加权后满 3 个任务才参与排序。候选满 5 个任务且评分领先至少 0.15 才提示换人。'));panelBody.append(history);if(!view.scores){history.append(note('正在读取历史记录…'));if(!view.scoresLoading)loadTeamScores();return;}if(view.scores.error){history.append(note('历史评分暂不可用：'+view.scores.error));return;}const groups=view.scores.roles||[];if(!groups.length){history.append(note('还没有历史记录。项目组任务经负责人验收后会自动记录。'));return;}for(const group of groups){const box=node('section','team-score-group');box.append(node('h4','',group.role?roleName(group.role):'未指定岗位'));const table=node('table','team-score-table'),head=node('tr');for(const label of ['模型与来源','任务 / 尝试','首次通过','尝试通过','任务交付','平均返工','接力接手 / 转出','任务耗时中位数','用户评价'])
+  head.append(node('th','',label));
+const thead=node('thead');thead.append(head);const body=node('tbody');
+for(const stat of group.routes||[]){
+  const row=node('tr'),empty=stat.task_samples===0;
+  row.append(node('td','',routeLabel(stat.route_id)||stat.label||stat.route_id),
+    node('td','',(stat.task_samples??'—')+' / '+(stat.samples??0)+(stat.low_sample?' · 不足':'')+
+      (stat.independent_samples!=null?'（独立审核 '+stat.independent_samples+'）':'')),
+    node('td','',empty?'—':percent(stat.first_pass_rate)),node('td','',empty?'—':percent(stat.accept_rate)),
+    node('td','',percent(stat.delivery_rate)),
+    node('td','',!empty&&typeof stat.avg_revisions==='number'?stat.avg_revisions.toFixed(1):'—'),
+    node('td','',stat.relay_tasks==null?'—':stat.relay_in+' / '+stat.relay_out),
+    node('td','',typeof stat.median_duration_ms==='number'?Math.round(stat.median_duration_ms/1000)+' 秒':'未知'),
+    node('td','',stat.user_samples?Number(stat.user_stars).toFixed(1)+'★（'+stat.user_samples+'）':'无'));
+  body.append(row);
+}
+table.append(thead,body);const wrap=node('div','team-score-wrap');wrap.append(table);box.append(wrap);history.append(box);}for(const tip of view.scores.suggestions||[])history.append(note('提示 · '+roleName(tip.role)+'：'+routeLabel(tip.suggested_route_id)+(tip.reason?'（'+tip.reason+'）':'')+'。可在“设置 → 项目组 → 分工与审核”中改用。'));}
 globalThis.MWTeam={openSettings,open:openTeam,contextChanged,restoreMode,refresh:refreshTeam,selection,selectionBusy,renderAssist,sendField,sent,renderTeamEffort,changeTeamEffort,ordinary,newDraft,decorateProvider,inputProvider,requestRoute,draftEffort,restoreDraftSettings};
 setSettingsPage('general');contextChanged();
 })();

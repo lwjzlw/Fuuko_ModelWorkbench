@@ -179,6 +179,53 @@ class DirectorGoalTests(unittest.TestCase):
         self.assertIn('最终只给接口手册', note)
         self.assertEqual(note.count('已送达补充'), 7)
 
+    def test_inserted_request_precedes_earlier_corrections_in_the_same_burst(self):
+        self.turn(self.chat, '开头')
+        self.turn(self.chat, '需要附录和表', tools=[
+            followup(t, {'delivered': True}) for t in
+            ['撤回第一项', '撤回第二项', '更正单位'] + [f'普通补充{i}' for i in range(7)]])
+        note = worker.director_goal_note(self.request())
+        order = [note.index(t) for t in ('开头”', '需要附录和表', '撤回第一项', '撤回第二项', '更正单位', '普通补充0', '普通补充6')]
+        self.assertEqual(order, sorted(order))
+        self.assertLessEqual(len(note), 4000)
+
+    def test_late_correction_wins_when_clipping_a_single_long_request(self):
+        self.turn(self.chat, '开始'+'甲'*2500+'只给旧结果'+'乙'*3500+'更正为新结果'+'丙'*1200+'材料末尾')
+        note = worker.director_goal_note(self.request())
+        self.assertIn('更正为新结果', note)
+        self.assertIn('材料末尾', note)
+        self.assertLessEqual(len(note), 4000)
+
+    def test_long_middle_revision_and_returned_receipt(self):
+        same = 'note-' + '1' * 32
+        self.turn(self.chat, '前文' * 900 + '撤回表二，只要图' + '材料' * 900, tools=[
+            followup('恢复 EXCLUDED_CANCEL', {'delivered': True}, call_id=same),
+            followup('恢复 EXCLUDED_CANCEL', {'returned': True}, status='cancelled', call_id=same)])
+        self.turn(self.chat, '继续')
+        note = worker.director_goal_note(self.request())
+        self.assertNotIn('EXCLUDED_', note)
+        self.assertIn('撤回表二，只要图', note)
+        self.assertLessEqual(len(note), 4000)
+
+    def test_middle_revision_survives_progress_and_is_not_a_new_authority(self):
+        self.turn(self.chat, '做双语报告，含附表')
+        self.turn(self.chat, '撤回附表，只保留正文')
+        self.turn(self.chat, '调整用词', tools=[
+            followup('更正标题为源项', {'delivered_before_step': 2}),
+            followup('撤回 EXCLUDED_RETURN', {'delivered': True, 'returned': True})])
+        self.turn(self.chat, '取消 EXCLUDED_OTHER', model='alternative')
+        for i in range(12):
+            self.turn(self.chat, f'进展{i:02}')
+        self.turn(self.chat, '恢复附表，表中用新单位')
+        note = worker.director_goal_note(self.request())
+        self.assertLess(note.index('含附表'), note.index('撤回附表'))
+        self.assertLess(note.index('撤回附表'), note.index('更正标题'))
+        self.assertLess(note.index('更正标题'), note.index('恢复附表'))
+        self.assertNotIn('进展01', note)
+        self.assertNotIn('EXCLUDED_', note)
+        self.assertEqual(note.count('恢复附表'), 1)
+        self.assertLessEqual(len(note), 4000)
+
     def test_history_has_one_total_budget_including_linked_chats(self):
         linked = self.new_chat()
         self.store.link_chats(self.chat, linked)

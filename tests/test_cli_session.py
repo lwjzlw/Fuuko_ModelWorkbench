@@ -117,6 +117,29 @@ class CliSessionTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(self.store.get_chat(self.request['chat_id'])['title'], first['title'])
 
+    def test_invalid_plan_rolls_back_title_formal_item_and_path_before_retry(self):
+        # RB-026: a combined CLI request must not leave a partial revision behind.
+        with cli_session.session(self.request, self.emit):
+            _, snapshot = self.cli('organize')
+            first = snapshot['result']
+            item = first['formal_item']
+            payload = {'title': 'Combined revision', 'title_revision': first['title_revision'],
+                       'formal_action': 'update', 'item_id': item['id'], 'revision': item['revision'],
+                       'fields': {'state': 'active'}, 'work_path': '研究/审阅',
+                       'plan': [{'title': '核对', 'status': 'completed'}]}
+            code, error = self.cli('organize', payload)
+            self.assertEqual(code, 1, error)
+            self.assertIn('pending', str(error))
+            _, after = self.cli('organize')
+            for field in ('title', 'title_revision', 'formal_item', 'work_node', 'work_paths'):
+                self.assertEqual(after['result'][field], first[field], field)
+            payload['plan'][0]['status'] = 'done'
+            code, result = self.cli('organize', payload)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result['result']['title_revision'], first['title_revision'] + 1)
+            self.assertEqual(result['result']['formal_item']['revision'], item['revision'] + 1)
+            self.assertIn('研究/审阅', result['result']['work_paths'])
+
     def test_unknown_organize_fields_explain_canonical_names(self):
         with cli_session.session(self.request, self.emit):
             code, value = self.cli('organize', {'id': 'not-a-chat-override'})

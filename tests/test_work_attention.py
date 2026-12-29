@@ -1,6 +1,8 @@
 """Synthetic work-tree checks for node, inbox and conversation projections."""
 from pathlib import Path
 import sys
+import json
+from unittest.mock import patch
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -8,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mw_paths  # noqa: E402,F401
 import session_closeout
+import work_review
 from store import Store
 
 
@@ -46,6 +49,130 @@ class WorkAttentionTests(unittest.TestCase):
         reminders = [r['attention'] for r in data['inbox'] if r['id'] == chip['id']]
         self.assertEqual((chip['attention'], card['attention']), (expected, expected))
         self.assertEqual(reminders, [expected] if expected else [])
+
+    def review(self, chat, kind):
+        node = self.current(chat)
+        with self.graph.org.connection() as db:
+            dates = [tuple(row) for row in work_review.linked(db, node['id'])]
+        entry = {'kind':kind, 'note':'Later retry succeeded'}
+        path = self.store.data_dir.parent / 'review.json'
+        path.write_text(json.dumps({'schema':1,'nodes':{work_review.key(node, dates):entry},'unfiled':{}}))
+        return patch.object(work_review, 'REVIEW_FILE', path)
+
+    def test_review_preserves_the_evidence_and_a_new_message_retires_it(self):
+        chat = self.new_chat()
+        self.record(chat, work_path='Report', checks=[{'status':'failed','summary':'First attempt'}],
+                    pending=['Old task'])
+        original = self.current(chat)
+        self.check_attention(chat,'failed')
+        with self.review(chat, 'record'):
+            self.check_attention(chat, None)
+            scoped = self.graph.graph(self.project['id'])['nodes'][0]
+            self.assertEqual(scoped['assessment']['previous'],'failed')
+            self.assertEqual(scoped['assessment']['previous_wait'],'legacy')
+            self.assertEqual(scoped['check_counts']['failed'],1)
+            self.assertEqual(scoped['waiting_on'],'Old task')
+            self.assertEqual(self.current(chat)['state'],'waiting')
+            self.assertEqual(self.current(chat)['revision'],original['revision'])
+            self.assertEqual(self.current(chat)['latest'],original['latest'])
+            self.store.add_message(chat,'user','Revisit')
+            self.check_attention(chat,'failed')
+            self.assertNotIn('assessment',self.current(chat))
+
+    def test_review_inbox_and_manual_override(self):
+        chat=self.new_chat()
+        self.record(chat,work_path='Sample',pending=['Legacy'])
+        with self.review(chat, 'trial'):
+            self.check_attention(chat,'verify')
+            entry = self.graph.graph()['inbox'][0]
+            self.assertEqual(entry['assessment']['label'],'待实测')
+            self.assertIsNone(entry['wait_origin'])
+            self.change(chat, state='blocked',waiting_on='Needs hardware')
+            self.check_attention(chat,'blocked')
+            self.assertNotIn('assessment',self.current(chat))
+        with self.review(chat,'record'):
+            self.check_attention(chat,'blocked')
+
+    def test_review_invalid_input_and_replaced_record_do_not_hide_failures(self):
+        chat=self.new_chat()
+        self.record(chat,work_path='Sample',pending=['Legacy'])
+        with self.review(chat, 'unknown'):
+            self.check_attention(chat,'you')
+            work_review.REVIEW_FILE.write_bytes(b'{')
+            self.check_attention(chat,'you')
+        with self.review(chat,'stopped'):
+            self.check_attention(chat,None)
+            self.record(chat, checks=[{'status':'failed','summary':'new failure'}])
+            self.check_attention(chat,'failed')
+
+    def test_review_matches_every_link_and_is_not_an_acceptance(self):
+        chat=self.new_chat()
+        self.record(chat,work_path='A',changes=['artifact'])
+        with self.review(chat,'quality'):
+            self.check_attention(chat,'failed')
+            second=self.new_chat()
+            self.graph.focus_chat(self.project['id'],second,work_node=self.current(chat)['id'])
+            self.assertNotIn('assessment',self.current(chat))
+            self.check_attention(chat,'review')
+        with self.review(chat,'stage'):
+            self.check_attention(chat,None)
+            self.change(chat, 'accept')
+            self.assertEqual(self.current(chat)['state'],'done')
+            self.assertNotIn('assessment',self.current(chat))
+
+    def test_explicit_end_is_inclusive_and_never_marks_accepted(self):
+        chat=self.new_chat()
+        with patch.object(work_review,'today',return_value=work_review.date(2026,12,17)) as clock:
+            self.record(chat,work_path='Slides',pending=['Present'], waiting_for='user',valid_through='2026-12-17')
+            self.check_attention(chat,'user')
+            clock.return_value=work_review.date(2026,12,18)
+            self.check_attention(chat,None)
+            n=self.current(chat)
+            self.assertEqual(n['assessment']['kind'],'expired')
+            self.assertEqual(n['state'],'waiting')
+            self.assertIn('Present',n['waiting_on'])
+            view=SimpleNamespace(chat_id=chat,project_id=self.project['id'])
+            note=self.graph.turn_context(view)
+            self.assertIn('已过期',note)
+            self.assertNotIn('Present',note)
+            self.change(chat,state='waiting',waiting_on='New manual reminder')
+            self.check_attention(chat,'you')
+            self.change(chat,state='active',waiting_on='')
+            self.record(chat,pending=['New date'],waiting_for='external',valid_through='2027-06-01')
+            self.check_attention(chat,'external')
+
+    def test_expiry_rejects_invalid_dates_and_ignores_dates_in_text(self):
+        chat=self.new_chat()
+        for invalid in ['2026-02-29','2025-1-1','20260101','yesterday',1,None]:
+            with self.assertRaisesRegex(ValueError,'valid_through'):
+                self.record(chat,work_path='File',pending=['Wait'],valid_through=invalid)
+        self.record(chat,work_path='File',pending=['Check report_2001-01-01.pdf'])
+        self.check_attention(chat,'you')
+
+    def test_yearly_inactivity_preserves_evidence_and_recent_progress(self):
+        day=work_review.date
+        self.assertIsNone(work_review.horizon({},['2025-03-01'],as_of=day(2026,2,28)))
+        self.assertEqual(work_review.horizon({},['2024-02-29'],as_of=day(2025,2,28))[0],'idle')
+        self.assertIsNone(work_review.horizon({},['bad'],as_of=day(2026,12,29)))
+        self.assertIsNone(work_review.horizon({'valid_through':'2030-01-01'},['2020-01-01'],as_of=day(2026,12,29)))
+        chat=self.new_chat()
+        self.record(chat,work_path='Monitoring',pending=['old signal'])
+        with self.store._connection() as db:
+            for table in ('chats','work_nodes'):
+                db.execute("UPDATE "+table+" SET updated_at='2025-01-01'")
+            for table in ('task_closeouts','work_links'):
+                db.execute("UPDATE "+table+" SET created_at='2025-01-01'")
+        with patch.object(work_review,'today',return_value=day(2026,1,1)):
+            self.check_attention(chat,None)
+            self.assertEqual(self.current(chat)['assessment']['kind'],'idle')
+            self.assertEqual(self.current(chat)['latest']['pending'],['old signal'])
+            with self.store._connection() as db:
+                db.execute("UPDATE chats SET updated_at='2025-12-10'")
+            self.check_attention(chat,'you')
+        with patch.object(work_review,'today',return_value=day(2026,12,29)):
+            self.assertFalse(work_review.current_unfiled({'created_at':'2025-12-29'}))
+            self.assertFalse(work_review.current_unfiled({'created_at':'2026-12-25','valid_through':'2026-12-27'}))
+            self.assertTrue(work_review.current_unfiled({'created_at':'2026-12-26','valid_through':'2026-12-29'}))
 
     def test_clearing_a_followup_does_not_resurface_the_historical_pending_list(self):
         chat = self.new_chat()

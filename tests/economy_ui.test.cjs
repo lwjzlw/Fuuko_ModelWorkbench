@@ -17,6 +17,10 @@ const data={routes:[route,{...route,provider:'credits',provider_label:'订阅账
  runs:[{run_id:'c'.repeat(32),provider:'studio',model:provider.model,effort:'high',task:'research',status:'completed',unit:'CNY',actual:null,estimated:1.03,reserved:3,seconds:34.5},
        {run_id:'d'.repeat(32),provider:'credits',model:'creative-v1',effort:'',task:'creative',status:'running',unit:'点数',actual:null,estimated:null,reserved:0,seconds:null}],
  receipts:[{receipt_id:'2026-001',provider:'studio',unit:'CNY',amount:7.5,at:1798274000,source:'本月已出账单'}]};
+Object.assign(data.stats[0],{reviewed_tasks:3,review_coverage:4/6,unreviewed:2,unreviewed_cost:1.5,
+  known_cost:8.7,unpriced:1,unreviewed_failures:2,unreviewed_failure_cost:1.5,unpriced_failures:1,expected_with_failures:null});
+data.runs[0].handoff={preflight_attempts:4,preflight_segments:3,runtime_attempts:1,elapsed_ms:5300,checkpoints:2,
+  usage:{requests:5,usage_reported_requests:4,input_tokens:null,known_totals:{input_tokens:140}}};
 data.runs[0].cash_estimate=.824;data.runs[0].cash_unit='CNY';
 data.wallets=[
  {provider:'studio',aliases:['studio','studio-alias'],kind:'metered',unit:'额度',face:100,gift:20,remaining:59.4,
@@ -73,6 +77,12 @@ async function main(){
     assert.equal(await box.locator('.ec-summary').last().locator('dd').nth(2).innerText(),'0');
     assert.match(await box.innerText(),/0.824 CNY/);
     assert.match(await box.innerText(),/账单消耗/);
+    const runUsage=box.locator('.ec-usage').first();
+    await runUsage.locator('summary').click();
+    assert.match(await runUsage.innerText(),/已安装 3 段/);
+    assert.match(await runUsage.innerText(),/5.3 秒/);
+    assert.match(await runUsage.innerText(),/已报 140/);
+    await runUsage.locator('summary').click();
     await snap('overview');
     page.on('dialog',d=>{confirmations.push(d.message());return accept?d.accept():d.dismiss();});
     await click('#ec-addBudget');await fill('unit','点数');await fill('budget','100');assert.equal((await save('budget')).budget,100);
@@ -155,6 +165,8 @@ async function main(){
     assert.match(await page.inputValue('#ec-bill'),/008/);assert(await page.isEnabled('#ec-save'));
     const charged=await save('receipts');assert.deepEqual(charged.rows,[{provider:'studio',receipt_id:'008',unit:'CNY',amount:2.5,source:'账单, 12 月'}]);
     await click('#ec-tab-stats');assert.match(await box.innerText(),/75%/);
+    assert.match(await box.innerText(),/覆盖 67%/);
+    assert.match(await box.innerText(),/2 次，其中费用不全 1 次/);
     assert.match(await box.innerText(),/6 \/ 4/);assert.match(await box.innerText(),/未记录返工/);
     await page.selectOption('#ec-task','creative');assert.match(await box.innerText(),/点数/);assert.doesNotMatch(await box.innerText(),/75%/);
     await page.selectOption('#ec-task','');await snap('history');

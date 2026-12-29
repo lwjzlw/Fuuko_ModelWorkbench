@@ -91,9 +91,18 @@ async function loadHandoffs() {
     const waiting=items.some(item=>['pending','ready'].includes(item.state));
     $('generateHandoff').disabled=running||waiting;
     $('handoffJobs').replaceChildren();
+    const latest=jobs.find(job=>job.trigger==='automatic'&&job.owner_run_id);
+    if(latest){
+      const group=jobs.filter(job=>job.trigger==='automatic'&&job.owner_run_id===latest.owner_run_id);
+      const tokens=k=>group.every(job=>Number.isFinite(job.usage?.[k]))?group.reduce((n,job)=>n+job.usage[k],0):'未知';
+      $('handoffJobs').append(el('p','field-hint','最近一次自动整理'+(jobs.length===100?'（仅列最近 100 条记录）':'')+
+        ' · '+group.length+' 次，已生成 '+group.filter(job=>job.status==='complete').length+' 段 · 摘要输入 '+tokens('input_tokens')+'，输出 '+tokens('output_tokens')+' token'));
+    }
     for(const job of jobs.slice(0,5)) {
       const automatic=job.trigger==='automatic';
       const row=el('div','handoff-job');row.append(el('span','',(automatic?'自动接续 · ':'')+(handoffLabels[job.status]||job.status)));
+      const seconds=(Date.parse(job.finished_at)-Date.parse(job.created_at))/1000;
+      if(Number.isFinite(seconds)&&seconds>=0)row.append(el('small','',seconds.toFixed(1)+' 秒'));
       if(job.error)row.append(el('p','long-memory-error',job.error));
       if(job.status==='running')row.append(button(automatic?'停止本次任务':'停止',null,()=>stopHandoffJob(job),'caption-button'));
       if(!['running','cancelling'].includes(job.status)) {

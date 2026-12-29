@@ -10,7 +10,7 @@ async function api(route,body){const r=await fetch(base+route,{method:body===und
 async function main(){
   fs.writeFileSync(path.join(data,'providers.json'),JSON.stringify({schema_version:1,providers:[{id:'api_fixture',label:'Synthetic API',protocol:'anthropic',base_url:'https://synthetic.invalid',model:'fixture-model',auth:{mode:'none'},models:['fixture-model']}]}));
   fs.writeFileSync(path.join(data,'memory_settings.json'),JSON.stringify({version:1,auto_enabled:false,semantic_enabled:false}));
-  const seeded=cp.spawnSync(env.pythonExe(),['-B',path.join(__dirname,'work_graph_seed.py'),data],{encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'}});assert.equal(seeded.status,0,seeded.stderr);
+  const seeded=cp.spawnSync(env.pythonExe(),['-B',path.join(__dirname,'work_graph_seed.py'),data,'--versions'],{encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'}});assert.equal(seeded.status,0,seeded.stderr);
   const seed=JSON.parse(seeded.stdout.trim().split('\n').pop()),mapNode=seed.nodes['工作台/界面/工作地图'];
   server=cp.spawn(env.pythonExe(),['-B',path.join(root,'server.py'),'--data-dir',data,'--idle-seconds','0'],{windowsHide:true,stdio:['ignore','ignore','pipe']});let stderr='';server.stderr.on('data',c=>stderr+=c);
   for(let i=0;i<100;i++){try{session=JSON.parse(fs.readFileSync(path.join(data,'session.json'),'utf8'));break;}catch{}await delay(100);}assert(session,stderr);base='http://127.0.0.1:'+session.port;
@@ -31,6 +31,20 @@ async function main(){
   assert.equal(await more.locator('option[value=tidy]').count(),0,'no reset entry without fixed positions');
   assert(await page.locator('.map-legend').isHidden());
   await page.screenshot({path:path.join(output,'map-node.png')});
+  // A later contribution from another project must not retarget the tested file.
+  for(const revised of [false,true]){
+    if(revised)fs.writeFileSync(path.join(data,'projects','p1','artifact.txt'),'second edition');
+    await workCard.getByRole('button',{name:/记录/}).click();
+    const history=page.locator('dialog.map-history');
+    await history.locator('.map-history-tabs button').filter({hasText:/^收尾/}).click();
+    const entry=history.locator('.map-history-entry').filter({hasText:'工作地图改为按内容生长'});
+    await entry.locator('summary').click();
+    const detail=await entry.innerText();
+    for(const text of ['等外部','只覆盖合成样本','测试目录','artifact.txt','声明/未核验','声明的覆盖范围不含此文件',revised?'版次已过期':'文件与所报哈希一致'])assert(detail.includes(text),detail);
+    assert.equal(await entry.locator('.map-version-stale').count(),Number(revised));
+    await history.screenshot({path:path.join(output,revised?'version-stale.png':'version-matched.png')});
+    await history.getByRole('button',{name:/关闭/}).first().click();
+  }
   // Inbox: open it, check kinds, and that the left column never scrolls sideways.
   const inboxList=page.locator('.map-inbox-list'),inboxToggle=page.locator('.map-inbox-toggle');
   assert(await inboxList.isHidden(),'the inbox starts folded');
@@ -178,12 +192,18 @@ async function main(){
   await page.keyboard.press('Escape');await page.waitForFunction(()=>!document.querySelector('dialog.map-form'));
   // Deep zoom: up to 800%; names keep their on-screen size (only the spacing grows) and, once the camera rests,
   // the world is no longer a composited bitmap layer (text is repainted sharp at the current scale).
-  await delay(400);
-  const fontAt=async k=>{await page.evaluate(k=>MWWorkMap.zoom(k),k);await delay(450);return page.evaluate(()=>{
+  const fontAt=async k=>{await page.evaluate(k=>{
+    // A pending animated fit must not overwrite an explicit zoom on its next frame.
+    if(k===2)document.querySelector('#workPanel .map-zoom-label').click();
+    MWWorkMap.zoom(k);
+  },k);await page.waitForFunction(()=>!document.querySelector('#workPanel .map-world').classList.contains('moving'));
+  return page.evaluate(()=>{
     const label=document.querySelector('#workPanel .map-node.root .map-label');// a pill: not rotated, so its box height is its line height
     const world=document.querySelector('#workPanel .map-world');
     return {k:MWWorkMap.state.cam.k,h:label?label.getBoundingClientRect().height:0,willChange:getComputedStyle(world).willChange,moving:world.classList.contains('moving')};});};
   const z2=await fontAt(2),z6=await fontAt(6),z9=await fontAt(9);
+  assert.equal(z2.k,2,'explicit zoom supersedes animated fit');
+  assert.equal(z6.k,6);
   assert.equal(z9.k,8,'zoom stops at 800%');
   assert(z2.h>0&&Math.abs(z6.h-z2.h)<2,'names keep their screen size when zooming in: '+JSON.stringify([z2,z6]));
   assert(!z6.moving&&z6.willChange==='auto','at rest the world is repainted, not a stretched layer: '+JSON.stringify(z6));
@@ -234,7 +254,8 @@ async function main(){
   await mapPage.evaluate(id=>MWWorkMap.focus(id),mapNode);await mapPage.locator(`#workPanel .map-node.selected[data-id="n:${mapNode}"]`).waitFor();await delay(500);
   const [chatPage]=await Promise.all([page.context().waitForEvent('page'),
     mapPage.locator(`#workPanel .map-node[data-id="n:${mapNode}"] .map-card`).getByRole('button',{name:'继续',exact:true}).click()]);
-  await chatPage.waitForFunction(()=>Boolean(state.chat?.id));assert(await mapPage.locator('#workPanel').isVisible(),'map stays open');await chatPage.close();
+  await chatPage.waitForFunction(()=>typeof state!=='undefined'&&Boolean(state.chat?.id));
+  assert(await mapPage.locator('#workPanel').isVisible(),'map stays open');await chatPage.close();
   const [newChatPage]=await Promise.all([page.context().waitForEvent('page'),
     mapPage.locator(`#workPanel .map-node[data-id="n:${mapNode}"] .map-card select.work-move`).selectOption('chat')]);
   await newChatPage.waitForFunction(()=>document.querySelector('#promptInput')?.value.startsWith('继续推进「工作台 / 界面 / 工作地图」'));

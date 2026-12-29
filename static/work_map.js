@@ -18,12 +18,12 @@ const capScale=()=>Math.min(1,LABEL_CAP/M.cam.k);
 // Fractal layout (world px): leaf circle, the fan a non-root node's children may use, packing slack,
 // and the shortest branch per depth (root→area is longest so the first split reads clearly).
 const LEAF_R=20,FAN=Math.PI*0.92,FAN_PAD=1.12,BRANCH_MIN=[0,150,95,72,62],LABEL_ROOM=120;
-const M={open:false,maximized:false,filter:'',data:null,inboxOpen:false,showLegend:false,
+const M={open:false,maximized:false,filter:'',views:new Map(),data:null,inboxOpen:false,showLegend:false,
   collapsed:new Set(),seenNodes:new Set(),cam:{x:40,y:60,k:0.85},level:'mid',
   nodes:new Map(),edges:new Map(),pos:new Map(),selected:'',serial:0,anim:null,camAnim:null,pendingFocus:'',loaded:false};
 const STATE={open:'未开始',active:'进行中',waiting:'待跟进',blocked:'阻塞',done:'已完成'};
 const STEP_MARK={done:'✓',active:'▶',blocked:'!',pending:'○'};
-const ATTENTION={blocked:'阻塞',failed:'检查失败',verify:'待核验',you:'待跟进',review:'待验收',file:'待归入'};
+const ATTENTION={blocked:'阻塞',failed:'检查失败',verify:'待核验',user:'等用户',external:'等外部',you:'待跟进',review:'待验收',file:'待归入'};
 function toolSearch(){if(M.data)guarded(findWork);}
 
 // ---------------------------------------------------------------- panel shell
@@ -79,10 +79,34 @@ function maximize(on){
     else fit(false);
   });
 }
-function fillFilter(){const want=[['','全部项目'],...(state.allProjects||[]).filter(p=>!p.archived).map(p=>[p.id,p.name])];
-  if(filter.options.length!==want.length||[...filter.options].some((o,i)=>o.value!==want[i][0]||o.textContent!==want[i][1]))filter.replaceChildren(...want.map(([v,t])=>{const o=el('option','',t);o.value=v;return o;}));
-  if(!want.some(([id])=>id===M.filter))M.filter='';
-  filter.value=M.filter;}
+// Virtual views never become project IDs for chat creation or file imports.
+const sourceView=value=>value?.startsWith(':');
+function setScope(params,value){
+  if(sourceView(value))params.set('source',value.slice(1));
+  else if(value)params.set('project_id',value);
+  return params;
+}
+function fillFilter(){
+  const available=(state.allProjects||[]).filter(p=>!p.archived);
+  const main=available.filter(p=>p.kind!=='auxiliary'),owners=new Map(main.map(p=>[p.id,p.name]));
+  const helpers=available.filter(p=>p.kind==='auxiliary').map(p=>[p.id,(owners.get(p.parent_project_id)||'未指定主项目')+' / '+p.name]);
+  helpers.sort((a,b)=>a[1].localeCompare(b[1],'zh-CN'));
+  const groups=[['按工作来源',[['','全部项目'],[':main','主会话工作'],[':auxiliary','辅助工作与子代理'],[':unlinked','未关联会话的工作']]],
+    ['按项目',main.map(p=>[p.id,p.name])],['按辅助项目',helpers]];
+  const sig=JSON.stringify(groups);
+  if(sig!==filter._sig){
+    filter._sig=sig;filter.replaceChildren();
+    for(const [name,options] of groups){
+      if(!options.length)continue;
+      const group=el('optgroup');group.label=name;
+      for(const [id,title] of options)group.append(new Option(title,id));
+      filter.append(group);
+    }
+  }
+  filter.value=M.filter;
+  if(filter.selectedIndex<0)filter.value=M.filter='';
+  filter.title='按来源或项目筛选 · '+filter.selectedOptions[0].textContent;
+}
 filter.addEventListener('change',()=>{M.pendingFocus='';cancelConnect();M.filter=filter.value;guarded(load);});
 function menuGroups(select,groups){
   const sig=JSON.stringify(groups);if(select._sig===sig)return;
@@ -105,7 +129,7 @@ function fillMore(){
   if(M.data?.nodes.some(n=>n.pin))tree.push(['tidy',M.filter?'重排筛选内的工作':'恢复自动布局']);
   const manage=[['removed','最近删除'],['legacy-editor','工作项编辑器']];
   if(M.data?.legacy)manage.push(['import-legacy','导入旧工作项']);
-  if(M.filter||state.project)manage.push(['import-status','导入项目工作清单']);
+  if(!sourceView(M.filter)&&(M.filter||state.project))manage.push(['import-status','导入项目工作清单']);
   menuGroups(more,[['视图',view],['布局',tree],['管理',manage]]);
 }
 function collapseBranches(){
@@ -127,22 +151,31 @@ more.addEventListener('change',()=>{const v=more.value;more.value='';
   else if(v==='legacy-editor')globalThis.MWOrganization?.openOverview();
   else if(v==='import-legacy')act(()=>api('/api/work-graph/import',{}),'已导入');
   else if(v==='removed')guarded(showRemoved);
-  else if(v==='import-status'){const id=M.filter||state.project?.id;if(!id)return;act(()=>api('/api/work-graph/import-status',{project_id:id}),'已导入');}});
+  else if(v==='import-status'){const id=M.filter||state.project?.id;if(!id||sourceView(id))return;act(()=>api('/api/work-graph/import-status',{project_id:id}),'已导入');}});
 
 async function load(){
   const serial=++M.serial;
   fillFilter();
-  let data=await api('/api/work-graph'+(M.filter?'?'+new URLSearchParams({project_id:M.filter}):''));
+  let data;
+  try{data=await api('/api/work-graph'+(M.filter?'?'+setScope(new URLSearchParams(),M.filter):''));}
+  catch(error){
+    if(serial!==M.serial)return;
+    M.filter=M.appliedFilter||'';fillFilter();throw error;
+  }
   if(serial!==M.serial)return;
   // Explicit navigation (including a newly created, still unlinked node)
   // takes priority over a filter left over from the previous view.
   if(M.pendingFocus&&M.filter&&!data.nodes.some(n=>n.id===M.pendingFocus)){
     data=await api('/api/work-graph');
     if(serial!==M.serial)return;
-    M.filter=filter.value='';
+    M.filter='';fillFilter();
   }
-  const first=!M.loaded,changed=M.appliedFilter!==M.filter;
-  if(changed)M.inboxKind='';
+  const first=!M.loaded,changed=M.appliedFilter!==M.filter,newView=changed&&!M.views.has(M.filter);
+  if(changed){
+    if(!first)M.views.set(M.appliedFilter,{collapsed:M.collapsed,seenNodes:M.seenNodes});
+    const saved=M.views.get(M.filter);
+    M.collapsed=saved?.collapsed||new Set();M.seenNodes=saved?.seenNodes||new Set();M.inboxKind='';
+  }
   M.appliedFilter=M.filter;M.loaded=true;M.data=data;
   if(changed||!data.inbox.some(r=>r.kind==='unfiled'&&r.id===M.focusUnfiled))M.focusUnfiled='';
   if(first&&M.standalone)fillFilter();
@@ -150,7 +183,7 @@ async function load(){
   for(const n of data.nodes){const key=n.parent_id&&M.byId.has(n.parent_id)?n.parent_id:'';if(!M.children.has(key))M.children.set(key,[]);M.children.get(key).push(n);}
   // New subtrees that are all done start folded; the user's own folds are kept.
   for(const n of data.nodes)if(!M.seenNodes.has(n.id)){M.seenNodes.add(n.id);if(M.children.has(n.id)&&subtreeDone(n.id))M.collapsed.add('n:'+n.id);}
-  if(first){
+  if(newView){
     const available=viewport.clientWidth*viewport.clientHeight;
     if(data.nodes.length>Math.max(24,available/(135*70)))collapseBranches();
   }
@@ -192,15 +225,31 @@ function renderInbox(){
   toggle.setAttribute('aria-expanded',String(M.inboxOpen));
   list.hidden=select.hidden=!M.inboxOpen;
   if(!M.inboxOpen)return;
-  const types=new Map();
-  for(const item of all)types.set(item.attention,(types.get(item.attention)||0)+1);
-  if(!types.has(M.inboxKind))M.inboxKind='';
-  select.hidden=types.size<2;
-  const rows=M.inboxKind?all.filter(r=>r.attention===M.inboxKind):all;
-  const sig=JSON.stringify([M.appliedFilter,M.inboxKind,[...types],M.pathSignature,rows.map(r=>[r.kind,r.id,r.revision,r.attention,r.waiting_on,r.next_action,r.latest?.id,
-    r.chat_id,r.kind==='node'?pathOf(r.id):r.title])]);
+  // An old wait may also have a failed/not-run check. Keep both entry points,
+  // never replace the primary warning or count a row twice in the total.
+  const types=new Map(),origins=new Map();
+  for(const item of all){
+    types.set(item.attention,(types.get(item.attention)||0)+1);
+    if(item.wait_origin)origins.set(item.wait_origin,(origins.get(item.wait_origin)||0)+1);
+  }
+  const byOrigin=M.inboxKind?.startsWith('wait:');
+  if(!(byOrigin?origins.has(M.inboxKind.slice(5)):types.has(M.inboxKind)))M.inboxKind='';
+  select.hidden=types.size+origins.size<2;
+  const rows=M.inboxKind?all.filter(r=>byOrigin?r.wait_origin===M.inboxKind.slice(5):r.attention===M.inboxKind):all;
+  const sig=JSON.stringify([M.appliedFilter,M.inboxKind,[...types],[...origins],M.pathSignature,rows.map(r=>[r.kind,r.id,r.revision,r.attention,r.assessment,r.wait_origin,r.waiting_on,r.next_action,r.latest?.id,
+    r.chat_id,r.latest_outside_filter,r.kind==='node'?pathOf(r.id):r.title])]);
   if(list._sig===sig)return;list._sig=sig;list.replaceChildren();list.scrollTop=0;
-  select.replaceChildren(new Option('全部',''),...[...types].map(([id,count])=>new Option(ATTENTION[id]+' '+count,id)));
+  select.replaceChildren(new Option('全部',''));
+  const group=el('optgroup');group.label='首要提示';
+  for(const [id,count] of types)group.append(new Option(ATTENTION[id]+' '+count,id));
+  select.append(group);
+  if(origins.size){
+    const waits=el('optgroup');waits.label='等待对象（含有其他提示的工作）';
+    for(const [id,label] of [['user','用户'],['external','外部'],['manual','手动标记'],['legacy','对象未指定']]){
+      if(origins.has(id))waits.append(new Option(label+' '+origins.get(id),'wait:'+id));
+    }
+    select.append(waits);
+  }
   select.value=M.inboxKind;
   if(!rows.length){list.append(el('p','work-empty','暂无待办'));return;}
   let count=0;
@@ -218,10 +267,16 @@ function blocker(w){
   const status={failed:'failed',verify:'not_run'}[w.attention];
   if(status)return w.latest?.checks?.find(c=>c.status===status)?.summary;
 }
+function followupNote(w){
+  if(w.assessment)return '';
+  const {failed,not_run}=w.check_counts||{};
+  return [({legacy:'待跟进对象未指定',manual:'手动等待',user:'等用户',external:'等外部'})[w.wait_origin],
+    failed&&('失败 '+failed),not_run&&('未运行 '+not_run)].filter(Boolean).join(' · ');
+}
 function inboxRow(r){
   const row=el('div','map-inbox-row '+r.attention),top=el('button','map-inbox-title');top.type='button';
   const node=r.kind==='node',path=node?pathOf(r.id):[r.title];
-  top.append(badge(ATTENTION[r.attention],r.attention),el('strong','',path.slice(-2).join(' / ')));
+  top.append(badge(r.assessment?.label||ATTENTION[r.attention],r.attention),el('strong','',path.slice(-2).join(' / ')));
   top.title=path.join(' / ');
   top.addEventListener('click',()=>{
     M.inboxOpen=false;renderInbox();
@@ -230,7 +285,9 @@ function inboxRow(r){
     const card=M.nodes.get('unfiled')?.querySelector('.map-card');if(card)card.scrollTop=0;
   });
   row.append(top);
-  const what=(node&&blocker(M.byId.get(r.id)))||r.waiting_on||r.next_action||r.latest?.summary;
+  const note=[r.latest_outside_filter?'跨范围最近收尾':'',followupNote(r)].filter(Boolean).join(' · ');
+  if(note&&note!==ATTENTION[r.attention])row.append(el('span','map-sub',note));
+  const what=r.assessment?.note||r.latest?.suggested_path||(node&&blocker(M.byId.get(r.id)))||r.waiting_on||r.next_action||r.latest?.summary;
   if(what)row.append(el('p','map-inbox-text',what));
   if(!node)row.append(fileSelect(r.id));
   return row;
@@ -254,7 +311,7 @@ function model(){
 }
 const kids=n=>M.collapsed.has(n.id)?[]:n.children;
 function levelFor(k){let level='far';for(const [name,min] of LEVELS)if(k>=min)level=name;return level;}
-const urgency=['blocked','failed','verify','you','review','active'];
+const urgency=['blocked','failed','verify','user','external','you','review','active'];
 // Count work once, independent of how many levels of grouping are visible.
 function counts(n){
   if(n.stats)return n.stats;
@@ -270,7 +327,7 @@ function counts(n){
     stats.total++;
     if(w.state==='done')stats.done++;
     else if(w.attention){stats.pending++;include(w.attention);}
-    else if(w.state==='active')include('active');
+    else if(!w.assessment&&w.state==='active')include('active');
   }
   return n.stats=stats;
 }
@@ -287,20 +344,31 @@ function nodeEl(n){
 }
 // Dot size by role: the root is largest, areas next, branches slightly larger than leaves.
 function dotRadius(n){return n.kind==='root'?15:n.kind==='area'||n.kind==='unfiled'?10:n.children.length?8:6;}
+function displayName(w){
+  if(w.assessment?.kind==='old'&&/^\?+/.test(w.title))return '旧稿 · '+w.title;
+  return w.title;
+}
+function hints(w){
+  return w.assessment?[w.assessment.note]:[w.waiting_on&&('待跟进 · '+w.waiting_on),w.next_action&&('下一步：'+w.next_action)];
+}
 function statusText(w){
+  if(w.assessment)return w.assessment.label;
   if(w.attention)return ATTENTION[w.attention];
   if(w.state==='open'&&!w.progress.total&&(w.chat_count||w.latest))return '有记录';
   return STATE[w.state]||w.state;
 }
 function containerOf(n){
   const w=n.node;
-  return Boolean(w&&n.children.length&&w.state==='open'&&!w.attention&&!w.latest&&!w.chat_count&&!w.progress.total&&!w.next_action&&!w.result);
+  if(w?.path_only)return true;
+  return Boolean(w&&n.children.length&&w.state==='open'&&!w.attention&&!w.latest&&!w.chat_count&&!w.progress.total&&!w.next_action&&!w.result&&!w.note);
 }
 function aggregate(n){
-  const c=counts(n);return c.priority?'agg-'+c.priority:c.total&&c.total===c.done?'agg-done':'';
+  // A folder contains work of different outcomes. Never paint the entire branch as a failed check.
+  const c=counts(n);
+  return c.pending?'agg-pending':c.total&&c.total===c.done?'agg-done':c.priority==='active'?'agg-active':'';
 }
 function shortTitle(text,max=16){const chars=Array.from(text),end=Math.floor(max/3);return chars.length>max?chars.slice(0,max-end-1).join('')+'…'+chars.slice(-end).join(''):text;}
-function foldBadge(n,count){const folded=M.collapsed.has(n.id),b=button(n.indexed?'＋':folded?'+'+count:'−',null,e=>{e.stopPropagation();if(folded)M.collapsed.delete(n.id);else M.collapsed.add(n.id);render({anchor:n.id});},'map-fold');
+function foldBadge(n,count){const folded=M.collapsed.has(n.id),b=button(!folded?'−':n.indexed?'＋':'+'+count,null,e=>{e.stopPropagation();if(folded)M.collapsed.delete(n.id);else M.collapsed.add(n.id);render({anchor:n.id});},'map-fold');
   b.title=folded?'展开下级（共 '+count+' 个节点）':'收起';b.setAttribute('aria-expanded',String(!folded));b.setAttribute('aria-label',(folded?'展开':'收起')+'：'+(n.node?.title||''));return b;}
 function bar(p){const box=el('span','work-bar');box.title=p.total?`${p.done}/${p.total}`:'还没有步骤';const f=el('span','work-bar-fill');f.style.width=p.total?Math.round(p.done/p.total*100)+'%':'0%';box.append(f);return box;}
 function badge(text,cls){return el('span','work-badge '+cls,text);}
@@ -309,14 +377,14 @@ function ago(stamp){const t=new Date(stamp).getTime();if(!t)return '';const m=Ma
 function paintNode(node,n){
   const L=M.level,w=n.node,selected=M.selected===n.id,folded=M.collapsed.has(n.id)&&n.children.length>0,c=counts(n);
   const container=containerOf(n);
-  node.className='map-node '+n.kind+' lv-'+L+(selected?' selected':'')+(w?' st-'+w.state+(w.attention?' at-'+w.attention:''):'')+
+  node.className='map-node '+n.kind+' lv-'+L+(selected?' selected':'')+(w?' st-'+(w.assessment?'assessed':w.state)+(w.attention?' at-'+w.attention:''):'')+
     (kids(n).length?' branch':'')+(folded?' folded':'')+(container?' container '+aggregate(n):'')+(w?.pin?' pinned':'');
   node.style.setProperty('--r',dotRadius(n)+'px');
   node.replaceChildren();
-  const text=n.kind==='root'?'全部工作':n.kind==='unfiled'?'待归入 '+M.data.unfiled_total:w.title;
+  const text=n.kind==='root'?(M.appliedFilter?'筛选结果':'全部工作'):n.kind==='unfiled'?'待归入 '+M.data.unfiled_total:displayName(w);
   const dot=el('span','map-dot');
   dot.title=n.kind==='root'?'全部工作：点一下看全貌':n.kind==='unfiled'?'还没归到任何工作的收尾：点一下逐条归入'
-    :[pathOf(w.id).join(' / '),container?'目录':statusText(w),w.state!=='done'&&w.waiting_on&&('待跟进 · '+w.waiting_on),w.state!=='done'&&w.next_action&&('下一步：'+w.next_action),w.pin&&'位置是拖动固定的（菜单里可恢复自动位置）'].filter(Boolean).join('\n');
+    :[pathOf(w.id).join(' / '),container?'目录':statusText(w),...(!w.path_only&&w.state!=='done'?hints(w):[]),w.pin&&'位置是拖动固定的（菜单里可恢复自动位置）'].filter(Boolean).join('\n');
   node.setAttribute('role','group');node.setAttribute('aria-label',dot.title.split('\n')[0]);
   node.append(dot);
   // Leaf names run outward along their branch; branch names lie along the branch that leads in (not hung
@@ -330,7 +398,7 @@ function paintNode(node,n){
   }else if(n.kind==='root'&&L!=='far')label.append(el('span','map-label-sub',c.total+' 项工作'));
   else if(w&&L==='near'){
     const sub=container?[]:[statusText(w)];
-    if(w.progress.total&&w.state!=='done')sub.push(w.progress.done+'/'+w.progress.total+' 步');
+    if(!w.path_only&&!w.assessment&&w.progress.total&&w.state!=='done')sub.push(w.progress.done+'/'+w.progress.total+' 步');
     else if(c.total)sub.push(c.done+'/'+c.total+' 项完成');
     if(container&&c.pending)sub.push('待办 '+c.pending);
     if(sub.length)label.append(el('span','map-label-sub',sub.join(' · ')));
@@ -360,7 +428,7 @@ function cardFor(n){
         try{
           if(shown===records.length&&records.length){
             const query=new URLSearchParams({before:cursor});
-            if(project)query.set('project_id',project);
+            setScope(query,project);
             const page=await api('/api/work-graph/unfiled?'+query);
             if(!list.isConnected||project!==M.appliedFilter)return;
             cursor=page.unfiled.at(-1)?.id;
@@ -377,6 +445,8 @@ function cardFor(n){
       while(shown<end){
         const u=records[shown++],row=el('div','map-unfiled-row');
         row.dataset.closeoutId=u.id;
+        if(u.valid_through)row.append(el('span','map-sub','有效至 '+u.valid_through));
+        if(u.suggested_path)row.append(el('strong','map-sub','归类建议 · '+u.suggested_path));
         row.append(el('p','map-line',u.summary||'（无摘要）'),el('span','map-sub',[u.project_name,u.chat_title,ago(u.created_at)].filter(Boolean).join(' · ')),fileSelect(u.id));
         list.append(row);
       }
@@ -390,13 +460,14 @@ function cardFor(n){
     parent.title=pathOf(w.parent_id).join(' / ');card.append(parent);
   }
   const top=el('div','map-row');
-  top.append(el('strong','map-title',w.title),folder?badge('目录','state'):badge(statusText(w),w.attention||'state '+w.state));
+  top.append(el('strong','map-title',displayName(w)),folder?badge('目录','state'):badge(statusText(w),w.attention||'state '+(w.assessment?'assessed':w.state)));
   card.append(top);
   const meta=el('div','map-row');
-  if(w.progress.total&&!done)meta.append(bar(w.progress),el('span','map-sub',w.progress.done+'/'+w.progress.total+' 步'));
+  if(!w.path_only&&!w.assessment&&w.progress.total&&!done)meta.append(bar(w.progress),el('span','map-sub',w.progress.done+'/'+w.progress.total+' 步'));
   else if(c.total)meta.append(bar(c),el('span','map-sub',c.done+'/'+c.total+' 项完成'));
   if(c.pending)meta.append(el('span','map-sub','待办 '+c.pending));
-  if(w.projects.length){
+  if(w.path_only)meta.append(el('span','map-sub','仅显示路径'));
+  else if(w.projects.length){
     const names=el('span','map-sub map-projects',w.projects.join('、'));names.title=names.textContent;meta.append(names);
   }
   if(meta.childNodes.length)card.append(meta);
@@ -427,25 +498,37 @@ function cardFor(n){
     const compact=text.replace(/\s+/g,' ');
     detail.append(el('summary','',compact.length>65?compact.slice(0,65)+'…':compact),el('p','map-line',text));card.append(detail);
   }
-  if(done)line('结果',w.result);
-  else{
+  if(!w.path_only&&done)line('结果',w.result);
+  if(!w.path_only&&!done&&w.assessment){
+    line('核对结果',w.assessment.note,w.attention==='failed'?'issue':'');
+    const original=[STATE[w.state],w.assessment.previous&&ATTENTION[w.assessment.previous],
+      w.waiting_on,w.next_action,w.latest?.summary,...(w.latest?.checks||[]).filter(c=>c.status!=='passed').map(c=>c.summary)];
+    const history=el('details','map-detail map-before-review');
+    history.append(el('summary','','核对前的状态与收尾'),el('p','map-line muted',original.filter(Boolean).join('\n')));
+    card.append(history);
+  }else if(!w.path_only&&!done){
     if(w.attention==='failed'||w.attention==='verify')line(ATTENTION[w.attention],blocker(w),'issue');
+    line('',followupNote(w),'muted');
+    if(w.latest?.valid_through&&w.wait_origin!=='manual')line('有效至',w.latest.valid_through,'muted');
     line('待跟进',w.waiting_on,'you');line('下一步',w.next_action);
   }
-  if(w.latest)line([ago(w.latest.created_at),w.latest.project_name].filter(Boolean).join(' · '),w.latest.summary,'muted');
-  line('备注',w.note,'muted');
-  if(w.steps.length){
+  if(!w.path_only){
+    if(w.latest&&!w.assessment)line([w.latest_outside_filter?'跨范围最近收尾':'',ago(w.latest.created_at),w.latest.project_name].filter(Boolean).join(' · '),w.latest.summary,'muted');
+    line('限制',w.latest?.limitations?.join('\n'),'muted');
+    line('备注',w.note,'muted');
+  }
+  if(!w.path_only&&w.steps.length){
     function steps(items){
       const ul=el('ul','map-steps');
       for(const s of items){const li=el('li','map-step '+s.status);
         li.append(el('span','map-step-mark',STEP_MARK[s.status]||'○'),el('span','',s.title));ul.append(li);}
       return ul;
     }
-    if(w.steps.length<=3&&!done)card.append(steps(w.steps));
+    if(w.steps.length<=3&&!done&&!w.assessment)card.append(steps(w.steps));
     else{
       const plan=el('details','map-plan');
-      plan.append(el('summary','','全部步骤 · '+w.steps.length),steps(w.steps));card.append(plan);
-      if(!done){
+      plan.append(el('summary','',(w.assessment?'原步骤 · ':'全部步骤 · ')+w.steps.length),steps(w.steps));card.append(plan);
+      if(!done&&!w.assessment){
         const active=['blocked','active','pending'].flatMap(state=>w.steps.filter(s=>s.status===state)).slice(0,2);
         if(active.length)plan.before(steps(active));
       }
@@ -456,7 +539,7 @@ function cardFor(n){
     for(const child of n.children){
       const work=child.node,entry=button('',null,()=>focusNode(child.id),'map-child');
       const sub=counts(child),info=containerOf(child)?(sub.pending?'待办 '+sub.pending:sub.total+' 项'):statusText(work);
-      entry.append(el('span','',work.title),el('small','map-sub',info));list.append(entry);
+      entry.append(el('span','',displayName(work)),el('small','map-sub',info));list.append(entry);
     }
     card.append(list);
   }
@@ -472,10 +555,10 @@ function nodeMenu(w,{folder,hasChat,expand,fold}){
   const select=el('select','text-input work-move');select.setAttribute('aria-label','更多操作：'+w.title);select.title='更多操作';
   select.addEventListener('pointerdown',e=>e.stopPropagation());
   const work=[],organize=[['edit','改名和备注…'],['connect','连接到…'],['merge','合并到…']];
-  if(hasChat||folder)work.push(['chat','在新会话中继续']);
+  if((hasChat||folder)&&(!sourceView(M.appliedFilter)||chatProject(w)))work.push(['chat','在新会话中继续']);
   if(!folder)work.push(['child','添加子项…']);
   if(!folder&&expand)work.push(['fold',expand]);
-  if(w.state!=='done'&&w.attention!=='review')work.push(['accept','标记为完成']);
+  if(!w.path_only&&w.state!=='done'&&w.attention!=='review')work.push(['accept','标记为完成']);
   if(w.pin)organize.push(['unpin','恢复自动位置']);
   menuGroups(select,[['工作',work],['整理',organize],['管理',[['remove','删除…']]]]);
   select.addEventListener('change',()=>{const v=select.value;select.value='';if(!v)return;
@@ -509,13 +592,13 @@ function showHistory(w){
     },'work-chat-link');
     if(chat){item.append(open,source);return item;}
     item.append(source,el('p','map-history-summary',row.summary));
+    if(row.checks.some(c=>c.version_status==='stale'))item.append(el('strong','map-version-stale','记录的版次已过期，需重新验证'));
     const detail=el('details','map-history-detail');detail.append(el('summary','','收尾详情'));
     function field(label,value){if(value)detail.append(el('p','map-line',label+' · '+value));}
-    for(const check of row.checks){
-      const status=({passed:'通过',failed:'失败',not_run:'未运行'})[check.status]||check.status;
-      field([status,check.verification_label].filter(Boolean).join(' / '),check.summary);
-    }
-    field('改动',row.change_list.join('\n'));field('待跟进',row.pending.join('\n'));
+    for(const check of row.checks)MWOrganization.closeoutCheck(check,field);
+    if(row.checks.length)detail.append(el('p','map-sub','回执关联、命令启动目录与文件版次均不证明脚本内部路径、实际测试覆盖或用户验收。'));
+    field('改动',row.change_list.join('\n'));field(ATTENTION[row.waiting_for]||'待跟进（对象未指定）',row.pending.join('\n'));
+    field('限制',row.limitations?.join('\n'));
     field('下一步',row.next_action);field('生效',row.activation);field('备份',row.backups.join('\n'));
     if(detail.childElementCount>1)item.append(detail);
     item.append(open);return item;
@@ -527,7 +610,7 @@ function showHistory(w){
     const next=button('加载更多',null,()=>fetchPage(next.dataset.cursor),'secondary-button map-history-more');
     async function fetchPage(before){
       const params=new URLSearchParams({id:w.id,kind});
-      if(project)params.set('project_id',project);
+      setScope(params,project);
       if(before)params.set('before',before);
       next.disabled=true;hint.textContent='读取中…';
       try{
@@ -555,7 +638,7 @@ function showHistory(w){
 }
 async function findWork(){
   const index=new Map();
-  for(const w of M.data.nodes)index.set(w.id,[pathOf(w.id).join(' / '),...w.projects,w.note,w.waiting_on,w.next_action,
+  for(const w of M.data.nodes)index.set(w.id,w.path_only?pathOf(w.id).join(' / ').toLowerCase():[pathOf(w.id).join(' / '),...w.projects,w.note,w.assessment?.label,w.assessment?.note,w.latest?.valid_through,w.waiting_on,w.next_action,
     w.result,w.latest?.summary,...w.steps.map(s=>s.title)].filter(Boolean).join('\n').toLowerCase());
   const id=await pickNode('查找工作',nodeOptions(),'',index);
   if(!id)return;
@@ -672,7 +755,7 @@ async function tidy(){
   cancelConnect();
   const ids=(M.data?.nodes||[]).filter(n=>n.pin).map(n=>n.id);
   if(ids.length)await api('/api/work-graph/unpin',{ids});
-  M.selected='';await load();requestAnimationFrame(()=>fit(true));toast('已恢复自动布局');
+  M.selected='';await load();if(M.open)fit(true);toast('已恢复自动布局');
 }
 // Connect: give a node a new parent by clicking the parent on the map (a line follows the pointer; the centre is the
 // top level), or pick it from the list. Esc or a click on empty space cancels.
@@ -711,9 +794,20 @@ async function connectFromList(){
   if((w.parent_id&&M.byId.has(w.parent_id)?w.parent_id:'')===target){toast('它已经在那里');return;}
   await act(async()=>{await api('/api/work-node/move',{id:w.id,revision:c.revision,parent_id:target||null});},'已连接到「'+(target?titleOf('n:'+target):'最上层')+'」下面',w.id);
 }
+function chatProject(w){
+  const scope=M.appliedFilter;
+  if(sourceView(scope)){
+    // Do not silently create a regular chat because a helper lives inside a
+    // regular project. For unattached work, use only the current main project.
+    if(scope===':unlinked')return state.project?.kind==='regular'?state.project.id:null;
+    const id=w.chats.at(-1)?.project_id||(!w.latest_outside_filter&&w.latest?.project_id);
+    return state.projects.find(p=>p.id===id&&p.kind===(scope===':main'?'regular':'auxiliary'))?.id;
+  }
+  return scope||(M.standalone&&(w.latest?.project_id||w.chats.at(-1)?.project_id))||state.project?.id;
+}
 async function startChat(w){
   if(M.standalone)return startChatInWindow(w);
-  const projectId=M.filter||state.project?.id;
+  const projectId=chatProject(w);
   if(!projectId)throw new Error('请先选择一个项目。');
   const provider=state.provider,model=state.model;const chat=(await api('/api/chats',{project_id:projectId,provider,model})).chat;
   await api('/api/work-node/chat',{chat_id:chat.id,node_id:w.id});
@@ -724,7 +818,7 @@ async function startChat(w){
 // Standalone map: the new chat goes into the project this work last happened in, opens in its own window and
 // finds the prompt prefilled (server draft), so the map stays where it is.
 async function startChatInWindow(w){
-  const projectId=M.filter||w.latest?.project_id||w.chats.at(-1)?.project_id||state.project?.id;
+  const projectId=chatProject(w);
   if(!projectId)throw new Error('这项工作还没有关联项目：请在工作台主窗口打开一个项目后再开新会话。');
   const chat=(await api('/api/chats',{project_id:projectId,provider:state.provider,model:state.model})).chat;
   await api('/api/work-node/chat',{chat_id:chat.id,node_id:w.id});
@@ -756,10 +850,16 @@ function layoutFractal(root,visible){
   // Top level: pack the areas' circles tightly around the centre (largest first, each at the nearest free spot
   // along a spiral) instead of one huge ring, so the middle is not left empty and trunks get natural lengths.
   const areas=kids(root),spots=[];
-  // A folded overview is an index. Keep every title horizontal, away from its fold control.
-  if(areas.length+1===visible.length&&areas.some(a=>a.children.length)&&!areas.some(a=>a.node?.pin)){
-    root.indexed=true;
-    areas.forEach((area,i)=>{area.indexed=true;area.x=38;area.y=58*(i+1);area.angle=0;});
+  // A folded overview or short filtered branch fits as horizontal rows.
+  // Keep hand-placed nodes in their original graph layout.
+  const folded=areas.length+1===visible.length&&areas.some(a=>a.children.length);
+  const compact=M.appliedFilter&&visible.length<=14&&visible.every(n=>n.depth<=4);
+  if((folded||compact)&&!visible.some(n=>n.node?.pin)){
+    const spacing=visible.length>10?46:58;
+    visible.forEach((n,i)=>{
+      n.indexed=true;n.angle=0;n.y=i*spacing;
+      n.x=i?38+(n.depth-1)*20:0;
+    });
     return orient();
   }
   // Nested enclosing circles grow exponentially for a long or uneven branch.
@@ -870,18 +970,18 @@ function render({fitAfter=false,anchor=''}={}){
   // Bounds leave room for the names that run outward from the outermost dots.
   const xs=visible.map(v=>v.x),ys=visible.map(v=>v.y);
   const bounds={minX:Math.min(...xs)-LABEL_ROOM,minY:Math.min(...ys)-LABEL_ROOM*0.6,maxX:Math.max(...xs)+LABEL_ROOM,maxY:Math.max(...ys)+LABEL_ROOM*0.6};
-  if(root.indexed)Object.assign(bounds,{minX:-22,maxX:304,minY:-24,maxY:Math.max(...ys)+26});
+  if(root.indexed)Object.assign(bounds,{minX:root.x-22,maxX:Math.max(...xs)+266,minY:root.y-24,maxY:Math.max(...ys)+26});
   viewport.classList.toggle('indexed',!!root.indexed);
   M.layout={visible,targets,bounds,indexed:!!root.indexed};
   tweenTo(targets);
   requestAnimationFrame(cullLabels);
   const blank=!M.data.nodes.length&&!M.data.unfiled_total;
   stage.classList.toggle('is-empty',blank);empty.hidden=!blank;legend.hidden=blank||!M.showLegend;
-  if(blank){empty.replaceChildren(el('p','',M.filter?'此项目暂无工作':'暂无工作'));
+  if(blank){empty.replaceChildren(el('p','',M.filter?'当前范围暂无工作':'暂无工作'));
     const actions=el('div','map-actions');actions.append(button('新建工作',null,()=>guarded(()=>addNode()),'secondary-button'));
     if(M.data.legacy)actions.append(button(`导入旧工作项（${M.data.legacy.workstreams} 条线、${M.data.legacy.items} 个目标）`,null,()=>act(()=>api('/api/work-graph/import',{}),'已导入'),'secondary-button'));
     empty.append(actions);}
-  if(fitAfter)requestAnimationFrame(()=>fit(false));
+  if(fitAfter)fit(false);
 }
 function screenOf(p){return {x:p.x*M.cam.k+M.cam.x,y:p.y*M.cam.k+M.cam.y};}
 function tweenTo(targets){
@@ -903,7 +1003,7 @@ function drawEdges(targets){
     if(!t.parent)continue;const p=M.pos.get(t.parent);if(!p)continue;
     let path=M.edges.get(id);if(!path){path=document.createElementNS(SVG,'path');path.classList.add('map-edge');edgeLayer.append(path);M.edges.set(id,path);}
     path.setAttribute('d',M.layout.indexed?`M${p.x} ${p.y}V${cur.y-10}q0 10 10 10H${cur.x}`:`M${p.x} ${p.y}L${cur.x} ${cur.y}`);path.dataset.depth=String(Math.min(t.depth||1,4));
-    const w=M.nodes.get(id)?._model?.node;path.classList.toggle('done',w?.state==='done');path.classList.toggle('you',w?.attention==='you');seen.add(id);}
+    const w=M.nodes.get(id)?._model?.node;path.classList.toggle('done',w?.state==='done');path.classList.toggle('you',['user','external','you'].includes(w?.attention));seen.add(id);}
   for(const [id,path] of M.edges)if(!seen.has(id)){path.remove();M.edges.delete(id);}
   if(minX===Infinity)return;
   const ox=minX-60,oy=minY-60,w=maxX-minX+120,h=maxY-minY+120;
@@ -927,7 +1027,7 @@ function applyCamera(){
   if(Math.abs(k-(M.culledAt||0))>0.02){M.culledAt=k;scheduleCull();}
   const level=levelFor(k);if(level!==M.level&&M.data){M.level=level;viewport.dataset.level=level;for(const n of M.layout.visible)nodeEl(n);scheduleCull();}else M.level=level;
 }
-function zoomAt(px,py,k){if(!Number.isFinite(k)||k<=0)return;k=Math.max(M.zoomFloor||K_MIN,Math.min(K_MAX,k));const r=k/M.cam.k;M.cam.x=px-(px-M.cam.x)*r;M.cam.y=py-(py-M.cam.y)*r;M.cam.k=k;applyCamera();}
+function zoomAt(px,py,k){if(!Number.isFinite(k)||k<=0)return;cancelAnimationFrame(M.camAnim);k=Math.max(M.zoomFloor||K_MIN,Math.min(K_MAX,k));const r=k/M.cam.k;M.cam.x=px-(px-M.cam.x)*r;M.cam.y=py-(py-M.cam.y)*r;M.cam.k=k;applyCamera();}
 function zoomBy(f){const r=viewport.getBoundingClientRect();animateCamera(null,M.cam.k*f,{x:r.width/2,y:r.height/2});}
 function animateCamera(target,k,pivot){
   cancelAnimationFrame(M.camAnim);const start={...M.cam},t0=performance.now(),D=matchMedia('(prefers-reduced-motion: reduce)').matches?0:320;k=Math.max(M.zoomFloor||K_MIN,Math.min(K_MAX,k));
@@ -1070,10 +1170,10 @@ async function paintChip(force=false){
   try{const {node}=await api('/api/work-node/for-chat?'+new URLSearchParams({chat_id:key}));if(serial!==chipState.serial)return;
     if(!node||node.state==='done'){chip.hidden=true;return;}
     chip.dataset.node=node.id;const parts=[el('span','goal-chip-dot'+(node.attention?' '+node.attention:'')),el('span','goal-chip-title',node.path.slice(-2).join(' / '))];
-    if(node.progress.total)parts.push(el('span','goal-chip-meta',`${node.progress.done}/${node.progress.total}`));
-    if(node.attention)parts.push(el('span','goal-chip-meta '+node.attention,ATTENTION[node.attention]));
-    const sig=JSON.stringify([node.id,node.path,node.progress,node.attention]);if(chip._sig!==sig){chip._sig=sig;chip.replaceChildren(...parts);}
-    chip.title=[node.path.join(' / '),node.waiting_on&&('待跟进 · '+node.waiting_on),node.next_action&&('下一步：'+node.next_action),'点击在工作地图中查看'].filter(Boolean).join('\n');
+    if(!node.assessment&&node.progress.total)parts.push(el('span','goal-chip-meta',`${node.progress.done}/${node.progress.total}`));
+    if(node.attention||node.assessment)parts.push(el('span','goal-chip-meta '+(node.attention||''),statusText(node)));
+    const sig=JSON.stringify([node.id,node.path,node.progress,node.attention,node.assessment]);if(chip._sig!==sig){chip._sig=sig;chip.replaceChildren(...parts);}
+    chip.title=[node.path.join(' / '),...hints(node),'点击在工作地图中查看'].filter(Boolean).join('\n');
     chip.hidden=false;}catch{if(serial===chipState.serial){chip.hidden=true;chipState.stale=true;}}
 }
 const org=globalThis.MWOrganization;

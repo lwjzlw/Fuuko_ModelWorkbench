@@ -126,7 +126,7 @@ globalThis.MWSidebar=(()=>{
     if(state.chat?.id===chat.id)Object.assign(state.chat,saved);
     if(action==='file'||action==='restore')await refreshChats(chat.project_id);
     await refreshActiveRuns();
-    if(action==='file')toast('已收入此项目的「子代理会话」');
+    if(action==='file')toast('已收入此项目的「辅助会话与子代理」');
     if(action==='restore')toast('已恢复为普通会话');
   }
   function dialogFor(title){
@@ -137,26 +137,229 @@ globalThis.MWSidebar=(()=>{
     dialog.append(head);dialog.addEventListener('close',()=>dialog.remove(),{once:true});
     document.body.append(dialog);dialog.showModal();return dialog;
   }
-  async function agents(project){
-    closeMenu();
-    const data=await api('/api/chats?'+new URLSearchParams({project_id:project.id,subagents:'1'}));
-    const dialog=dialogFor('子代理会话 · '+project.name);
-    const list=el('div','sidebar-choices');dialog.append(list);
-    for(const c of data.chats){
-      const item=el('div','agent-item'),pick=button('',null,()=>{dialog.close();guarded(()=>loadChat(c.id));},'sidebar-choice');
-      pick.append(el('strong','',c.title),el('small','',[c.subagent==='worker'?'工作台':'外部',c.model,dayLabel(c.updated_at),c.archived?'已归档':''].filter(Boolean).join(' · ')));
-      item.append(pick);
-      if(c.subagent==='external')item.append(button('移回主列表',null,()=>guarded(async()=>{
-        await act(c,'restore');item.remove();if(!list.children.length)dialog.close();
-      }),'secondary-button'));
-      list.append(item);
+  const auxKinds={auxiliary:'辅助项目',external:'外部子代理',worker:'工作台派工',delegation:'原生委派',team:'项目托管'};
+  const auxActive=new Set(['running','waiting','needs_input','queued']);
+  // Older services only know about auxiliary project folders and the sidebar's
+  // explicit subagent flag. Never infer a caller from a title or a path.
+  async function legacyAuxiliary(projectId,signal){
+    const rows=[],jobs=[];
+    for(const p of state.allProjects){
+      const aux=p.kind==='auxiliary',owner=aux?p.parent_project_id:p.id;
+      if(projectId&&owner!==projectId)continue;
+      if(aux)jobs.push([p,false]);
+      if(state.sidebarFeatures&&(!signature||counts[p.id]))jobs.push([p,true]);
     }
-    if(!list.children.length)list.append(el('p','field-hint','暂无子代理会话'));
+    let failures=0;
+    async function read(){
+      while(jobs.length&&!signal.aborted){
+        const [p,agents]=jobs.shift(),query=new URLSearchParams({project_id:p.id});
+        if(agents)query.set('subagents','1');
+        try{
+          const result=await api('/api/chats?'+query,undefined,signal);
+          for(const c of result.chats||[]){
+            // A pre-sidebar host can ignore an unknown query parameter.
+            if(c.origin==='delegation'||(agents&&!c.subagent))continue;
+            rows.push({...c,kind:c.subagent||'auxiliary',project_name:p.name,project_archived:p.archived,
+              owner_project_id:p.kind==='auxiliary'?p.parent_project_id:p.id,parents:[]});
+          }
+        }catch{failures++;}
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(4,jobs.length)},read));
+    return {rows,legacy:true,failures};
   }
+  async function auxiliaryIndex(projectId,signal){
+    const route='/api/auxiliary-index'+(projectId?'?'+new URLSearchParams({project_id:projectId}):'');
+    try{
+      const result=await api(route,undefined,signal);
+      if(!Array.isArray(result.rows))throw new Error('辅助会话列表格式有误。');
+      return result;
+    }catch(e){
+      if(e.status!==404)throw e;
+      return legacyAuxiliary(projectId,signal);
+    }
+  }
+  function auxSelect(label,choices){
+    const select=el('select','text-input');
+    select.setAttribute('aria-label',label);
+    for(const [key,value] of choices)select.add(new Option(value,key));
+    return select;
+  }
+  function auxiliaryDialog(project){
+    closeMenu();
+    const dialog=dialogFor('辅助会话与子代理');
+    dialog.classList.add('auxiliary-dialog');
+    dialog.setAttribute('aria-label','辅助会话与子代理');
+    const heading=dialog.querySelector('.dialog-heading');
+    const refresh=button('','refresh',()=>load(),'icon-button');
+    refresh.title='刷新辅助会话';refresh.setAttribute('aria-label',refresh.title);
+    heading.insertBefore(refresh,heading.lastChild);
+    const projects=new Map(state.allProjects.map(p=>[p.id,p]));
+    const scope=auxSelect('所属主项目',[['','全部项目'],['unassigned','主项目未指定'],...state.allProjects.filter(p=>p.kind!=='auxiliary')
+      .map(p=>[p.id,p.name+(p.archived?'（已归档）':'')])]);
+    scope.value=project?.id||'';
+    const kind=auxSelect('会话来源',[['','全部来源'],...Object.entries(auxKinds)]);
+    const search=el('input','text-input');search.type='search';search.placeholder='搜标题、主对话、模型或路径';
+    search.setAttribute('aria-label','查找辅助会话');
+    const bar=el('div','aux-filters'),filters=el('div','aux-modes'),notice=el('p','field-hint');
+    const list=el('div','aux-index-list'),summary=el('span','aux-total');
+    bar.append(scope,kind,search);notice.hidden=true;summary.setAttribute('role','status');
+    dialog.append(bar,filters,notice,list,el('p','field-hint aux-hint','这里只列独立会话。CLI 内部的子代理活动请从原回复下的「子代理」查看。'));
+    let entries=[],mode='all',request,legacy=false;
+    const current=state.chat?.id;
+    const modeButtons=new Map();
+    for(const [key,label] of [['all','全部'],['current','本对话'],['active','运行中'],['unlinked','未关联'],['archived','已归档']]){
+      const tab=button(label,null,()=>{mode=key;reset();},'aux-filter');
+      modeButtons.set(key,tab);filters.append(tab);
+    }
+    filters.append(summary);
+    function entry(c){
+      const p=projects.get(c.project_id),owner=projects.get(c.owner_project_id);
+      const parents=c.parents||[],main=parents.find(x=>x.id===current)||parents[0];
+      const running=chatRunState(c.id)||c.status;
+      const archived=!!(c.archived||c.project_archived||p?.archived);
+      const active=auxActive.has(running);
+      const category=c.kind==='auxiliary'&&parents.some(p=>p.source==='worker'&&p.count>0)?'worker':c.kind;
+      const source=auxKinds[category]||'辅助会话';
+      const location=p?.kind==='auxiliary'?auxiliaryCaption(p):c.project_name||p?.name;
+      const ownerName=c.owner_project_name||owner?.name||'主项目未指定';
+      const text=[c.title,c.id,c.model,c.provider,source,location,ownerName,p?.path,c.project_path,...parents.map(t=>t.title)].join(' ').toLowerCase();
+      return {c,category,parents,main,active,running,archived,source,location,ownerName,text,
+        current:!!current&&(main?.id===current||c.id===current),unlinked:!legacy&&!main};
+    }
+    function navigate(target,event){
+      if(event.ctrlKey||event.metaKey||event.shiftKey){openChatWindow(target.id);return;}
+      dialog.close();
+      if($('projectOrganizerDialog').open)$('projectOrganizerDialog').close();
+      guarded(()=>loadChat(target.id,{messageId:target.message_id||''}));
+    }
+    function chatButton(target,style){
+      const pick=button('',null,e=>navigate(target,e),style);
+      pick.disabled=!!(target.project_archived||projects.get(target.project_id)?.archived);
+      pick.title=pick.disabled?'请先在项目管理中恢复归档的项目':(target.title||'新对话')+'\nCtrl+点击在新窗口打开';
+      return pick;
+    }
+    function parentButton(parent){
+      const link=chatButton(parent,'aux-parent-link');
+      link.append(icon('chat'),el('span','',parent.title||'主对话'),el('small','',link.disabled?'项目已归档':parent.archived?'已归档':'查看主对话'));
+      return link;
+    }
+    function child(e){
+      const {c,source,location,main,parents,running,active,archived}=e;
+      const item=el('div','agent-item'),pick=chatButton(c,'sidebar-choice auxiliary-chat');
+      item.dataset.auxChat=c.id;item.dataset.kind=e.category;
+      const title=el('strong','',c.title||'新对话'),meta=el('small');
+      const status=({waiting:'等回答',needs_input:'等回答',queued:'排队中',pending:'未结束',streaming:'未结束',failed:'失败',error:'失败',cancelled:'已中断',interrupted:'已中断'})[running]||(active?'运行中':'');
+      if(status)title.prepend(el('span',active?'aux-live':'aux-terminal',status));
+      const parts=[source,c.model,main?.count>1?main.count+' 次派工':'',pick.disabled?'项目已归档':archived?'已归档':'',dayLabel(c.updated_at),main?location:''];
+      meta.textContent=parts.filter(Boolean).join(' · ');meta.title=meta.textContent;
+      pick.append(title,meta);item.append(pick);
+      if(c.kind==='external'&&c.subagent==='external'&&!isAuxiliaryProject(c.project_id)&&!pick.disabled){
+        const restore=button('移回主列表',null,async()=>{
+          restore.disabled=true;
+          try{await act(c,'restore');if(dialog.open)await load();}
+          catch(err){restore.disabled=false;notice.hidden=false;notice.textContent=err.message;}
+        },'secondary-button');
+        restore.disabled=active;
+        restore.title=active?'任务结束后可移回':c.archived?'回到普通会话的已归档列表':'恢复为普通会话';
+        item.append(restore);
+      }
+      if(parents.length>1){
+        const extra=el('details','aux-other-parents');
+        extra.append(el('summary','', '还关联 '+(parents.length-1)+' 个主对话'));
+        for(const parent of parents)if(parent!==main)extra.append(parentButton(parent));
+        item.append(extra);
+      }
+      return item;
+    }
+    function render(){
+      const q=search.value.trim().toLowerCase();
+      const hits=entries.filter(e=>(!kind.value||e.category===kind.value)&&(!q||e.text.includes(q)));
+      for(const [key,tab] of modeButtons){
+        tab.hidden=(key==='current'&&(!current||!entries.some(e=>e.current)))||(key==='unlinked'&&legacy);
+        if(key===mode&&tab.hidden)mode='all';
+      }
+      for(const [key,tab] of modeButtons)tab.setAttribute('aria-pressed',String(key===mode));
+      const result=mode==='all'?hits:hits.filter(e=>e[mode]);
+      summary.textContent=result.length+' 条';
+      list.replaceChildren();
+      if(!result.length){
+        list.append(el('p','aux-none',entries.length?'没有匹配的会话。':'暂无辅助会话。'));return;
+      }
+      // Keep the archive accessible without letting older work fill the first screen.
+      // Searches include archived titles and all linked main conversations.
+      if(mode!=='all'||q){appendGroups(list,result);return;}
+      appendGroups(list,result.filter(e=>!e.archived||e.active));
+      const archive=result.filter(e=>e.archived&&!e.active);
+      if(archive.length){
+        const older=el('details','aux-archive');
+        older.append(el('summary','','已归档 · '+archive.length));
+        older.addEventListener('toggle',()=>{
+          if(older.open&&older.childElementCount===1)appendGroups(older,archive);
+        });
+        list.append(older);
+      }
+    }
+    function appendGroups(container,rows){
+      const groups=new Map();
+      for(const e of rows){
+        const key=e.main?'parent:'+e.main.id:'project:'+e.c.project_id;
+        if(!groups.has(key))groups.set(key,[]);
+        groups.get(key).push(e);
+      }
+      for(const group of groups.values()){
+        const {main,ownerName,location}=group[0];
+        const section=el('section','aux-index-group'),title=el('div','aux-index-heading');
+        if(main){
+          title.append(parentButton(main));
+          if(!scope.value)title.append(el('small','',ownerName));
+        }else{
+          const caption=el('span','aux-location',location||ownerName);
+          caption.title=caption.textContent;
+          title.append(caption,el('small','',[!scope.value&&location!==ownerName?ownerName:'',legacy?'关联未知':'未关联主对话'].filter(Boolean).join(' · ')));
+        }
+        section.append(title);
+        const first=Math.max(5,group.filter(e=>e.active||e.current).length);
+        for(const e of group.slice(0,first))section.append(child(e));
+        if(group.length>first){
+          const more=el('details','aux-more');
+          more.append(el('summary','','另有 '+(group.length-first)+' 条'));
+          more.addEventListener('toggle',()=>{
+            if(more.open&&more.childElementCount===1)for(const e of group.slice(first))more.append(child(e));
+          });
+          section.append(more);
+        }
+        container.append(section);
+      }
+    }
+    function reset(){render();list.scrollTop=0;}
+    async function load(){
+      request?.abort();const controller=request=new AbortController();
+      entries=[];refresh.disabled=true;notice.hidden=true;list.replaceChildren(el('p','aux-none','正在读取会话…'));summary.textContent='';
+      try{
+        const unassigned=scope.value==='unassigned';
+        const data=await auxiliaryIndex(unassigned?'':scope.value,controller.signal);
+        if(!dialog.open||controller!==request)return;
+        legacy=!!data.legacy;
+        if(legacy){
+          notice.hidden=false;
+          notice.textContent=(data.failures?'部分项目读取失败。':'')+'当前后台仅能列出辅助项目和已归类的子代理。重开新版后台可查看主对话、委派和托管记录。';
+        }
+        entries=data.rows.filter(c=>!unassigned||!c.owner_project_id).map(entry).sort((a,b)=>Number(b.active)-Number(a.active)||Number(b.current)-Number(a.current)||
+          Number(a.archived)-Number(b.archived)||String(b.c.updated_at).localeCompare(String(a.c.updated_at)));
+        reset();
+      }catch(error){
+        if(!dialog.open||controller!==request)return;
+        list.replaceChildren(el('p','aux-none','辅助会话读取失败。'+error.message),button('重试',null,load,'secondary-button'));
+      }finally{if(controller===request)refresh.disabled=false;}
+    }
+    scope.onchange=()=>{mode='all';load();};kind.onchange=search.oninput=reset;
+    dialog.addEventListener('close',()=>request?.abort(),{once:true});
+    search.focus();load();
+  }
+  $('auxiliaryAll')?.addEventListener('click',()=>auxiliaryDialog());
   function projectMenu(menu,p){
-    if(!counts[p.id])return;
-    const entry=button('子代理会话（'+counts[p.id]+'）','folder',()=>guarded(()=>agents(p)));
-    menu.insertBefore(entry,menu.children[2]);
+    menu.insertBefore(button('辅助会话与子代理','folder',()=>auxiliaryDialog(p)),menu.children[2]);
   }
   function chatMenu(menu,chat){
     if(!state.sidebarFeatures||chat.archived||chat.subagent||chat.origin==='delegation'||isAuxiliaryProject(chat.project_id))return;

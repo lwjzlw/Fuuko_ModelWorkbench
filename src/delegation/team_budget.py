@@ -17,6 +17,8 @@ import sqlite3
 import time
 import uuid
 
+import handoff_usage
+
 from usage_stats import FIELDS, normalize_usage, sanitize_usage, summarize_usages
 
 
@@ -87,7 +89,7 @@ def _usage(value, protocol):
 
 def _estimate(usage, price):
     """Known subtotal plus completeness; absent cache data/rates stay unknown."""
-    if not price:
+    if not price or usage.get('usage_missing'):
         return None, False
     amount, known, complete = Decimal(0), False, True
     if 'per_request' in price:
@@ -209,8 +211,25 @@ class TeamBudget:
                     sequence = event.get('step', event.get('sequence'))
                     identity = str(event.get('event_id') or (f'usage:{index}' if snapshot else
                                    f'{kind}:{sequence}' if sequence is not None else 'unkeyed:' + uuid.uuid4().hex))
+                    if kind == 'compaction_usage' and event.get('event_id'):
+                        identity = 'compaction_usage:id:' + identity
                     _text(identity, '用量事件标识')
+                    # The worker's result aggregates business and runtime usage
+                    # but never the host's preflight. Prefer itemized events.
+                    if not snapshot:
+                        if identity == 'result-usage':
+                            if db.execute("SELECT 1 FROM budget_usage WHERE team_id=? AND run_id=? "
+                                          "AND event_id NOT GLOB 'compaction_usage:id:preflight:*' "
+                                          "AND event_id!='result-usage'", (team_id,run_id)).fetchone():
+                                continue
+                        elif event.get('stage') != 'preflight':
+                            db.execute("DELETE FROM budget_usage WHERE team_id=? AND run_id=? "
+                                       "AND event_id='result-usage'", (team_id,run_id))
                     normalized = _usage(raw, event_protocol)
+                    if event.get('usage_missing') is True:
+                        normalized['usage_missing'] = True
+                    if kind == 'compaction_usage':
+                        handoff_usage.mark_summary(normalized,event)
                     normalized['event_kind'] = kind
                     confirmed = _money(event.get('confirmed_cost'))
                     db.execute('INSERT INTO budget_usage VALUES (?,?,?,?,?) ON CONFLICT(team_id,run_id,event_id) '
@@ -281,7 +300,10 @@ class TeamBudget:
             usage_rows = by_run.get(row['run_id'], [])
             usages = [json.loads(r['usage_json']) for r in usage_rows]
             usage_summary = summarize_usages(usages)
-            compaction_steps = sum(record.get('event_kind') == 'compaction_usage' for record in usages)
+            summaries = [record for record in usages if record.get('event_kind') == 'compaction_usage']
+            # Preserve the user's existing step limit. Preflight is billed but
+            # does not consume additional native execution steps.
+            compaction_steps = sum(record.get('purpose') != 'preflight' for record in summaries)
             if row['steps'] is None:
                 unknown_steps += 1
             else:
@@ -321,6 +343,7 @@ class TeamBudget:
                             metered_unknown_requests += 1
             details.append({'run_id': row['run_id'], 'role': row['role'], 'route_id': route['route_id'],
                             'status': row['status'], 'steps': row['steps'], 'compaction_steps': compaction_steps, 'usage': usage_summary,
+                            'handoff': handoff_usage.breakdown(summaries),
                             'billing_kind': route['billing_kind']})
         for box in cash.values():
             values = [box[k] for k in ('confirmed', 'estimated') if box[k] is not None]

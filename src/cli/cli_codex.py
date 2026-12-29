@@ -358,6 +358,41 @@ def user_input(request):
     return blocks
 
 
+def _name_new_mw_thread(rpc, session, blocks, request, *, original=None):
+    """Only a new, still unnamed native thread whose preview starts in a host note."""
+    from turn_notes import TURN_NOTE_OPEN, TURN_NOTE_CLOSE
+    text = next((b.get('text') for b in blocks if b.get('type') == 'text'), '')
+    if not isinstance(text, str) or not text.startswith(TURN_NOTE_OPEN):
+        return
+    try:
+        # Never copy history, host metadata, tools, attachments or credentials into a title.
+        from session_lifecycle import automatic_title, safe
+        info = rpc.call('thread/read', {'threadId':session, 'includeTurns':False}, timeout=1).get('thread') or {}
+        if info.get('id') != session or info.get('name') or info.get('threadName') or info.get('archived'):
+            return
+        # Exclude the history/link blocks inserted before the human input, even if a note
+        # contains a literal end marker. Never scan later blocks (they may be attachments).
+        if original is not None:
+            text = original.get('text', '') if original.get('type') == 'text' else ''
+        while text.startswith(TURN_NOTE_OPEN):
+            _, close, text = text.rpartition(TURN_NOTE_CLOSE)
+            if not close:
+                text = ''
+                break
+            text = text.lstrip()
+        line = text.split('\n', 1)[0].strip()
+        managed = bool(request.get('team_context') or request.get('delegation_depth'))
+        label = ('成员任务' if managed else '会话') + ' · ' + session[-8:]
+        if line and not line.startswith(('[','【','{','<')) and len(line) <= 256:
+            clean = safe(line, 256)
+            if clean == line:
+                label = automatic_title(clean)
+        rpc.call('thread/name/set', {'threadId':session, 'name':'MW · ' + label}, timeout=1)
+    except (RuntimeError, TimeoutError, OSError, ValueError, TypeError, AttributeError):
+        # Older services can lack thread naming. A completed turn must never be retried for metadata.
+        return
+
+
 class RPCError(RuntimeError):
     def __init__(self, method, error):
         self.code = error.get('code')
@@ -1111,6 +1146,7 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                       'developerInstructions': _developer_instructions(model, request['workspace'], mode, rules)}
             if gateway:
                 params['modelProvider'] = 'mw_gateway'
+            name_candidate = bool(not session and chat and not command and not gateway)
             if not session and not request.get('chat_id'):
                 params['ephemeral'] = True
             if session:
@@ -1143,9 +1179,10 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
                 state.turn_id = result.get('turn', {}).get('id') or state.turn_id
             else:
                 inputs = skill_input or user_input(request)
+                original = inputs[0] if inputs else {}
                 if history:
                     inputs.insert(0, {'type': 'text', 'text': history})
-                    emit('status', text='已补入同一聊天的历史文字，未复制旧附件、工具回执或登录设置。')
+                    emit('status', text='已补入同一聊天的历史正文。未复制运行中补充（含更正或撤回）、问答卡、旧附件、工具回执或登录设置。')
                 if linked:
                     inputs.insert(0, {'type': 'text', 'text': cli_links.note(linked, full=cli_links.needs_full(linked, session))})
                 if not inputs:
@@ -1170,6 +1207,8 @@ def run(request, emit, item, inbox=None, rules='', awake=None, linked=None):
             emit('result', text=text, usage=usage, returned_model=model, steps=turns)
             if linked:
                 cli_links.mark_sent(linked, session)
+            if name_candidate and not skill_input:
+                _name_new_mw_thread(rpc, session, inputs, request, original=original)
             return 0
     except WriterBusy as error:
         state.questions.close()

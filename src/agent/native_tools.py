@@ -443,7 +443,7 @@ class NativeTools:
     def _workspace_schema(self, item):
         item = copy.deepcopy(item)
         contract = self.development_workspace_contract()
-        if item['name'] == 'run_command' and policy_for(self.request)['verification'] == 'targeted':
+        if item['name'] == 'run_command' and policy_for(getattr(self,'request',{}))['verification'] == 'targeted':
             from native_verification import VERIFY_PATHS
             item['parameters']['properties']['verify_paths'] = copy.deepcopy(VERIFY_PATHS)
         if contract and item['name'] == 'run_command':
@@ -1282,10 +1282,13 @@ class NativeTools:
         shell = shutil.which('pwsh.exe') or shutil.which('powershell.exe')
         if not shell:
             raise ToolError('shell','找不到 PowerShell。')
+        targets = self._tool_arguments.get('verify_paths') if self._tool_call_id else None
+        before = self._command_versions(targets)
         if elevated:
             self.emit('status',text='正在申请管理员权限：请在弹出的「用户帐户控制」窗口中点「是」。没看到窗口时，留意任务栏上闪烁的盾牌图标。',uac=True)
             result = run_elevated(shell,cwd=selected,script=script,timeout=timeout)
             result['launch_context'] = self._command_launch_context(selected)
+            self._finish_command_versions(result, before)
             return result
         import tempfile
         # A real .ps1 via -File, not "-Command -": piped stdin is parsed line by line, so here-strings broke,
@@ -1298,10 +1301,11 @@ class NativeTools:
             bound = bool(self.chat_id and self.assistant_message_id and self._tool_call_id)
             command = [shell,'-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(task)]
             if yield_seconds is not None:
-                return self._start_session(command, selected, folder, timeout, yield_seconds, bound)
+                return self._start_session(command, selected, folder, timeout, yield_seconds, bound, before)
             options = {'capture_limit': 4 * 1024 * 1024} if bound else {}
             result = run_process(command,cwd=selected,timeout=timeout,**options)
             result['launch_context'] = self._command_launch_context(selected)
+            self._finish_command_versions(result, before)
             return self._retain_command_output(result) if bound else result
         finally:
             with self._command_lock:
@@ -1311,13 +1315,29 @@ class NativeTools:
 
     MAX_COMMAND_SESSIONS = 4
 
+    def _command_versions(self, paths):
+        if not paths or not self.chat_id or not self.assistant_message_id:
+            return {}
+        try:
+            from session_closeout import command_versions
+            return command_versions(self, paths)
+        except Exception:
+            # Optional evidence must never cause the command to fail or rerun.
+            return {}
+
+    def _finish_command_versions(self, result, before):
+        if before:
+            after = self._command_versions(list(before))
+            result['verification_files'] = {key: digest if after.get(key)==digest else None
+                                            for key,digest in before.items()}
+
     def _command_launch_context(self, cwd):
         """Host-selected startup directory, never a claim about script-internal cd."""
         return {'cwd': str(cwd), 'workspace': str(self.workspace),
                 'development_copy_id': self.dev_copy['id'] if self.dev_copy else '',
                 'semantics': 'launch_only'}
 
-    def _start_session(self, command, cwd, folder, timeout, yield_seconds, bound):
+    def _start_session(self, command, cwd, folder, timeout, yield_seconds, bound, before):
         with self._command_lock:
             if self._commands_closing:
                 raise ToolError('cancelled', '本轮正在结束，未启动新的命令。')
@@ -1325,7 +1345,7 @@ class NativeTools:
                 raise ToolError('command_sessions','已有 4 个运行中的命令会话；先用 command_session 查完或取消一个。')
             managed = ManagedProcess(command, cwd=cwd, capture_limit=4 * 1024 * 1024)
             session = {'id': uuid.uuid4().hex[:12], 'process': managed, 'folder': folder,
-                       'launch_context': self._command_launch_context(cwd),
+                       'launch_context': self._command_launch_context(cwd), 'before_versions': before,
                        'deadline': managed.started + timeout, 'timeout': timeout,
                        'call_id': self._tool_call_id if bound else '',
                        'arguments': dict(self._tool_arguments), 'yield_seconds': yield_seconds,
@@ -1394,6 +1414,7 @@ class NativeTools:
                           launch={'call_id': session['call_id'], 'timeout_seconds': session['timeout'],
                                   'yield_seconds': session['yield_seconds']})
             if cancelled: result['cancelled'] = True
+            self._finish_command_versions(result, session['before_versions'])
             with self._command_lock:
                 if session['call_id']:
                     result = self._retain_command_output(result, call_id=session['call_id'], force_archive=True)

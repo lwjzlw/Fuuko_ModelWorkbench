@@ -16,13 +16,34 @@ from pathlib import Path
 import re
 import uuid
 
+import work_review
+
 from organization_store import OrganizationError, identity, keys, now, text
+from session_closeout import CHECK_DETAILS, VersionCheck, followup_preview, pending_lines as _pending, wait_type
 
 STATES = ('open', 'active', 'waiting', 'blocked', 'done')
 STEP_STATES = ('pending', 'active', 'done', 'blocked')
 PATH_SPLIT = re.compile(r'\s*[/／>›»]\s*')
 FIELDS = {'title', 'note', 'state', 'next_action', 'waiting_on', 'result', 'archived'}
 PIN_LIMIT = 100000  # world px; a dragged node keeps its offset from its parent within this range
+
+
+def _source_filter(project_id, source, *, chat=False):
+    """The project of the chat follows a move; the closeout keeps its original project.
+
+    Classify evidence by explicit project/chat metadata, never by title, model or age.
+    Apply the same predicate to previews, page totals and cursors.
+    """
+    if source not in (None, 'main', 'auxiliary', 'unlinked') or (source and project_id):
+        raise OrganizationError('arguments', '请选择一种工作来源或单个项目。')
+    project, conversation = ('c.project_id', 'c.id') if chat else ('t.project_id', 't.chat_id')
+    if project_id:
+        return project + '=?', [identity(project_id)]
+    if not source or source == 'unlinked':
+        return ('1' if not source else '0'), []
+    helper = f"""({project} IN (SELECT id FROM projects WHERE kind='auxiliary')
+        OR {conversation} IN (SELECT id FROM chats WHERE origin='delegation' OR subagent<>''))"""
+    return ('NOT ' if source == 'main' else '') + helper, []
 
 
 def title_key(value):
@@ -79,10 +100,6 @@ def _payload(row):
         return {}
 
 
-def _pending(payload):
-    return [p for p in payload.get('pending', []) if isinstance(p, str) and p.strip()]
-
-
 def _written_value(actual, expected, old_limit):
     # Older releases kept only the prefix. Recognize it during refile/writeback
     # without applying that storage limit to new records.
@@ -95,14 +112,14 @@ def _contribution(row, chat_titles, project_names, *, details=False):
             'project_id': row['project_id'], 'project_name': project_names.get(row['project_id'], ''),
             'category': row['category'], 'created_at': row['created_at'], 'provider': row['provider'], 'model': row['model'],
             'summary': payload.get('summary', ''), 'pending': payload.get('pending', []), 'next_action': payload.get('next_action', ''),
+            'waiting_for': payload.get('waiting_for'), 'valid_through': payload.get('valid_through'), 'limitations': payload.get('limitations', []),
             'changes': len(payload.get('changes', [])),
             'checks': [{'status': c.get('status'), 'summary': c.get('summary', '')} for c in payload.get('checks', []) if isinstance(c, dict)]}
     if details:
         entry.update(message_id=row['message_id'], run_id=row['run_id'], item_id=row['item_id'],
                      chat_project_id=row['chat_project_id'], change_list=payload.get('changes', []),
                      backups=payload.get('backups', []), activation=payload.get('activation', ''))
-        fields = ('status', 'summary', 'verification', 'verification_label', 'message_id', 'call_id')
-        entry['checks'] = [{k: c[k] for k in fields if k in c} for c in payload.get('checks', []) if isinstance(c, dict)]
+        entry['checks'] = [{k: c[k] for k in CHECK_DETAILS if k in c} for c in payload.get('checks', []) if isinstance(c, dict)]
     return entry
 
 
@@ -440,6 +457,7 @@ class WorkGraph:
                 if not current:
                     return ''
                 snap = self._summary(db, current)
+                assessment = self._compact(db, current).get('assessment')
                 # Active steps can be far beyond the first page of a long plan.
                 open_steps = [dict(row) for row in db.execute(
                     "SELECT substr(title,1,200) AS title,status FROM work_steps WHERE node_id=? AND status!='done' "
@@ -454,6 +472,9 @@ class WorkGraph:
             if snap[key]:
                 view[key] = snap[key][:240]
         view['open_steps'] = open_steps
+        if assessment:
+            view = {'id': view['id'], 'revision': view['revision'], 'path': view['path'],
+                    'status': assessment['label'], 'review': assessment['note'][:240]}
         return '工作树进度摘要，仅供定位。按本轮用户要求判断是否延续，完整步骤按需查询。\n' + json.dumps(view, ensure_ascii=False)
 
     def chat_summary(self, chat_id):
@@ -887,13 +908,19 @@ class WorkGraph:
         node['archived'] = bool(row['archived'])
         return node
 
-    def graph(self, project_id=None):
+    def graph(self, project_id=None, *, source=None):
+        reviews = work_review.load()
+        chat_scope, chat_args = _source_filter(project_id, source, chat=True)
+        scope, params = _source_filter(project_id, source)
         with self.org.connection() as db:
             names = {r['id']: r['name'] for r in db.execute('SELECT id,name FROM projects')}
-            titles, chat_projects = {}, {}
-            for chat in db.execute('SELECT id,title,project_id FROM chats'):
+            titles, chat_projects, included, stamps = {}, {}, set(), {}
+            for chat in db.execute(f'SELECT id,title,project_id,updated_at,{chat_scope} AS in_scope FROM chats c', chat_args):
                 titles[chat['id']] = chat['title']
+                stamps[chat['id']] = chat['updated_at']
                 chat_projects[chat['id']] = chat['project_id']
+                if chat['in_scope']:
+                    included.add(chat['id'])
             rows = _under_active([dict(r) for r in db.execute('SELECT * FROM work_nodes WHERE archived=0 ORDER BY position, created_at')])
             nodes = {r['id']: self._public(db, r) for r in rows}
             for node in nodes.values():
@@ -920,52 +947,72 @@ class WorkGraph:
                     node['projects'].add(link['project_id'])
             if _closeouts_exist(db):
                 # Pull full payloads only for the newest contribution per node.
-                for row in db.execute('''WITH ranked AS (
-                      SELECT l.node_id,t.id,
-                          sum(CASE WHEN ? IS NULL OR t.project_id=? THEN 1 ELSE 0 END)
-                              OVER (PARTITION BY l.node_id) AS records,
+                for row in db.execute(f'''WITH ranked AS (
+                      SELECT l.node_id,t.id,{scope} AS in_scope,
+                          sum({scope}) OVER (PARTITION BY l.node_id) AS records,
                           row_number() OVER
                           (PARTITION BY l.node_id ORDER BY t.created_at DESC,t.id DESC) AS pos
                       FROM work_links l JOIN task_closeouts t ON t.id=l.ref_id WHERE l.kind='closeout')
-                      SELECT t.*,r.node_id,r.records FROM ranked r JOIN task_closeouts t ON t.id=r.id WHERE r.pos=1''',
-                                      (project_id, project_id)):
+                      SELECT t.*,r.node_id,r.records,r.in_scope FROM ranked r JOIN task_closeouts t ON t.id=r.id WHERE r.pos=1''',
+                                      params * 2):
                     node = nodes.get(row['node_id'])
                     if node is not None:
                         # The shared state follows the global latest record; only the history count is filtered.
                         node['contributions'] = row['records']
                         node['latest'] = _contribution(row, titles, names)
+                        if not row['in_scope']:
+                            node['latest_outside_filter'] = True
                         node['activity_at'] = max(node['activity_at'], row['created_at'])
             for node_id, members in chats.items():
                 node = nodes[node_id]
-                relevant = [(c, p) for c, p in members.items() if not project_id or p == project_id]
+                relevant = [(c, p) for c, p in members.items() if c in included]
                 node['chats'] = [{'id': c, 'title': titles.get(c, ''), 'project_id': p, 'project_name': names.get(p, '')} for c, p in relevant[-8:]]
                 node['chat_count'] = len(relevant)
             for node in nodes.values():
                 node['projects'] = sorted({names.get(p, '') for p in node['projects'] if p})
                 node['progress'] = {'done': sum(s['status'] == 'done' for s in node['steps']), 'total': len(node['steps'])}
+                node.update(followup_preview(node))
                 node['attention'] = self._attention(node)
-            unfiled, unfiled_total = self._unfiled(db, titles, names, project_id)
+                if reviews:
+                    work_review.apply(node, [(c, stamps[c]) for c in chats.get(node['id'], {})], reviews)
+                work_review.apply_time(node, [stamps[c] for c in chats.get(node['id'], {})])
+            unfiled, unfiled_total = self._unfiled(db, titles, names, project_id, source=source)
+            work_review.decorate_unfiled(unfiled, reviews)
             actionable = [u for u in unfiled if u['pending']]
             if len(unfiled) < unfiled_total:
                 # The inbox is independent of how many rows fit in the first card.
                 # Read older pending summaries only, without full verification payloads.
-                source, args = self._unfiled_source(project_id)
-                source += """ AND (t.created_at,t.id)<(?,?) AND CASE WHEN json_valid(t.payload)
+                query, args = self._unfiled_source(project_id, source)
+                query += """ AND (t.created_at,t.id)<(?,?) AND CASE WHEN json_valid(t.payload)
                               THEN json_array_length(t.payload,'$.pending')>0 ELSE 0 END"""
                 args.extend((unfiled[-1]['created_at'], unfiled[-1]['id']))
                 for row in db.execute("""SELECT t.id,t.chat_id,t.project_id,t.created_at,
                         json_extract(t.payload,'$.summary') AS summary,
                         json_extract(t.payload,'$.next_action') AS next_action,
-                        json_extract(t.payload,'$.pending') AS pending""" + source, args):
+                        json_extract(t.payload,'$.waiting_for') AS waiting_for,
+                        json_extract(t.payload,'$.valid_through') AS valid_through,
+                        json_extract(t.payload,'$.pending') AS pending""" + query, args):
                     actionable.append({**dict(row), 'pending': json.loads(row['pending']),
                                        'chat_title': titles.get(row['chat_id'], ''), 'project_name': names.get(row['project_id'], '')})
-        if project_id:
-            keep = {n['id'] for n in nodes.values() if n['chat_count'] or n['contributions']}
-            for node_id in list(keep):
+        work_review.decorate_unfiled(actionable, reviews)
+        if project_id or source:
+            if source == 'unlinked':
+                # Empty grouping folders follow their descendants. Standalone manual
+                # leaves, notes and plans remain discoverable without invented links.
+                folders = {n['parent_id'] for n in nodes.values()}
+                direct = {n['id'] for n in nodes.values() if not n['projects'] and not n['latest']
+                          and (n['id'] not in folders or n['steps'] or n['state'] != 'open'
+                               or any(n[k] for k in ('note','waiting_on','next_action','result')))}
+            else:
+                direct = {n['id'] for n in nodes.values() if n['chat_count'] or n['contributions']}
+            keep = set(direct)
+            for node_id in direct:
                 parent = nodes[node_id]['parent_id']
                 while parent and parent in nodes and parent not in keep:
                     keep.add(parent); parent = nodes[parent]['parent_id']
             nodes = {k: v for k, v in nodes.items() if k in keep}
+            for node_id in keep - direct:
+                nodes[node_id]['path_only'] = True
         return {'nodes': list(nodes.values()), 'unfiled': unfiled, 'unfiled_total': unfiled_total,
                 'inbox': self._inbox(nodes, actionable), 'legacy': self._legacy_counts()}
 
@@ -986,7 +1033,7 @@ class WorkGraph:
         # Pending in the closeout describes the past. The editable node is
         # authoritative after the user clears a wait or reopens accepted work.
         if node['waiting_on'] or (node['state'] == 'waiting' and not latest.get('pending')):
-            return 'you'
+            return wait_type(node)
         progress = node['progress']
         if latest.get('pending') or progress['done'] < progress['total']:
             return None
@@ -995,45 +1042,58 @@ class WorkGraph:
         return None
 
     @staticmethod
-    def _unfiled_source(project_id):
-        source = ''' FROM task_closeouts t LEFT JOIN work_links l ON l.kind='closeout' AND l.ref_id=t.id
-            WHERE l.id IS NULL'''
-        args = []
-        if project_id:
-            source += ' AND t.project_id=?'
-            args.append(identity(project_id))
-        return source, args
+    def _unfiled_source(project_id, source=None):
+        scope, args = _source_filter(project_id, source)
+        return """ FROM task_closeouts t LEFT JOIN work_links l ON l.kind='closeout' AND l.ref_id=t.id
+            WHERE l.id IS NULL AND """ + scope, args
 
-    def _unfiled(self, db, titles, names, project_id=None, before=None, limit=60):
+    def _unfiled(self, db, titles, names, project_id=None, before=None, limit=60, *, source=None):
         if not _closeouts_exist(db):
             return [], 0
-        source, args = self._unfiled_source(project_id)
-        total = db.execute('SELECT count(*)' + source, args).fetchone()[0]
+        query, args = self._unfiled_source(project_id, source)
+        total = db.execute('SELECT count(*)' + query, args).fetchone()[0]
         if before:
-            # Stable even if a newer contribution is filed or added during paging.
-            source += ' AND (t.created_at,t.id)<(SELECT created_at,id FROM task_closeouts WHERE id=?)'
-            args.append(identity(before))
-        rows = db.execute('SELECT t.*' + source + ' ORDER BY t.created_at DESC,t.id DESC LIMIT ?', (*args, limit)).fetchall()
+            # Filing the cursor item does not change its creation date or source.
+            scope, params = _source_filter(project_id, source)
+            cursor = db.execute('SELECT t.created_at FROM task_closeouts t WHERE t.id=? AND ' + scope,
+                                (identity(before), *params)).fetchone()
+            if cursor is None:
+                raise OrganizationError('conflict', '收尾记录已不在当前范围，请刷新后查看。', 409)
+            query += ' AND (t.created_at,t.id)<(?,?)'
+            args.extend((cursor['created_at'], before))
+        rows = db.execute('SELECT t.*' + query + ' ORDER BY t.created_at DESC,t.id DESC LIMIT ?', (*args, limit)).fetchall()
         return [_contribution(r, titles, names) for r in rows], total
 
-    def unfiled_page(self, project_id, before):
+    def unfiled_page(self, project_id, before, *, source=None):
         with self.org.connection() as db:
             titles = dict(db.execute('SELECT id,title FROM chats'))
             names = dict(db.execute('SELECT id,name FROM projects'))
-            rows, total = self._unfiled(db, titles, names, project_id, before)
+            rows, total = self._unfiled(db, titles, names, project_id, before, source=source)
+            work_review.decorate_unfiled(rows, work_review.load())
             return {'unfiled': rows, 'unfiled_total': total}
 
     @staticmethod
     def _inbox(nodes, unfiled):
         rows = [{'kind': 'node', 'id': n['id'], 'title': n['title'], 'attention': n['attention'], 'revision': n['revision'],
                  'waiting_on': n['waiting_on'], 'next_action': n['next_action'], 'latest': n['latest'], 'activity_at': n['activity_at'],
-                 'chat_id': (n['latest'] or {}).get('chat_id') or (n['chats'][-1]['id'] if n['chats'] else None)}
-                for n in nodes.values() if n['attention']]
+                 'wait_origin': n['wait_origin'], 'check_counts': n['check_counts'], 'assessment': n.get('assessment'),
+                 'latest_outside_filter': n.get('latest_outside_filter', False),
+                 'chat_id': (None if n.get('latest_outside_filter') else (n['latest'] or {}).get('chat_id'))
+                            or (n['chats'][-1]['id'] if n['chats'] else None)}
+                for n in nodes.values() if n['attention'] and not n.get('path_only')]
+        # Only reviewed drafts in the same chat and topic share one filing reminder.
+        # The unfiled node and its history still list every revision.
+        reminders = {}
+        for item in unfiled:
+            if item['pending'] and work_review.current_unfiled(item):
+                key = (item.get('chat_id'), item['suggested_path']) if item.get('suggested_path') else item['id']
+                if key not in reminders or item['created_at'] > reminders[key]['created_at']:
+                    reminders[key] = item
         rows += [{'kind': 'unfiled', 'id': u['id'], 'title': u['summary'][:80] or '未命名收尾', 'attention': 'file', 'latest': u,
-                  'waiting_on': '；'.join(u['pending']), 'next_action': u['next_action'], 'activity_at': u['created_at'], 'chat_id': u['chat_id']}
-                 for u in unfiled if u['pending']]
+                  'waiting_on': '；'.join(_pending(u)), 'next_action': u['next_action'], 'activity_at': u['created_at'], 'chat_id': u['chat_id']}
+                 for u in reminders.values()]
         rows.sort(key=lambda r: r['activity_at'], reverse=True)
-        priority = {'blocked': 0, 'failed': 1, 'verify': 2, 'you': 3, 'review': 4, 'file': 5}
+        priority = {'blocked': 0, 'failed': 1, 'verify': 2, 'user': 3, 'external': 3, 'you': 3, 'review': 4, 'file': 5}
         rows.sort(key=lambda r: priority[r['attention']])
         return rows
 
@@ -1043,18 +1103,23 @@ class WorkGraph:
             node_id = self.chat_node(db, identity(chat_id))
             if not node_id:
                 return {'node': None}
-            row = self._node(db, node_id)
-            node = self._public(db, row)
-            node['path'] = self.path_of(db, node_id)
-            steps = [s['status'] for s in db.execute('SELECT status FROM work_steps WHERE node_id=?', (node_id,))]
-            node['progress'] = {'done': steps.count('done'), 'total': len(steps)}
-            latest = db.execute('''SELECT t.* FROM work_links l JOIN task_closeouts t ON t.id=l.ref_id
-                WHERE l.kind='closeout' AND l.node_id=? ORDER BY t.created_at DESC,t.id DESC LIMIT 1''', (node_id,)).fetchone() if _closeouts_exist(db) else None
-            node['latest'] = _contribution(latest, {}, {}) if latest else None
-            node['attention'] = self._attention(node, blocked_step='blocked' in steps)
-            return {'node': node}
+            return {'node': self._compact(db, node_id)}
 
-    def history(self, node_id, kind, project_id=None, before=None):
+    def _compact(self, db, node_id):
+        row = self._node(db, node_id)
+        node = self._public(db, row)
+        node['path'] = self.path_of(db, node_id)
+        steps = [s['status'] for s in db.execute('SELECT status FROM work_steps WHERE node_id=?', (node_id,))]
+        node['progress'] = {'done': steps.count('done'), 'total': len(steps)}
+        latest = db.execute('''SELECT t.* FROM work_links l JOIN task_closeouts t ON t.id=l.ref_id
+            WHERE l.kind='closeout' AND l.node_id=? ORDER BY t.created_at DESC,t.id DESC LIMIT 1''', (node_id,)).fetchone() if _closeouts_exist(db) else None
+        node['latest'] = _contribution(latest, {}, {}) if latest else None
+        node.update(followup_preview(node))
+        node['attention'] = self._attention(node, blocked_step='blocked' in steps)
+        work_review.review_one(db, node, work_review.load())
+        return node
+
+    def history(self, node_id, kind, project_id=None, before=None, *, source=None):
         """Page all linked chats or closeouts without limiting totals to the graph preview.
 
         A chat follows its current project. A closeout retains the project and
@@ -1064,8 +1129,7 @@ class WorkGraph:
             raise OrganizationError('arguments', '请选择会话或收尾记录。')
         if before is not None:
             identity(before)
-        if project_id is not None:
-            identity(project_id)
+        scope, values = _source_filter(project_id, source, chat=kind == 'chats')
         with self.org.connection() as db:
             self._active_node(db, node_id)
             args = [node_id]
@@ -1073,8 +1137,7 @@ class WorkGraph:
                 # Both a focus link and multiple closeouts can point at the same chat.
                 source = '''SELECT c.id,max(l.created_at) AS stamp FROM work_links l
                     JOIN chats c ON c.id=l.chat_id WHERE l.node_id=?'''
-                if project_id:
-                    source += ' AND c.project_id=?'
+                source += ' AND ' + scope
                 source += ' GROUP BY c.id'
                 details = '''SELECT c.id,c.title,c.project_id,p.name AS project_name,c.provider,c.model,
                     c.archived,c.created_at,c.updated_at,page.stamp AS linked_at
@@ -1084,13 +1147,11 @@ class WorkGraph:
                     return {'kind': kind, 'items': [], 'total': 0, 'next_before': None}
                 source = '''SELECT t.id,t.created_at AS stamp FROM work_links l
                     JOIN task_closeouts t ON t.id=l.ref_id WHERE l.node_id=? AND l.kind='closeout' '''
-                if project_id:
-                    source += ' AND t.project_id=?'
+                source += ' AND ' + scope
                 details = '''SELECT t.*,p.name AS project_name,c.title AS chat_title,c.project_id AS chat_project_id
                     FROM page JOIN task_closeouts t ON t.id=page.id JOIN projects p ON p.id=t.project_id
                     JOIN chats c ON c.id=t.chat_id'''
-            if project_id:
-                args.append(project_id)
+            args.extend(values)
             # Resolve the cursor only within this node, type and project, on the
             # same read snapshot as the total. Fetch payloads only for this page.
             total, stamp = db.execute('SELECT count(*),max(CASE WHEN id=? THEN stamp END) FROM ('+source+')',
@@ -1106,12 +1167,14 @@ class WorkGraph:
             limit = 20
             rows = db.execute(query, (*args, limit + 1)).fetchall()
             items = []
+            versions = VersionCheck(self.store, db)
             for row in rows[:limit]:
                 if kind == 'chats':
                     items.append({**dict(row), 'archived': bool(row['archived'])})
                 else:
                     items.append(_contribution(row, {row['chat_id']: row['chat_title']},
                                                {row['project_id']: row['project_name']}, details=True))
+                    versions.annotate(items[-1])
             return {'kind': kind, 'items': items, 'total': total,
                     'next_before': items[-1]['id'] if len(rows) > limit else None}
 
@@ -1239,14 +1302,14 @@ def http_get(app, path, raw_query):
     q = {k: v[-1] for k, v in parse_qs(raw_query, keep_blank_values=True, max_num_fields=10).items()}
     graph = app.store.work_graph
     if path == '/api/work-graph':
-        keys(q, {'project_id'})
-        return graph.graph(q.get('project_id') or None)
+        keys(q, {'project_id', 'source'})
+        return graph.graph(q.get('project_id') or None, source=q.get('source'))
     if path == '/api/work-graph/unfiled':
-        keys(q, {'project_id', 'before'}, {'before'})
-        return graph.unfiled_page(q.get('project_id') or None, identity(q['before']))
+        keys(q, {'project_id', 'source', 'before'}, {'before'})
+        return graph.unfiled_page(q.get('project_id') or None, identity(q['before']), source=q.get('source'))
     if path == '/api/work-node/history':
-        keys(q, {'id', 'kind', 'project_id', 'before'}, {'id', 'kind'})
-        return graph.history(q['id'], q['kind'], q.get('project_id') or None, q.get('before'))
+        keys(q, {'id', 'kind', 'project_id', 'source', 'before'}, {'id', 'kind'})
+        return graph.history(q['id'], q['kind'], q.get('project_id') or None, q.get('before'), source=q.get('source'))
     if path == '/api/work-node/for-chat':
         keys(q, {'chat_id'}, {'chat_id'})
         return graph.for_chat(q['chat_id'])

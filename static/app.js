@@ -232,26 +232,6 @@ function projectBranch(project,query){
   return section;
 }
 function isAuxiliaryProject(id){return Boolean(id)&&state.allProjects.some(p=>p.id===id&&p.kind==='auxiliary');}
-function auxiliaryOf(projectId){return state.projects.filter(p=>p.kind==='auxiliary'&&p.parent_project_id===projectId);}
-// 辅助工作 (tests, comparisons, probes a model started) stay out of the sidebar, the search and the running group, like a
-// sub-agent's chats. The owning project's ⋯ menu keeps an entry: this list of its 辅助工作 and their chats.
-async function openAuxiliary(project){
-  const groups=auxiliaryOf(project.id),dialog=el('dialog','app-dialog compact auxiliary-dialog'),list=el('div','auxiliary-list');
-  const close=()=>{dialog.close();dialog.remove();};
-  const head=el('div','dialog-heading');head.append(el('h2','','辅助工作 · '+project.name),button('','close',close,'icon-button'));
-  dialog.append(head,el('p','field-hint','模型自己发起的测试、对比和探测对话放在这里，平时不出现在侧栏、搜索和运行中。'),list);
-  dialog.addEventListener('cancel',e=>{e.preventDefault();close();});document.body.append(dialog);dialog.showModal();
-  for(const aux of groups){
-    const section=el('section','auxiliary-section'),title=el('div','auxiliary-title');title.append(el('strong','',aux.name),el('small','',auxiliaryCaption(aux).slice(aux.name.length+3)));
-    section.append(title);list.append(section);
-    try{const chats=((await api('/api/chats?'+new URLSearchParams({project_id:aux.id}))).chats||[]).filter(c=>!c.archived);
-      if(!chats.length)section.append(el('p','auxiliary-empty','没有对话'));
-      for(const chat of chats.slice(0,30)){const row=button('',null,()=>{close();guarded(()=>loadChat(chat.id));},'auxiliary-chat');row.append(el('span','',chat.title||'新对话'),el('small','',dayLabel(chat.updated_at)));section.append(row);}
-      if(chats.length>30)section.append(el('p','auxiliary-empty','另有 '+(chats.length-30)+' 条较早的对话'));}
-    catch(error){section.append(el('p','auxiliary-empty','读取失败：'+String(error?.message||error)));}
-  }
-  if(!groups.length)list.append(el('p','auxiliary-empty','这个项目没有辅助工作。'));
-}
 // Reconcile a freshly built tree into the live one: identical nodes (same markup) are kept as they are, so
 // hover, focus, open menus and running-dot animations survive; only changed rows are replaced.
 function reconcileChildren(live,next){
@@ -298,11 +278,61 @@ function editProjectOrganization(project){
   directory.scrollLeft=directory.scrollWidth;
 }
 function renderProjectOrganizer(){
-  const list=$('projectOrganizerList');list.replaceChildren();for(const project of state.allProjects){const row=el('div','project-organizer-row'),info=el('div','project-organizer-info'),owner=state.allProjects.find(p=>p.id===project.parent_project_id);info.append(el('strong','',project.name),el('span','',project.archived?'已归档':project.kind==='auxiliary'?'辅助工作'+(owner?' · '+owner.name:''):'普通项目'),el('small','',project.path));row.append(info,button('设置',null,()=>{editProjectOrganization(project);},'secondary-button'),button(project.archived?'恢复':'归档',null,()=>guarded(async()=>{await api('/api/project/update',{id:project.id,archived:!project.archived});if(!project.archived&&state.project?.id===project.id){saveComposerDraft();state.project=null;state.chat=null;persist('project','');persist('chat','');restoreComposerDraft();}await bootstrap();updateView();renderProjectOrganizer();}),'secondary-button'));list.append(row);}
+  const list=$('projectOrganizerList'),projects=state.allProjects;
+  let input=$('projectOrganizerFind');
+  if(!input){
+    input=el('input','project-organizer-find');input.type='search';input.id='projectOrganizerFind';
+    input.placeholder='搜索项目、主项目或目录';input.setAttribute('aria-label',input.placeholder);
+    input.oninput=renderProjectOrganizer;list.before(input);
+  }
+  const query=input.value.trim().toLowerCase(),open=list._expanded??=new Map();
+  const roots=projects.filter(p=>p.kind!=='auxiliary'),known=new Set(roots.map(p=>p.id)),families=new Map();
+  const matches=p=>!query||[p.name,p.path].some(x=>x?.toLowerCase().includes(query));
+  for(const p of projects.filter(p=>p.kind==='auxiliary')){
+    const id=known.has(p.parent_project_id)?p.parent_project_id:'';
+    if(!families.has(id))families.set(id,[]);
+    families.get(id).push(p);
+  }
+  function row(project,owner){
+    const row=el('div','project-organizer-row'),info=el('div','project-organizer-info');
+    const label=project.kind==='auxiliary'?'辅助工作'+(owner?' · '+owner.name:' · 未指定主项目'):'普通项目';
+    info.append(el('strong','',project.name),el('span','',project.archived?'已归档 · '+label:label),el('small','',project.path));
+    row.append(info,button('设置',null,()=>editProjectOrganization(project),'secondary-button'),
+      button(project.archived?'恢复':'归档',null,()=>guarded(async()=>{
+        await api('/api/project/update',{id:project.id,archived:!project.archived});
+        if(!project.archived&&state.project?.id===project.id){
+          saveComposerDraft();state.project=null;state.chat=null;persist('project','');persist('chat','');restoreComposerDraft();
+        }
+        await bootstrap();updateView();renderProjectOrganizer();
+      }),'secondary-button'));
+    return row;
+  }
+  list.replaceChildren();
+  for(const owner of [...roots.sort((a,b)=>Number(a.archived)-Number(b.archived)),null]){
+    const id=owner?.id||'',showParent=owner&&matches(owner);
+    const children=(families.get(id)||[]).filter(p=>showParent||matches(p));
+    if(!showParent&&!children.length)continue;
+    if(owner)list.append(row(owner));
+    if(!children.length)continue;
+    const group=el('details','project-family');
+    group.append(el('summary','',(owner?'辅助项目':'未指定主项目')+' · '+children.length));
+    let expanded=!!query||(open.get(id)??(children.length===1||children.some(p=>p.id===state.project?.id)));
+    group.open=expanded;
+    group.ontoggle=()=>{
+      if(!query&&group.isConnected&&group.open!==expanded){expanded=group.open;open.set(id,expanded);}
+    };
+    for(const child of children)group.append(row(child,owner));
+    list.append(group);
+  }
+  if(!list.children.length)list.append(el('p','field-hint',query?'没有匹配的项目。':'还没有项目。'));
 }
-async function openProjectOrganizer(){await bootstrap();renderProjectOrganizer();$('projectOrganizerDialog').showModal();}
+async function openProjectOrganizer(){
+  await bootstrap();
+  if($('projectOrganizerFind'))$('projectOrganizerFind').value='';
+  renderProjectOrganizer();$('projectOrganizerDialog').showModal();
+}
 // PROJECT_ORGANIZATION_END
-function openProjectMenu(project,anchor){closeMenu();const menu=el('div','chat-menu-popover');menu.append(button('新对话','plus',()=>guarded(async()=>{closeMenu();await chooseProject(project.id);if(state.project?.id===project.id)await newChat();})),button('打开文件夹','folder',()=>guarded(async()=>{closeMenu();await api('/api/open',{project_id:project.id,path:project.path,action:'folder'});})),...(auxiliaryOf(project.id).length?[button('辅助工作（'+auxiliaryOf(project.id).length+'）','folder',()=>{closeMenu();guarded(()=>openAuxiliary(project));})]:[]),button('项目设置','edit',()=>editProjectOrganization(project)),button('归档项目','archive',()=>guarded(async()=>{closeMenu();if(!window.confirm('归档「'+project.name+'」？对话和文件会保留，项目将从侧栏收起。'))return;await api('/api/project/update',{id:project.id,archived:true});if(state.project?.id===project.id){saveComposerDraft();state.project=null;state.chat=null;state.files=[];restoreComposerDraft();persist('project','');persist('chat','');}await bootstrap();updateView();toast('项目已归档，原文件和对话仍保留。');})));globalThis.MWSidebar?.projectMenu(menu,project);placeListMenu(menu,anchor);}
+function openProjectMenu(project,anchor){closeMenu();const menu=el('div','chat-menu-popover');menu.append(button('新对话','plus',()=>guarded(async()=>{closeMenu();await chooseProject(project.id);if(state.project?.id===project.id)await newChat();})),button('打开文件夹','folder',()=>guarded(async()=>{closeMenu();await api('/api/open',{project_id:project.id,path:project.path,action:'folder'});})),button('项目设置','edit',()=>editProjectOrganization(project)),button('归档项目','archive',()=>guarded(async()=>{closeMenu();if(!window.confirm('归档「'+project.name+'」？对话和文件会保留，项目将从侧栏收起。'))return;await api('/api/project/update',{id:project.id,archived:true});if(state.project?.id===project.id){saveComposerDraft();state.project=null;state.chat=null;state.files=[];restoreComposerDraft();persist('project','');persist('chat','');}await bootstrap();updateView();toast('项目已归档，原文件和对话仍保留。');})));globalThis.MWSidebar?.projectMenu(menu,project);placeListMenu(menu,anchor);}
 
 function placeListMenu(menu,anchor){
   document.body.append(menu);const r=anchor.getBoundingClientRect();
@@ -314,7 +344,10 @@ function openChatMenu(chat,anchor){closeMenu();const menu=el('div','chat-menu-po
 async function loadChat(id,{messageId=''}={}){if(state.chat?.id!==id&&!dirtyCanLeave())return;const version=++state.chatVersion;const data=await api('/api/chat?'+new URLSearchParams({id}));if(version!==state.chatVersion)return;
   // The gateway may have imported a new chat while this window was open.
   if(data.chat?.transfer&&typeof loadServerDrafts==='function')await loadServerDrafts(true);
-  if(version!==state.chatVersion)return;saveComposerDraft();state.chat=data.chat;globalThis.MWTeam?.restoreMode?.(state.chat);globalThis.MWOrganization?.invalidateChat?.(id);state.project=state.projects.find(p=>p.id===state.chat.project_id)||state.project;if(state.project?.kind==='auxiliary'){const owner=state.projects.some(p=>p.id===state.project.parent_project_id)?state.project.parent_project_id:'unassigned';state.expandedAuxiliary.add(owner);if(owner!=='unassigned')state.expandedProjects.add(owner);}state.expandedProjects.add(state.project?.id);state.chats=state.projectChats.get(state.project?.id)||[];state.provider=state.chat.provider;state.model=state.chat.model;state.memoryDirty=false;persist('chat',id);persist('project',state.project?.id);renderProjects();renderProvider();renderChats();restoreComposerDraft();updateView();if(data.active_run_id)startPolling(data.active_run_id,id);await loadMemories();if(version!==state.chatVersion||state.chat?.id!==id)return;if(state.project&&!state.projectChats.has(state.project.id))await refreshChats(state.project.id,{recent:false});if(version!==state.chatVersion||state.chat?.id!==id)return;closeSidebar();if(messageId)revealMessage(id,messageId);else scrollBottom(true);}
+  if(version!==state.chatVersion)return;
+  const target=state.projects.find(p=>p.id===data.chat?.project_id);
+  if(!target)throw new Error('所属项目已归档或不在当前列表。请先刷新项目或恢复归档。');
+  saveComposerDraft();state.chat=data.chat;globalThis.MWTeam?.restoreMode?.(state.chat);globalThis.MWOrganization?.invalidateChat?.(id);state.project=target;if(state.project?.kind==='auxiliary'){const owner=state.projects.some(p=>p.id===state.project.parent_project_id)?state.project.parent_project_id:'unassigned';state.expandedAuxiliary.add(owner);if(owner!=='unassigned')state.expandedProjects.add(owner);}state.expandedProjects.add(state.project?.id);state.chats=state.projectChats.get(state.project?.id)||[];state.provider=state.chat.provider;state.model=state.chat.model;state.memoryDirty=false;persist('chat',id);persist('project',state.project?.id);renderProjects();renderProvider();renderChats();restoreComposerDraft();updateView();if(data.active_run_id)startPolling(data.active_run_id,id);await loadMemories();if(version!==state.chatVersion||state.chat?.id!==id)return;if(state.project&&!state.projectChats.has(state.project.id))await refreshChats(state.project.id,{recent:false});if(version!==state.chatVersion||state.chat?.id!==id)return;closeSidebar();if(messageId)revealMessage(id,messageId);else scrollBottom(true);}
 function excludedFromDefaults(id){return state.runPreferences?.exclude_auto_sources?.includes(id)===true;}
 function userDefaultChoice(){if(state.defaultModelSource!=='user')return null;const p=state.providers.find(p=>p.id===state.defaultProvider);return p?.configured&&state.defaultModel?{provider:p.id,model:state.defaultModel}:null;}
 function applyDefaultSelection(){
@@ -1017,7 +1050,7 @@ const REVIEW_LABELS={accepted:'父已验收',rejected:'父已拒绝',needs_revis
 function delegationLabel(row){const base=DELEGATION_LABELS[row.status]||row.status,review=row.review;if(!review||!REVIEW_LABELS[review.verdict])return base;return (row.status==='returned'?'已返回':base)+' · '+REVIEW_LABELS[review.verdict]+(review.current===false?'（结果已变）':'');}
 const openDelegations=new Set();
 let delegationRefreshSerial=0;
-function delegationVersion(row){return [row.child_chat_id||'',row.child_message_id||'',row.status,row.updated_at||'',row.parent_acceptance||''].join('|');}
+function delegationVersion(row){return [row.child_chat_id||'',row.child_message_id||'',row.status,row.updated_at||'',row.parent_acceptance||'',JSON.stringify(row.attempts||[])].join('|');}
 function reconcileDelegationNodes(parent,nodes){
   for(let i=0;i<nodes.length;i++)if(parent.children[i]!==nodes[i])parent.insertBefore(nodes[i],parent.children[i]||null);
   while(parent.children.length>nodes.length)parent.lastElementChild.remove();
@@ -1045,7 +1078,7 @@ function linkedAgentInfo(data){
     budget_exhausted:'error',cancelled:'stopped',interrupted:'stopped'
   })[row.status]||'record';
   const label=aux?(row.status==='created'?'已创建':agentStates[status]):delegationLabel(row);
-  const metrics=aux?['辅助会话',row.model||row.provider,row.archived?'已归档':''].filter(Boolean).join(' · '):
+  const metrics=aux?['辅助会话',row.attempts?.length>1?row.attempts.length+' 稿 · 最新':'',row.model||row.provider,row.archived?'已归档':''].filter(Boolean).join(' · '):
     ['委派任务',row.mode,row.steps!=null?row.steps+' 步':''].filter(Boolean).join(' · ');
   return {name,fullName:name,status,label,metrics,preview:metrics,description:''};
 }
@@ -1066,7 +1099,7 @@ async function refreshAuxiliaryChats(chat){
       const node=$('messageList')._nodes?.get(id);
       if(node)renderAgentGroups(node);
     }
-    if(rows.some(r=>r.status==='running'))scheduleAuxiliaryRefresh(chat);
+    if(rows.some(r=>r.status==='running'||r.attempts?.some(a=>a.status==='running')))scheduleAuxiliaryRefresh(chat);
   }catch(error){
     // Older services may not expose these links. Leave the project archive usable.
     if(error.status!==404&&state.chat===chat)console.warn('本轮辅助会话暂时无法读取',error.status||'');
@@ -1137,9 +1170,16 @@ async function loadDelegationBody(row,body){
     body.dataset.resourceProject=data.chat?.project_id||'';
     body.dataset.resourceChat=row.child_chat_id;
     let messages=data.chat?.messages||[];
-    if(row.source&&row.child_message_id){
-      const index=messages.findIndex(m=>m.id===row.child_message_id);
-      messages=index<0?[]:messages.slice(messages[index-1]?.role==='user'?index-1:index,index+1);
+    if(row.source){
+      // The picker retains only bound pairs, never the whole auxiliary transcript.
+      const bound=new Set([row.child_message_id,...(row.attempts||[]).map(d=>d.child_message_id)]);
+      const pairs=[];
+      for(const [i,message] of messages.entries()){
+        if(message.role!=='assistant'||!message.id||!bound.has(message.id))continue;
+        if(messages[i-1]?.role==='user')pairs.push(messages[i-1]);
+        pairs.push(message);
+      }
+      messages=pairs;
     }
     renderDelegationArchive(body,card._row,messages);body.dataset.version=version;body._lastRead=Date.now();
   }catch(error){
@@ -1156,7 +1196,31 @@ function renderDelegationArchive(body,row,messages){
   // Preserve message and tool nodes so a live sibling cannot collapse the evidence being read.
   if(body._childId!==row.child_chat_id){body.replaceChildren();body._childId=row.child_chat_id;}
   const previous=new Map([...body.children].filter(n=>n.dataset.childMessageId).map(n=>[n.dataset.childMessageId,n])),nodes=[];
-  if(row.source&&!messages.length)nodes.push(el('p','delegation-empty','已创建辅助会话，本轮暂无可显示的回复。'));
+  if(row.source){
+    // One card per auxiliary chat. Only show replies explicitly bound to this parent turn.
+    const drafts=row.attempts||[];
+    let target=row.child_message_id;
+    if(target&&drafts.length>1&&drafts.some(d=>d.child_message_id===target)){
+      const picker=body.querySelector(':scope > .aux-draft')||el('select','aux-draft');
+      picker.setAttribute('aria-label','查看本轮稿次');
+      if(picker._pinned&&drafts.some(d=>d.child_message_id===picker._pinned))target=picker._pinned;
+      picker.replaceChildren(...drafts.map((d,i)=>{
+        const option=el('option','',['第 '+(i+1)+' 稿',d.model||d.provider,linkedAgentInfo({kind:'auxiliary',record:d}).label].filter(Boolean).join(' · '));
+        option.value=d.child_message_id;
+        return option;
+      }));
+      picker.value=target;
+      const history=messages;
+      picker.onchange=()=>{
+        picker._pinned=picker.value===row.child_message_id?'':picker.value;
+        renderDelegationArchive(body,row,history);
+      };
+      nodes.push(picker);
+    }
+    const index=target?messages.findIndex(m=>m.id===target&&m.role==='assistant'):-1;
+    messages=index<0?[]:messages.slice(messages[index-1]?.role==='user'?index-1:index,index+1);
+    if(!messages.length)nodes.push(el('p','delegation-empty',target?'本稿回复暂时不可用。':'已创建辅助会话，本轮暂无可显示的回复。'));
+  }
   if(row.scope?.length){const scope=body.querySelector(':scope > .delegation-scope')||el('p','delegation-scope');scope.textContent='预计修改：'+row.scope.join('，');nodes.push(scope);}
   if(row.review?.verdict){const review=body.querySelector(':scope > .delegation-review')||el('p','delegation-review');review.textContent='父审阅：'+(REVIEW_LABELS[row.review.verdict]||row.review.verdict)+(row.review.current===false?'（针对旧结果）':'')+(row.review.note?' · '+row.review.note:'')+(row.review.evidence?.length?' · 证据 '+row.review.evidence.map(e=>e.name||e.call_id).join('，'):' · 无验证回执');nodes.push(review);}
   for(const [index,message] of messages.entries()){

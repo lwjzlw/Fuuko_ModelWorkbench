@@ -61,7 +61,7 @@ async function inspect(width,seed){
   }
   try{
     await page.goto(base+'/#token='+session.token+'&chat='+seed.chats['做工作地图']);
-    await page.waitForFunction(id=>state.chat?.id===id,seed.chats['做工作地图']);
+    await page.waitForFunction(id=>typeof state!=='undefined'&&state.chat?.id===id,seed.chats['做工作地图']);
     await page.evaluate(()=>MWWorkMap.open());
     await page.waitForFunction(n=>MWWorkMap.state.data?.nodes.length===n,h.node_count);
     await countVisibleNodes(h.categories.length);await delay(460);
@@ -69,6 +69,8 @@ async function inspect(width,seed){
     assert.deepEqual(titles.sort(),[...h.categories].sort(),'initial overview must retain all categories');
     const inbox=page.locator('.map-inbox-list'),filter=page.locator('select.map-inbox-filter');
     assert(await inbox.isHidden(),'large trees start with the work list closed');
+    assert.equal(await page.locator('.container:is(.agg-failed,.agg-blocked)').count(),0);
+    assert(await page.locator('.container.agg-pending').count()>0,'pending children keep a neutral folder');
     await noOverflow(page.locator('.work-head'));await shot('overview');
     const index=page.locator('.map-viewport.indexed .map-node.area .index-row');
     assert.equal(await index.count(),h.categories.length);
@@ -87,7 +89,39 @@ async function inspect(width,seed){
       assert.equal(await inbox.locator('.map-inbox-row.'+kind).count(),h.inbox[kind]);
       await noOverflow(inbox);
     }
-    await shot('filtered-inbox');await page.click('.map-inbox-toggle');
+    await shot('filtered-inbox');
+    await filter.selectOption('wait:legacy');
+    assert.equal(await inbox.locator('.map-inbox-row.verify').count(),1,'legacy waits retain the higher priority check');
+    await inbox.getByText('复核版次',{exact:false}).first().click();
+    await card.getByText('未在另一工作区运行',{exact:false}).waitFor();
+    await page.waitForFunction(()=>!document.querySelector('#workPanel .map-world').classList.contains('moving'));
+    await noOverflow(card);
+    await shot('legacy');
+    await more.selectOption('overview');await countVisibleNodes(h.categories.length);
+    const scope=async value=>{
+      await page.selectOption('select.work-project',value);
+      await page.waitForFunction(v=>MWWorkMap.state.appliedFilter===v,value);
+      await delay(400);
+      await noOverflow(page.locator('.work-head'));
+    };
+    await scope(':auxiliary');
+    await countVisibleNodes(2);
+    assert.deepEqual(await page.evaluate(()=>MWWorkMap.state.data.nodes.map(n=>
+      [n.title,MWWorkMap.state.byId.get(n.parent_id)?.title||'']).sort()),[['复核版次','校稿'],['校稿','']]);
+    const helperRows=page.locator('.map-node:not(.leaving):is(.area,.goal) .index-row');
+    assert.equal(await helperRows.count(),2);
+    assert(await helperRows.evaluateAll(rows=>rows.every(row=>row.offsetWidth&&!row.classList.contains('culled'))),
+      'short branches must keep both path and work titles visible');
+    await shot('helpers');
+    await scope(':unlinked');
+    assert(await page.evaluate(()=>MWWorkMap.state.data.nodes.some(n=>n.title==='仅手工登记')&&
+      !MWWorkMap.state.data.nodes.some(n=>n.title==='校稿'||n.title==='工作地图')));
+    await scope(':main');
+    assert(await page.evaluate(()=>!MWWorkMap.state.data.nodes.some(n=>n.title==='校稿'||n.title==='仅手工登记')));
+    await shot('main');
+    await scope('');
+    await countVisibleNodes(h.categories.length);
+    assert.equal(await index.count(),12,'returning to the overview restores its folds');
     await findPlan();
     const actions=card.locator('.map-actions');
     assert.equal(await actions.count(),1,'one action strip in the work card');
@@ -115,6 +149,25 @@ async function inspect(width,seed){
       if(!await card.isVisible())await findPlan();
       await checkHistory(project);
     }
+    // Supply a reviewed version of the same synthetic plan and its untouched historical warnings.
+    await page.route('**/api/work-graph*',async route=>{
+      const response=await route.fetch(),data=await response.json(),n=data.nodes.find(x=>x.id===id);
+      if(n){
+        n.assessment={kind:'record',note:'复测已有回执',label:'有成果',previous:'failed'};
+        n.waiting_on='历史检查异常';n.attention=null;n.state='waiting';
+        data.inbox=data.inbox.filter(r=>r.id!==id);
+      }
+      await route.fulfill({response,json:data});
+    });
+    await scope('');
+    await page.waitForFunction(id=>MWWorkMap.state.byId.get(id)?.assessment?.kind==='record',id);
+    await findPlan();
+    await card.getByText('有成果',{exact:true}).waitFor();
+    assert((await card.innerText()).includes('复测已有回执'));
+    assert(!(await card.innerText()).includes('历史检查异常'));
+    await card.locator('.map-before-review summary').click();
+    assert((await card.innerText()).includes('历史检查异常'));
+    await noOverflow(card);await shot('reviewed');
     assert.deepEqual(errors,[]);console.log('work map content '+width+' OK');
   }catch(error){
     await shot('failure').catch(()=>{});if(errors.length)console.error(errors);throw error;
@@ -129,7 +182,7 @@ async function main(){
     {encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'}});
   assert.equal(seeded.status,0,seeded.stderr);
   const seed=JSON.parse(seeded.stdout.trim().split('\n').pop());
-  assert(seed.history.node_count>=230&&seed.history.categories.length===7&&seed.history.steps.length>=90);
+  assert(seed.history.node_count>=240&&seed.history.categories.length===12&&seed.history.steps.length>=90);
   assert(seed.history.inbox.blocked>0&&seed.history.inbox.you>0);
   server=cp.spawn(env.pythonExe(),['-B',path.join(root,'server.py'),'--data-dir',data,'--idle-seconds','0'],
     {windowsHide:true,stdio:['ignore','ignore','pipe']});
