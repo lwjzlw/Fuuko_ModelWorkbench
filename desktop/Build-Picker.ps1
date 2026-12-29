@@ -7,6 +7,6 @@ $output = Join-Path $bin 'ModelWorkbench.Picker.exe'
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 `
     ('/out:' + $output) ('/win32manifest:' + (Join-Path $PSScriptRoot 'app.manifest')) `
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll `
-    (Join-Path $PSScriptRoot 'DesktopHostIdentity.cs') (Join-Path $PSScriptRoot 'Picker.cs')
+    (Join-Path $PSScriptRoot 'AssemblyInfo.cs') (Join-Path $PSScriptRoot 'DesktopHostIdentity.cs') (Join-Path $PSScriptRoot 'Picker.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Native picker compilation failed.' }
 Write-Output ('Built: ' + $output)
